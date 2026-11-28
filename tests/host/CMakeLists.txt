@@ -36,6 +36,8 @@ target_link_libraries(test_mixer PRIVATE m)
 add_executable(test_organism
     test_organism.c
     "${ENGINE_DIR}/organism_engine.c"
+    "${ENGINE_DIR}/organism_fx.c"
+    "${ENGINE_DIR}/organism_audio_fx.c"
 )
 target_include_directories(test_organism PRIVATE "${ENGINE_DIR}")
 target_link_libraries(test_organism PRIVATE m)

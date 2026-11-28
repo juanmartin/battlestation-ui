@@ -13,7 +13,7 @@
 #define SETTINGS_LIGHT_COUNT 4
 
 #define SETTINGS_MAGIC 0x42535431u /* "BST1" */
-#define SETTINGS_VERSION 1u
+#define SETTINGS_VERSION 3u
 
 typedef struct {
     int brightness;     /* 10..100 % */
@@ -27,6 +27,12 @@ typedef struct {
     char timezone[SETTINGS_TIMEZONE_MAX];
     char light_entity[SETTINGS_LIGHT_COUNT][SETTINGS_ENTITY_MAX];
     char weather_entity[SETTINGS_ENTITY_MAX];
+    int organism_visual; /* 0..10 */
+    int organism_gain;   /* 25..400 % */
+    int organism_speed;  /* 10..200 % */
+    int organism_trail;  /* 0..95 % */
+    int screen_saver_minutes; /* 0 = off, otherwise 1..120 */
+    int screen_off_minutes;   /* 0 = off, otherwise 1..120 */
 } app_settings_t;
 
 /*

@@ -1,0 +1,18 @@
+#pragma once
+
+#include "organism_engine.h"
+
+typedef struct organism_audio_fx organism_audio_fx_t;
+
+/* Internal oscilloscope/spectrum/stereo/modal Organism scenes. */
+organism_audio_fx_t *organism_audio_fx_create(int width, int height,
+                                              bool rotate_180,
+                                              organism_alloc_fn alloc,
+                                              organism_free_fn free);
+void organism_audio_fx_destroy(organism_audio_fx_t *fx);
+void organism_audio_fx_reset(organism_audio_fx_t *fx, organism_visual_t visual);
+void organism_audio_fx_render(organism_audio_fx_t *fx,
+                              const organism_audio_t *audio,
+                              const organism_touch_t *touch,
+                              const organism_params_t *params,
+                              uint16_t *dst, const uint16_t *src);

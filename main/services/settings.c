@@ -133,12 +133,13 @@ esp_err_t settings_init(void)
     }
 
     ESP_LOGI(TAG, "ready: source=%s brightness=%d mic=%d volume=%d a4=%.1f "
-                  "ha=%s wifi=%s",
+                  "ha=%s wifi=%s saver=%dmin off=%dmin",
              have_blob ? "nvs" : "defaults", s_settings.brightness,
              s_settings.mic_gain_db, s_settings.output_volume,
              (double)s_settings.a4_hz,
              s_settings.ha_url[0] != '\0' ? "configured" : "empty",
-             s_settings.wifi_ssid[0] != '\0' ? "configured" : "empty");
+             s_settings.wifi_ssid[0] != '\0' ? "configured" : "empty",
+             s_settings.screen_saver_minutes, s_settings.screen_off_minutes);
     return ESP_OK;
 }
 

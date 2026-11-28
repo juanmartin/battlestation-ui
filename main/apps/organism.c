@@ -6,8 +6,11 @@
 #include <string.h>
 
 #include "audio_analysis.h"
+#include "audio_format.h"
+#include "audio_service.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "esp_random.h"
 #include "esp_lv_adapter.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
@@ -15,6 +18,7 @@
 #include "freertos/task.h"
 #include "organism_engine.h"
 #include "sdkconfig.h"
+#include "settings.h"
 #include "ui_theme.h"
 
 static const char *TAG = "organism";
@@ -24,8 +28,9 @@ static const char *TAG = "organism";
 #define ORGANISM_PARTICLES 4096
 #define ORGANISM_TASK_CORE 1
 #define ORGANISM_TASK_PRIORITY 4
-#define ORGANISM_TASK_STACK 8192
+#define ORGANISM_TASK_STACK 12288
 #define ORGANISM_FRAME_MS 33
+#define ORGANISM_CAPTURE_FRAMES (AUDIO_FRAME_SAMPLES * 4u)
 #define ORGANISM_INPUT_PERIOD_MS 16
 #define ORGANISM_LOG_INTERVAL_US 5000000
 #define ORGANISM_TASK_STOP_TIMEOUT_MS 2000
@@ -56,14 +61,40 @@ static const char *TAG = "organism";
 #define HINT_GLYPH_W 5
 #define HINT_GLYPH_H 7
 #define HINT_GAP 2
-#define HINT_TEXT_W (4 * HINT_GLYPH_W * HINT_SCALE + 3 * HINT_GAP)
 #define HINT_TEXT_H (HINT_GLYPH_H * HINT_SCALE)
+#define HINT_CHAR_W (HINT_GLYPH_W * HINT_SCALE + HINT_GAP)
+
+#define MODE_X 16
+#define MODE_Y 16
+#define MODE_W 132
+#define MODE_H 36
+#define MODE_STRIDE 140
+#define MODE_COMPACT_CURRENT_X 460
+#define MODE_COMPACT_CURRENT_W 288
+#define PANEL_HEIGHT 264
+#define PARAM_LEFT_X 16
+#define PARAM_RIGHT_X 424
+#define PARAM_LABEL_W 92
+#define PARAM_TRACK_OFFSET 100
+#define PARAM_TRACK_W 220
+#define PARAM_VALUE_OFFSET 328
+#define PARAM_VALUE_W 52
+#define PARAM_GAIN_Y 164
+#define PARAM_SPEED_Y 164
+#define PARAM_TRAIL_Y 208
+#define PARAM_TRACK_H 16
+#define PARAM_HIT_H 36
+#define SAVE_X 824
+#define SAVE_Y 208
+#define SAVE_W 174
 
 #define COLOR_HINT_BG 0x0862u     /* 0x0B0F14 in RGB565 */
 #define COLOR_HINT_BORDER 0x269Du /* 0x22D3EE in RGB565 */
 #define COLOR_HINT_TEXT 0xFFFFu
 
 _Static_assert(AUDIO_BAND_COUNT == 16u, "organism maps all 16 audio bands");
+_Static_assert(AUDIO_FFT_BINS == ORGANISM_SPECTRUM_BINS * 4u,
+               "organism groups four FFT bins per spectrum point");
 
 typedef struct {
     int16_t x;
@@ -75,19 +106,71 @@ static uint16_t *s_last;
 static lv_display_t *s_disp;
 static lv_timer_t *s_input_timer;
 static bool s_dummy_enabled;
+static bool s_screensaver;
 static organism_engine_t *s_engine;
 static TaskHandle_t s_task;
 static SemaphoreHandle_t s_task_exit;
+static audio_capture_reader_t s_capture;
 
 static portMUX_TYPE s_touch_lock = portMUX_INITIALIZER_UNLOCKED;
 static organism_touch_state_t s_touch;
 static bool s_touch_pressed;
+static bool s_control_gesture;
+static bool s_panel;
+static bool s_clear_history;
+static int s_slider_drag;
+static uint8_t s_visual;
+static uint32_t s_saved_until_ms;
+static organism_params_t s_params;
+static int16_t s_wave_l[ORGANISM_WAVE_SAMPLES];
+static int16_t s_wave_r[ORGANISM_WAVE_SAMPLES];
+static uint16_t s_wave_count;
 
-static const uint8_t s_home_font[4][HINT_GLYPH_H] = {
-    { 0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11 }, /* H */
-    { 0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E }, /* O */
-    { 0x11, 0x1B, 0x15, 0x15, 0x11, 0x11, 0x11 }, /* M */
+static const char *const s_visual_names[ORGANISM_VISUAL_COUNT] = {
+    "DRIFT", "INK", "RIPPLE", "AURORA", "BLOOM", "SPECTRA",
+    "OSCILLO", "SPECTRO", "3D SPEC", "VECTOR", "CYMATIC",
+};
+
+static const uint8_t s_font[26][HINT_GLYPH_H] = {
+    { 0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11 }, /* A */
+    { 0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E }, /* B */
+    { 0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E }, /* C */
+    { 0x1E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x1E }, /* D */
     { 0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F }, /* E */
+    { 0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10 }, /* F */
+    { 0x0E, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0F }, /* G */
+    { 0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11 }, /* H */
+    { 0x0E, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E }, /* I */
+    { 0x07, 0x02, 0x02, 0x02, 0x12, 0x12, 0x0C }, /* J */
+    { 0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11 }, /* K */
+    { 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F }, /* L */
+    { 0x11, 0x1B, 0x15, 0x15, 0x11, 0x11, 0x11 }, /* M */
+    { 0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11 }, /* N */
+    { 0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E }, /* O */
+    { 0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10 }, /* P */
+    { 0x0E, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0D }, /* Q */
+    { 0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11 }, /* R */
+    { 0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E }, /* S */
+    { 0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04 }, /* T */
+    { 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E }, /* U */
+    { 0x11, 0x11, 0x11, 0x11, 0x11, 0x0A, 0x04 }, /* V */
+    { 0x11, 0x11, 0x11, 0x15, 0x15, 0x15, 0x0A }, /* W */
+    { 0x11, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x11 }, /* X */
+    { 0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04 }, /* Y */
+    { 0x1F, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1F }, /* Z */
+};
+
+static const uint8_t s_digits[10][HINT_GLYPH_H] = {
+    { 0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E },
+    { 0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E },
+    { 0x0E, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1F },
+    { 0x1E, 0x01, 0x01, 0x0E, 0x01, 0x01, 0x1E },
+    { 0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02 },
+    { 0x1F, 0x10, 0x10, 0x1E, 0x01, 0x01, 0x1E },
+    { 0x0E, 0x10, 0x10, 0x1E, 0x11, 0x11, 0x0E },
+    { 0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08 },
+    { 0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E },
+    { 0x0E, 0x11, 0x11, 0x0F, 0x01, 0x01, 0x0E },
 };
 
 static void *organism_alloc(size_t size)
@@ -142,6 +225,160 @@ static float level_to_unit(float db)
     return unit;
 }
 
+static void append_capture_audio(organism_audio_t *audio)
+{
+    int16_t block[ORGANISM_CAPTURE_FRAMES * AUDIO_CHANNELS];
+    size_t frames = 0;
+    if (s_capture != NULL) {
+        esp_err_t err = audio_service_capture_read(
+            s_capture, block, ORGANISM_CAPTURE_FRAMES, 0, &frames);
+        if (err != ESP_OK && err != ESP_ERR_TIMEOUT) {
+            frames = 0;
+        }
+    }
+
+    size_t append = frames > ORGANISM_WAVE_SAMPLES ? ORGANISM_WAVE_SAMPLES : frames;
+    if (append > 0) {
+        size_t offset = frames - append;
+        memmove(s_wave_l, s_wave_l + append,
+                (ORGANISM_WAVE_SAMPLES - append) * sizeof(*s_wave_l));
+        memmove(s_wave_r, s_wave_r + append,
+                (ORGANISM_WAVE_SAMPLES - append) * sizeof(*s_wave_r));
+        for (size_t i = 0; i < append; i++) {
+            size_t dst = ORGANISM_WAVE_SAMPLES - append + i;
+            size_t src = (offset + i) * AUDIO_CHANNELS;
+            s_wave_l[dst] = block[src];
+            s_wave_r[dst] = block[src + 1];
+        }
+        s_wave_count = (uint16_t)(s_wave_count + append > ORGANISM_WAVE_SAMPLES
+                                      ? ORGANISM_WAVE_SAMPLES
+                                      : s_wave_count + append);
+    }
+
+    audio->wave_count = s_wave_count;
+    size_t start = ORGANISM_WAVE_SAMPLES - s_wave_count;
+    memcpy(audio->wave_l, s_wave_l + start,
+           (size_t)s_wave_count * sizeof(*audio->wave_l));
+    memcpy(audio->wave_r, s_wave_r + start,
+           (size_t)s_wave_count * sizeof(*audio->wave_r));
+}
+
+static bool point_hit(const lv_point_t *point, int x, int y, int w, int h)
+{
+    return point->x >= x && point->x < x + w && point->y >= y &&
+           point->y < y + h;
+}
+
+static int panel_scene_at(const lv_point_t *point)
+{
+    for (int i = 0; i < ORGANISM_VISUAL_COUNT; i++) {
+        int x = MODE_X + (i % 6) * MODE_STRIDE;
+        int y = 64 + (i / 6) * 44;
+        if (point_hit(point, x, y, MODE_W, MODE_H)) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+static void select_visual(int visual)
+{
+    portENTER_CRITICAL(&s_touch_lock);
+    s_visual = (uint8_t)visual;
+    s_saved_until_ms = 0;
+    portEXIT_CRITICAL(&s_touch_lock);
+    ESP_LOGI(TAG, "scene: %s", s_visual_names[visual]);
+}
+
+static void cycle_visual(int delta)
+{
+    int visual;
+    portENTER_CRITICAL(&s_touch_lock);
+    visual = ((int)s_visual + delta + ORGANISM_VISUAL_COUNT) %
+             ORGANISM_VISUAL_COUNT;
+    portEXIT_CRITICAL(&s_touch_lock);
+    select_visual(visual);
+}
+
+static int panel_slider_at(const lv_point_t *point)
+{
+    if (point->y >= PARAM_GAIN_Y && point->y < PARAM_GAIN_Y + PARAM_HIT_H &&
+        point->x >= PARAM_LEFT_X + PARAM_TRACK_OFFSET - 8 &&
+        point->x < PARAM_LEFT_X + PARAM_TRACK_OFFSET + PARAM_TRACK_W + 8) {
+        return 0;
+    }
+    if (point->y >= PARAM_SPEED_Y && point->y < PARAM_SPEED_Y + PARAM_HIT_H &&
+        point->x >= PARAM_RIGHT_X + PARAM_TRACK_OFFSET - 8 &&
+        point->x < PARAM_RIGHT_X + PARAM_TRACK_OFFSET + PARAM_TRACK_W + 8) {
+        return 1;
+    }
+    if (point->y >= PARAM_TRAIL_Y && point->y < PARAM_TRAIL_Y + PARAM_HIT_H &&
+        point->x >= PARAM_LEFT_X + PARAM_TRACK_OFFSET - 8 &&
+        point->x < PARAM_LEFT_X + PARAM_TRACK_OFFSET + PARAM_TRACK_W + 8) {
+        return 2;
+    }
+    return -1;
+}
+
+static void adjust_slider(int slider, int x)
+{
+    if (slider < 0 || slider > 2) {
+        return;
+    }
+    int group_x = slider == 1 ? PARAM_RIGHT_X : PARAM_LEFT_X;
+    int offset = x - group_x - PARAM_TRACK_OFFSET;
+    if (offset < 0) {
+        offset = 0;
+    } else if (offset > PARAM_TRACK_W - 1) {
+        offset = PARAM_TRACK_W - 1;
+    }
+    int low = slider == 0 ? 25 : (slider == 1 ? 10 : 0);
+    int high = slider == 0 ? 400 : (slider == 1 ? 200 : 95);
+    int value = low + (high - low) * offset / (PARAM_TRACK_W - 1);
+
+    portENTER_CRITICAL(&s_touch_lock);
+    if (slider == 0) {
+        s_params.gain = value;
+    } else if (slider == 1) {
+        s_params.speed = value;
+    } else {
+        s_params.trail = value;
+    }
+    s_saved_until_ms = 0;
+    portEXIT_CRITICAL(&s_touch_lock);
+}
+
+static void save_visual_params(void)
+{
+    const app_settings_t *current = settings_get();
+    if (current == NULL) {
+        ESP_LOGW(TAG, "settings unavailable; Organism changes are not saved");
+        return;
+    }
+    app_settings_t updated = *current;
+    portENTER_CRITICAL(&s_touch_lock);
+    updated.organism_visual = s_visual;
+    updated.organism_gain = s_params.gain;
+    updated.organism_speed = s_params.speed;
+    updated.organism_trail = s_params.trail;
+    portEXIT_CRITICAL(&s_touch_lock);
+
+    esp_err_t err = settings_update(&updated);
+    if (err == ESP_OK) {
+        err = settings_save();
+    }
+    if (err == ESP_OK) {
+        portENTER_CRITICAL(&s_touch_lock);
+        s_saved_until_ms = (uint32_t)(esp_timer_get_time() / 1000) + 2000u;
+        portEXIT_CRITICAL(&s_touch_lock);
+        ESP_LOGI(TAG, "saved scene=%d gain=%d speed=%d trail=%d",
+                 updated.organism_visual, updated.organism_gain,
+                 updated.organism_speed, updated.organism_trail);
+    } else {
+        ESP_LOGE(TAG, "could not save Organism settings: %s", esp_err_to_name(err));
+    }
+}
+
 static void input_timer_cb(lv_timer_t *timer)
 {
     (void)timer;
@@ -164,17 +401,64 @@ static void input_timer_cb(lv_timer_t *timer)
     const bool was_pressed = s_touch_pressed;
     s_touch_pressed = raw_pressed;
 
-    bool pressed = raw_pressed;
-    if (raw_pressed && point.x > ORGANISM_HOME_HOTSPOT_X &&
-        point.y < ORGANISM_HOME_HOTSPOT_Y) {
-        if (!was_pressed) {
-            app_manager_request("launcher");
+    if (s_screensaver) {
+        if (raw_pressed != was_pressed) {
+            app_manager_idle_touch(raw_pressed);
         }
-        pressed = false;
+        portENTER_CRITICAL(&s_touch_lock);
+        s_touch.active = false;
+        portEXIT_CRITICAL(&s_touch_lock);
+        return;
     }
 
+    if (!raw_pressed) {
+        s_control_gesture = false;
+        s_slider_drag = -1;
+    } else if (!was_pressed) {
+        s_control_gesture = true;
+        if (point.x > ORGANISM_HOME_HOTSPOT_X &&
+            point.y < ORGANISM_HOME_HOTSPOT_Y) {
+            app_manager_request("launcher");
+        } else if (point_hit(&point, MODE_X, MODE_Y, MODE_W, MODE_H)) {
+            portENTER_CRITICAL(&s_touch_lock);
+            s_panel = !s_panel;
+            s_clear_history = true;
+            portEXIT_CRITICAL(&s_touch_lock);
+        } else if (s_panel) {
+            int scene = panel_scene_at(&point);
+            int slider = panel_slider_at(&point);
+            if (scene >= 0) {
+                select_visual(scene);
+            } else if (point_hit(&point, SAVE_X, SAVE_Y, SAVE_W, MODE_H)) {
+                save_visual_params();
+            } else if (slider >= 0) {
+                s_slider_drag = slider;
+                adjust_slider(slider, point.x);
+            } else if (point.y >= PANEL_HEIGHT) {
+                portENTER_CRITICAL(&s_touch_lock);
+                s_panel = false;
+                s_clear_history = true;
+                portEXIT_CRITICAL(&s_touch_lock);
+            }
+        } else if (point.y < ORGANISM_HOME_HOTSPOT_Y) {
+            if (point_hit(&point, MODE_X + MODE_STRIDE, MODE_Y,
+                          MODE_W, MODE_H)) {
+                cycle_visual(-1);
+            } else if (point_hit(&point, MODE_X + MODE_STRIDE * 2, MODE_Y,
+                                 MODE_W, MODE_H)) {
+                cycle_visual(1);
+            }
+        } else {
+            s_control_gesture = false;
+        }
+    } else if (s_panel && s_slider_drag >= 0) {
+        adjust_slider(s_slider_drag, point.x);
+    }
+
+    const bool pressed = raw_pressed && !s_control_gesture;
     if (pressed && !was_pressed) {
-        ESP_LOGI(TAG, "touch down %d,%d", (int)point.x, (int)point.y);
+        ESP_LOGI(TAG, "touch down %d,%d scene=%s", (int)point.x, (int)point.y,
+                 s_visual_names[s_visual]);
     }
 
     portENTER_CRITICAL(&s_touch_lock);
@@ -193,6 +477,9 @@ static void input_timer_cb(lv_timer_t *timer)
  */
 static inline void hint_put(uint16_t *dst, int x, int y, uint16_t color)
 {
+    if (x < 0 || x >= ORGANISM_WIDTH || y < 0 || y >= ORGANISM_HEIGHT) {
+        return;
+    }
 #if CONFIG_APP_ROTATION_180
     dst[(size_t)(ORGANISM_HEIGHT - 1 - y) * ORGANISM_WIDTH +
         (size_t)(ORGANISM_WIDTH - 1 - x)] = color;
@@ -210,30 +497,104 @@ static void hint_fill(uint16_t *dst, int x, int y, int w, int h, uint16_t color)
     }
 }
 
-static void draw_home_hint(uint16_t *dst)
+static void draw_text(uint16_t *dst, const char *text, int x, int y,
+                      int width, uint16_t color)
 {
-    hint_fill(dst, ORGANISM_HOME_X, ORGANISM_HOME_Y,
-              ORGANISM_HOME_W, ORGANISM_HOME_H, COLOR_HINT_BORDER);
-    hint_fill(dst, ORGANISM_HOME_X + 1, ORGANISM_HOME_Y + 1,
-              ORGANISM_HOME_W - 2, ORGANISM_HOME_H - 2, COLOR_HINT_BG);
+    int length = (int)strlen(text);
+    int text_width = length * HINT_CHAR_W - HINT_GAP;
+    int text_x = x + (width - text_width) / 2;
+    int text_y = y + (MODE_H - HINT_TEXT_H) / 2;
 
-    const int text_x = ORGANISM_HOME_X + (ORGANISM_HOME_W - HINT_TEXT_W) / 2;
-    const int text_y = ORGANISM_HOME_Y + (ORGANISM_HOME_H - HINT_TEXT_H) / 2;
-
-    for (int glyph = 0; glyph < 4; glyph++) {
-        const int glyph_x = text_x + glyph * (HINT_GLYPH_W * HINT_SCALE + HINT_GAP);
+    for (int glyph = 0; glyph < length; glyph++) {
+        const uint8_t *bitmap = NULL;
+        if (text[glyph] >= 'A' && text[glyph] <= 'Z') {
+            bitmap = s_font[text[glyph] - 'A'];
+        } else if (text[glyph] >= '0' && text[glyph] <= '9') {
+            bitmap = s_digits[text[glyph] - '0'];
+        }
+        if (bitmap == NULL) {
+            continue;
+        }
+        int glyph_x = text_x + glyph * HINT_CHAR_W;
         for (int row = 0; row < HINT_GLYPH_H; row++) {
-            uint8_t bits = s_home_font[glyph][row];
+            uint8_t bits = bitmap[row];
             for (int col = 0; col < HINT_GLYPH_W; col++) {
-                if ((bits & (1u << (HINT_GLYPH_W - 1 - col))) == 0) {
-                    continue;
+                if ((bits & (1u << (HINT_GLYPH_W - 1 - col))) != 0) {
+                    hint_fill(dst, glyph_x + col * HINT_SCALE,
+                              text_y + row * HINT_SCALE,
+                              HINT_SCALE, HINT_SCALE, color);
                 }
-                hint_fill(dst, glyph_x + col * HINT_SCALE,
-                          text_y + row * HINT_SCALE,
-                          HINT_SCALE, HINT_SCALE, COLOR_HINT_TEXT);
             }
         }
     }
+}
+
+static void draw_badge(uint16_t *dst, const char *text, int x, int y,
+                       int width, bool selected)
+{
+    uint16_t border = selected ? COLOR_HINT_BORDER : 0x3186u;
+    uint16_t foreground = selected ? COLOR_HINT_TEXT : 0x9CF3u;
+    hint_fill(dst, x, y, width, MODE_H, border);
+    hint_fill(dst, x + 1, y + 1, width - 2, MODE_H - 2, COLOR_HINT_BG);
+    draw_text(dst, text, x, y, width, foreground);
+}
+
+static void draw_slider(uint16_t *dst, const char *label, int value,
+                        int low, int high, int group_x, int y)
+{
+    char value_text[12];
+    snprintf(value_text, sizeof(value_text), "%d", value);
+    draw_text(dst, label, group_x, y, PARAM_LABEL_W, COLOR_HINT_TEXT);
+    draw_text(dst, value_text, group_x + PARAM_VALUE_OFFSET, y,
+              PARAM_VALUE_W, COLOR_HINT_TEXT);
+
+    int x = group_x + PARAM_TRACK_OFFSET;
+    int track_y = y + (PARAM_HIT_H - PARAM_TRACK_H) / 2;
+    int filled = (value - low) * PARAM_TRACK_W / (high - low + 1);
+    hint_fill(dst, x - 1, track_y - 1, PARAM_TRACK_W + 2,
+              PARAM_TRACK_H + 2, 0x3186u);
+    hint_fill(dst, x, track_y, PARAM_TRACK_W, PARAM_TRACK_H, 0x0841u);
+    if (filled > 0) {
+        hint_fill(dst, x, track_y, filled, PARAM_TRACK_H, COLOR_HINT_BORDER);
+    }
+    int thumb_x = x + filled;
+    if (thumb_x >= x + PARAM_TRACK_W) {
+        thumb_x = x + PARAM_TRACK_W - 1;
+    }
+    hint_fill(dst, thumb_x, track_y - 2, 2, PARAM_TRACK_H + 4, COLOR_HINT_TEXT);
+}
+
+static void draw_controls(uint16_t *dst, organism_visual_t visual,
+                          bool panel, const organism_params_t *params,
+                          bool saved)
+{
+    if (panel) {
+        hint_fill(dst, 0, 0, ORGANISM_WIDTH, PANEL_HEIGHT, COLOR_HINT_BG);
+        draw_badge(dst, "HIDE", MODE_X, MODE_Y, MODE_W, false);
+        draw_badge(dst, s_visual_names[visual], MODE_X + MODE_STRIDE, MODE_Y,
+                   580, true);
+        for (int i = 0; i < ORGANISM_VISUAL_COUNT; i++) {
+            draw_badge(dst, s_visual_names[i],
+                       MODE_X + (i % 6) * MODE_STRIDE, 64 + (i / 6) * 44,
+                       MODE_W, i == (int)visual);
+        }
+        draw_slider(dst, "GAIN", params->gain, 25, 400,
+                    PARAM_LEFT_X, PARAM_GAIN_Y);
+        draw_slider(dst, "SPEED", params->speed, 10, 200,
+                    PARAM_RIGHT_X, PARAM_SPEED_Y);
+        draw_slider(dst, "TRAIL", params->trail, 0, 95,
+                    PARAM_LEFT_X, PARAM_TRAIL_Y);
+        draw_badge(dst, saved ? "SAVED" : "SAVE", SAVE_X, SAVE_Y,
+                   SAVE_W, saved);
+    } else {
+        draw_badge(dst, "PANEL", MODE_X, MODE_Y, MODE_W, false);
+        draw_badge(dst, "PREV", MODE_X + MODE_STRIDE, MODE_Y, MODE_W, false);
+        draw_badge(dst, "NEXT", MODE_X + MODE_STRIDE * 2, MODE_Y, MODE_W, false);
+        draw_badge(dst, s_visual_names[visual], MODE_COMPACT_CURRENT_X, MODE_Y,
+                   MODE_COMPACT_CURRENT_W, true);
+    }
+    draw_badge(dst, "HOME", ORGANISM_HOME_X, ORGANISM_HOME_Y,
+               ORGANISM_HOME_W, false);
 }
 
 static void engine_task(void *arg)
@@ -249,6 +610,7 @@ static void engine_task(void *arg)
     uint64_t copy_sum = 0;
     uint64_t flush_sum = 0;
     float last_level = 0.0f;
+    organism_visual_t visual = ORGANISM_VISUAL_DRIFT;
     int64_t logged_us = esp_timer_get_time();
 
     for (;;) {
@@ -257,25 +619,79 @@ static void engine_task(void *arg)
         }
 
         TickType_t frame_start_ticks = xTaskGetTickCount();
-
-        audio_features_t features;
-        if (audio_analysis_get_features(&features) == ESP_OK) {
-            organism_audio_t audio = {
-                .bass = band_unit(&features, 0, 3),
-                .mid = band_unit(&features, 4, 9),
-                .treble = band_unit(&features, 10, 15),
-                .level = level_to_unit(features.levels.dbfs_avg),
-            };
-            organism_engine_set_audio(s_engine, &audio);
-            last_level = audio.level;
+        if (s_screensaver && app_manager_idle_display_off()) {
+            vTaskDelay(pdMS_TO_TICKS(100));
+            continue;
         }
 
+        organism_audio_t audio = { 0 };
+        audio_features_t features;
+        if (audio_analysis_get_features(&features) == ESP_OK) {
+            audio.bass = band_unit(&features, 0, 3);
+            audio.mid = band_unit(&features, 4, 9);
+            audio.treble = band_unit(&features, 10, 15);
+            audio.level = level_to_unit(features.levels.dbfs_avg);
+            for (int i = 0; i < AUDIO_BAND_COUNT; i++) {
+                audio.bands[i] =
+                    (uint8_t)(db_to_unit(features.band_db[i]) * 255.0f + 0.5f);
+            }
+            for (int i = 0; i < ORGANISM_SPECTRUM_BINS; i++) {
+                float sum = 0.0f;
+                for (int j = 0; j < 4; j++) {
+                    sum += features.spectrum_db[i * 4 + j];
+                }
+                audio.spectrum[i] =
+                    (uint8_t)(db_to_unit(sum * 0.25f) * 255.0f + 0.5f);
+            }
+
+            int strongest = 1;
+            for (int i = 2; i < AUDIO_FFT_BINS; i++) {
+                if (features.spectrum_db[i] > features.spectrum_db[strongest]) {
+                    strongest = i;
+                }
+            }
+            if (features.spectrum_db[strongest] > -65.0f) {
+                float offset = 0.0f;
+                if (strongest + 1 < AUDIO_FFT_BINS) {
+                    float left = features.spectrum_db[strongest - 1];
+                    float center = features.spectrum_db[strongest];
+                    float right = features.spectrum_db[strongest + 1];
+                    float denominator = left - 2.0f * center + right;
+                    if (fabsf(denominator) > 0.0001f) {
+                        offset = 0.5f * (left - right) / denominator;
+                        offset = fmaxf(-0.5f, fminf(0.5f, offset));
+                    }
+                }
+                audio.dominant_hz = ((float)strongest + offset) * features.bin_hz;
+            }
+        }
+        append_capture_audio(&audio);
+        organism_engine_set_audio(s_engine, &audio);
+        last_level = audio.level;
+
         organism_touch_t touch;
+        organism_params_t params;
+        uint8_t requested_visual;
+        bool panel;
+        bool clear_history;
+        uint32_t saved_until;
         portENTER_CRITICAL(&s_touch_lock);
         touch.x = s_touch.x;
         touch.y = s_touch.y;
         touch.active = s_touch.active;
+        requested_visual = s_visual;
+        params = s_params;
+        panel = s_panel;
+        clear_history = s_clear_history;
+        s_clear_history = false;
+        saved_until = s_saved_until_ms;
         portEXIT_CRITICAL(&s_touch_lock);
+        if (requested_visual < ORGANISM_VISUAL_COUNT) {
+            organism_engine_set_visual(s_engine,
+                                       (organism_visual_t)requested_visual);
+            visual = (organism_visual_t)requested_visual;
+        }
+        organism_engine_set_params(s_engine, &params);
         organism_engine_set_touch(s_engine, &touch);
 
         int64_t step_start_us = esp_timer_get_time();
@@ -285,8 +701,13 @@ static void engine_task(void *arg)
         int64_t flush_done_us = step_start_us;
 
         if (dst != NULL && dst != s_last) {
-            organism_engine_step_into(s_engine, (uint16_t *)dst, s_last);
-            draw_home_hint((uint16_t *)dst);
+            organism_engine_step_into(s_engine, (uint16_t *)dst,
+                                      clear_history ? NULL : s_last);
+            if (!s_screensaver) {
+                bool saved =
+                    saved_until > (uint32_t)(esp_timer_get_time() / 1000);
+                draw_controls((uint16_t *)dst, visual, panel, &params, saved);
+            }
             step_done_us = esp_timer_get_time();
             copy_done_us = step_done_us;
 
@@ -321,11 +742,9 @@ static void engine_task(void *arg)
 
             ESP_LOGI(TAG,
                      "fps=%.1f step_us=%u copy_us=%u flush_us=%u "
-                     "particles=%d level=%.2f active=%d frame=%u errors=%u",
-                     fps, step_avg, copy_avg, flush_avg, ORGANISM_PARTICLES,
-                     last_level,
-                     ORGANISM_PARTICLES / 4 +
-                         (int)(last_level * ORGANISM_PARTICLES * 0.75f + 0.5f),
+                     "scene=%s level=%.2f frame=%u errors=%u",
+                     fps, step_avg, copy_avg, flush_avg,
+                     s_visual_names[visual], last_level,
                      (unsigned)frames, (unsigned)interval_errors);
 
             logged_us = now_us;
@@ -355,6 +774,10 @@ static void engine_task(void *arg)
 
 static void free_canvas(void)
 {
+    if (s_capture != NULL) {
+        audio_service_capture_close(s_capture);
+        s_capture = NULL;
+    }
     if (s_engine != NULL) {
         organism_engine_destroy(s_engine);
         s_engine = NULL;
@@ -419,12 +842,12 @@ static esp_err_t mount_failed(lv_obj_t *parent, const char *text, esp_err_t err)
     return err;
 }
 
-esp_err_t organism_mount(lv_obj_t *parent)
+static esp_err_t organism_mount_common(lv_obj_t *parent, bool screensaver)
 {
     if (parent == NULL) {
         return ESP_ERR_INVALID_ARG;
     }
-
+    s_screensaver = screensaver;
     s_disp = lv_display_get_default();
     if (s_disp == NULL) {
         ESP_LOGE(TAG, "no display");
@@ -467,12 +890,49 @@ esp_err_t organism_mount(lv_obj_t *parent)
     }
     s_dummy_enabled = true;
 
+    uint8_t selected_visual = ORGANISM_VISUAL_DRIFT;
+    organism_params_t params = { 100, 100, 60 };
+    const app_settings_t *saved = settings_get();
+    if (saved != NULL) {
+        if (saved->organism_visual >= 0 &&
+            saved->organism_visual < ORGANISM_VISUAL_COUNT) {
+            selected_visual = (uint8_t)saved->organism_visual;
+        }
+        params.gain = saved->organism_gain;
+        params.speed = saved->organism_speed;
+        params.trail = saved->organism_trail;
+    }
+    if (screensaver) {
+        selected_visual = (uint8_t)(esp_random() % ORGANISM_VISUAL_COUNT);
+    }
+
     portENTER_CRITICAL(&s_touch_lock);
     s_touch.active = false;
     s_touch.x = 0;
     s_touch.y = 0;
+    s_visual = selected_visual;
+    s_params = params;
+    s_saved_until_ms = 0;
+    s_panel = false;
+    s_clear_history = false;
     portEXIT_CRITICAL(&s_touch_lock);
     s_touch_pressed = false;
+    s_control_gesture = false;
+    s_slider_drag = -1;
+    s_wave_count = 0;
+    memset(s_wave_l, 0, sizeof(s_wave_l));
+    memset(s_wave_r, 0, sizeof(s_wave_r));
+
+    audio_capture_config_t capture_cfg = {
+        .name = "organism",
+        .ring_ms = 120,
+    };
+    esp_err_t capture_err = audio_service_capture_open(&capture_cfg, &s_capture);
+    if (capture_err != ESP_OK) {
+        s_capture = NULL;
+        ESP_LOGW(TAG, "PCM capture unavailable: %s; using feature data only",
+                 esp_err_to_name(capture_err));
+    }
 
     /* Poll the indev directly instead of relying on object hit-testing: the
      * LVGL tree is not rendered in dummy-draw mode and the engine only needs
@@ -494,10 +954,21 @@ esp_err_t organism_mount(lv_obj_t *parent)
                             ESP_ERR_NO_MEM);
     }
 
-    ESP_LOGI(TAG, "mounted: %dx%d dummy draw, %u KB per buffer, %d particles",
+    ESP_LOGI(TAG, "mounted: %dx%d dummy draw, %u KB per buffer, %d particles%s",
              ORGANISM_WIDTH, ORGANISM_HEIGHT,
-             (unsigned)(ORGANISM_BUFFER_BYTES / 1024u), ORGANISM_PARTICLES);
+             (unsigned)(ORGANISM_BUFFER_BYTES / 1024u), ORGANISM_PARTICLES,
+             screensaver ? " (screensaver)" : "");
     return ESP_OK;
+}
+
+esp_err_t organism_mount(lv_obj_t *parent)
+{
+    return organism_mount_common(parent, false);
+}
+
+static esp_err_t screensaver_mount(lv_obj_t *parent)
+{
+    return organism_mount_common(parent, true);
 }
 
 void organism_unmount(void)
@@ -523,13 +994,22 @@ void organism_unmount(void)
         s_task_exit = NULL;
     }
 
+    s_screensaver = false;
     s_disp = NULL;
 }
 
 const app_desc_t organism_app = {
     .id = "organism",
     .title = "Organism",
-    .description = "Generative visuals driven by sound.",
+    .description = "Eleven generative and audio visuals with a saved control panel.",
     .mount = organism_mount,
+    .unmount = organism_unmount,
+};
+
+const app_desc_t screensaver_app = {
+    .id = "screensaver",
+    .title = "Screensaver",
+    .description = "Random full-screen Organism visual.",
+    .mount = screensaver_mount,
     .unmount = organism_unmount,
 };

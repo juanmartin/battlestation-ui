@@ -15,6 +15,8 @@ set(main_srcs
     "engine/audio_fft.c"
     "engine/audio_mixer.c"
     "engine/organism_engine.c"
+    "engine/organism_fx.c"
+    "engine/organism_audio_fx.c"
     "engine/tuner_engine.c"
     "engine/tone_engine.c"
     "engine/metronome.c"

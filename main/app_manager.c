@@ -12,6 +12,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "sdkconfig.h"
+#include "settings.h"
 
 static const char *TAG = "app_manager";
 
@@ -25,6 +26,16 @@ static volatile uint32_t s_heartbeat;
 static volatile uint32_t s_fps;
 static bool s_fps_enabled;
 
+typedef enum {
+    IDLE_ACTIVE = 0,
+    IDLE_SCREENSAVER,
+    IDLE_DISPLAY_OFF,
+} idle_state_t;
+
+static idle_state_t s_idle_state;
+static const char *s_idle_return_id;
+static bool s_idle_touch_pressed;
+
 static const app_desc_t *const s_apps[] = {
     &launcher_app,
     &dashboard_app,
@@ -32,6 +43,7 @@ static const app_desc_t *const s_apps[] = {
     &tuner_app,
     &settings_app,
     &diagnostics_app,
+    &screensaver_app,
 };
 
 static const app_desc_t *find_app(const char *id)
@@ -55,7 +67,7 @@ static void home_clicked_cb(lv_event_t *e)
 
 static void add_home_button(void)
 {
-    if (s_current == &launcher_app) {
+    if (s_current == &launcher_app || s_current == &screensaver_app) {
         return;
     }
 
@@ -116,6 +128,63 @@ static esp_err_t switch_locked(const app_desc_t *app)
     return ESP_OK;
 }
 
+static int active_brightness(void)
+{
+    const app_settings_t *settings = settings_get();
+    return settings != NULL ? settings->brightness : CONFIG_APP_BACKLIGHT_PERCENT;
+}
+
+static void restore_backlight(void)
+{
+    (void)bsp_display_brightness_set(active_brightness());
+}
+
+static bool begin_screensaver(void)
+{
+    if (s_current == &screensaver_app) {
+        s_idle_state = IDLE_SCREENSAVER;
+        return true;
+    }
+    s_idle_return_id = s_current != NULL ? s_current->id : "launcher";
+    s_idle_state = IDLE_SCREENSAVER;
+    esp_err_t err = switch_locked(&screensaver_app);
+    if (err != ESP_OK) {
+        s_idle_state = IDLE_ACTIVE;
+        s_idle_return_id = NULL;
+        restore_backlight();
+        return false;
+    }
+    ESP_LOGI(TAG, "screensaver started from '%s'", s_idle_return_id);
+    return true;
+}
+
+static void update_idle_state(void)
+{
+    const app_settings_t *settings = settings_get();
+    if (settings == NULL || s_disp == NULL) {
+        return;
+    }
+    uint32_t idle_ms = lv_display_get_inactive_time(s_disp);
+    uint32_t saver_ms = (uint32_t)settings->screen_saver_minutes * 60000u;
+    uint32_t off_ms = (uint32_t)settings->screen_off_minutes * 60000u;
+
+    if (s_idle_state == IDLE_ACTIVE && saver_ms > 0 && idle_ms >= saver_ms) {
+        (void)begin_screensaver();
+    }
+    if (s_idle_state == IDLE_ACTIVE && off_ms > 0 && idle_ms >= off_ms) {
+        (void)begin_screensaver();
+    }
+
+    if (s_idle_state != IDLE_ACTIVE && s_current == &screensaver_app &&
+        s_idle_state != IDLE_DISPLAY_OFF && off_ms > 0 &&
+        idle_ms >= off_ms) {
+        s_idle_state = IDLE_DISPLAY_OFF;
+        (void)bsp_display_brightness_set(0);
+        ESP_LOGI(TAG, "display off after %u min idle",
+                 (unsigned)settings->screen_off_minutes);
+    }
+}
+
 static void manager_timer_cb(lv_timer_t *timer)
 {
     (void)timer;
@@ -136,6 +205,43 @@ static void manager_timer_cb(lv_timer_t *timer)
             switch_locked(app);
         }
     }
+
+    update_idle_state();
+}
+
+void app_manager_idle_touch(bool pressed)
+{
+    if (s_idle_state == IDLE_ACTIVE) {
+        return;
+    }
+    if (pressed) {
+        if (!s_idle_touch_pressed) {
+            s_idle_touch_pressed = true;
+            if (s_idle_state == IDLE_DISPLAY_OFF) {
+                restore_backlight();
+            }
+        }
+        return;
+    }
+    if (!s_idle_touch_pressed) {
+        return;
+    }
+
+    s_idle_touch_pressed = false;
+    restore_backlight();
+    const char *target = s_idle_return_id != NULL ? s_idle_return_id : "launcher";
+    if (find_app(target) == NULL) {
+        target = "launcher";
+    }
+    s_idle_state = IDLE_ACTIVE;
+    s_idle_return_id = NULL;
+    s_pending_id = target;
+    ESP_LOGI(TAG, "wake -> %s", target);
+}
+
+bool app_manager_idle_display_off(void)
+{
+    return s_idle_state == IDLE_DISPLAY_OFF;
 }
 
 #if CONFIG_APP_SWITCH_SELFTEST

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -26,6 +27,14 @@ esp_err_t app_manager_switch(const char *id);
 
 /* Defer a switch to the manager timer (safe inside LVGL events). */
 esp_err_t app_manager_request(const char *id);
+
+/*
+ * Idle/screensaver integration. The screensaver app reports touch edges so a
+ * wake press is consumed; on release the manager restores brightness and
+ * returns to the app that was active before the screensaver.
+ */
+void app_manager_idle_touch(bool pressed);
+bool app_manager_idle_display_off(void);
 
 const char *app_manager_current(void);
 size_t app_manager_count(void);

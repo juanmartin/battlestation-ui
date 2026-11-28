@@ -57,7 +57,9 @@ battlestation-ui/
 │   │   ├── tuner/                  # tuner, tone generator, metronome
 │   │   └── settings/
 │   ├── engine/
-│   │   ├── organism_engine.c/.h    # no LVGL; render to uint16_t*
+│   │   ├── organism_engine.c/.h    # scene/parameter dispatch + DRIFT renderer
+│   │   ├── organism_fx.c/.h        # INK/RIPPLE/AURORA/BLOOM/SPECTRA, no LVGL
+│   │   ├── organism_audio_fx.c/.h  # scopes/spectra/cymatics from PCM/FFT
 │   │   ├── particle_system.c/.h
 │   │   ├── vector_field.c/.h
 │   │   ├── tuner_pitch.c/.h        # YIN/autocorrelation, pure C
@@ -269,15 +271,24 @@ typedef struct {
 The organism is a full-screen, LVGL-independent renderer using the adapter's
 direct framebuffer path (ADR-0016):
 
-- Pure-C engine: 96×96 vector field, 3072 compact particles, cheap RGB565 trail
-  fade, audio/touch inputs, precomputed palette.
+- Eleven pure-C scenes: DRIFT's flow field/particle pool; five fluid scenes in
+  `organism_fx.c`; five PCM/FFT scenes in `organism_audio_fx.c`. Only the active
+  scene runs. A dedicated capture reader supplies stereo samples without stealing
+  the analyzer/tuner reader; the shared FFT snapshot supplies 128 grouped bins.
 - The engine task renders directly into
   `esp_lv_adapter_dummy_draw_get_free_buf()` and flushes it; LVGL is bypassed
-  while the organism is active.
-- `rotate_180` is applied in the particle plot, so the copy is a plain write;
-  the panel's HOME hint is drawn by the engine and its top-right hotspot returns
-  to the launcher.
-- PPA is not used; the engine and pipeline copy fit the 30 fps budget.
+  while the organism is active. Fluid scenes use an 8-pixel simulation grid,
+  bilinear sampling and shaded blocks; scope/spectrum/cymatic state is preallocated.
+- `rotate_180` is applied by physical drawing primitives. A compact rasterized
+  toolbar and hideable panel (scene, gain, speed, trail, save) remain visible in
+  dummy-draw mode; control gestures are suppressed from the canvas until release.
+- `app_manager` owns idle power state: after the configured delay it mounts the
+  hidden random Organism screensaver, then sets the backlight to 0%. The
+  screensaver consumes the wake press and returns to the saved app on release.
+- PPA is not used. Mode changes reset scene state and clear old trail history.
+  Organism preferences and screen-power delays live in NVS settings v3 with
+  v1/v2 migration. Scene details and validation:
+  [`organism-visuals-validation.md`](organism-visuals-validation.md).
 
 ## Home Assistant
 

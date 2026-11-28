@@ -4,11 +4,19 @@
 #include <string.h>
 
 #define SETTINGS_CRC_BYTES 4u
+#define SETTINGS_VERSION_V1 1u
+#define SETTINGS_VERSION_V2 2u
 #define SETTINGS_DEFAULT_BRIGHTNESS 60
 #define SETTINGS_DEFAULT_MIC_GAIN 24
 #define SETTINGS_DEFAULT_VOLUME 60
 #define SETTINGS_DEFAULT_A4 440.0f
 #define SETTINGS_DEFAULT_TIMEZONE "<-03>3"
+#define SETTINGS_DEFAULT_ORGANISM_VISUAL 0
+#define SETTINGS_DEFAULT_ORGANISM_GAIN 100
+#define SETTINGS_DEFAULT_ORGANISM_SPEED 100
+#define SETTINGS_DEFAULT_ORGANISM_TRAIL 60
+#define SETTINGS_DEFAULT_SCREEN_SAVER_MINUTES 10
+#define SETTINGS_DEFAULT_SCREEN_OFF_MINUTES 20
 
 static uint32_t crc32_bytes(const uint8_t *data, size_t length)
 {
@@ -58,6 +66,12 @@ static void copy_settings(app_settings_t *dst, const app_settings_t *src)
     }
     memcpy(dst->weather_entity, src->weather_entity,
            sizeof(dst->weather_entity));
+    dst->organism_visual = src->organism_visual;
+    dst->organism_gain = src->organism_gain;
+    dst->organism_speed = src->organism_speed;
+    dst->organism_trail = src->organism_trail;
+    dst->screen_saver_minutes = src->screen_saver_minutes;
+    dst->screen_off_minutes = src->screen_off_minutes;
 }
 
 void settings_codec_defaults(app_settings_t *out)
@@ -72,6 +86,12 @@ void settings_codec_defaults(app_settings_t *out)
     out->a4_hz = SETTINGS_DEFAULT_A4;
     memcpy(out->timezone, SETTINGS_DEFAULT_TIMEZONE,
            sizeof(SETTINGS_DEFAULT_TIMEZONE));
+    out->organism_visual = SETTINGS_DEFAULT_ORGANISM_VISUAL;
+    out->organism_gain = SETTINGS_DEFAULT_ORGANISM_GAIN;
+    out->organism_speed = SETTINGS_DEFAULT_ORGANISM_SPEED;
+    out->organism_trail = SETTINGS_DEFAULT_ORGANISM_TRAIL;
+    out->screen_saver_minutes = SETTINGS_DEFAULT_SCREEN_SAVER_MINUTES;
+    out->screen_off_minutes = SETTINGS_DEFAULT_SCREEN_OFF_MINUTES;
 }
 
 void settings_codec_validate(app_settings_t *settings)
@@ -83,6 +103,14 @@ void settings_codec_validate(app_settings_t *settings)
     settings->brightness = clamp_int(settings->brightness, 10, 100);
     settings->mic_gain_db = clamp_int(settings->mic_gain_db, 0, 37);
     settings->output_volume = clamp_int(settings->output_volume, 0, 100);
+    settings->organism_visual = clamp_int(settings->organism_visual, 0, 10);
+    settings->organism_gain = clamp_int(settings->organism_gain, 25, 400);
+    settings->organism_speed = clamp_int(settings->organism_speed, 10, 200);
+    settings->organism_trail = clamp_int(settings->organism_trail, 0, 95);
+    settings->screen_saver_minutes =
+        clamp_int(settings->screen_saver_minutes, 0, 120);
+    settings->screen_off_minutes =
+        clamp_int(settings->screen_off_minutes, 0, 120);
 
     if (!isfinite(settings->a4_hz)) {
         settings->a4_hz = SETTINGS_DEFAULT_A4;
@@ -118,6 +146,9 @@ size_t settings_codec_serialize(const app_settings_t *settings, uint8_t *out,
     }
 
     const size_t payload = sizeof(app_settings_t);
+    if (payload > UINT16_MAX) {
+        return 0;
+    }
     const size_t total = sizeof(settings_codec_header_t) + payload +
                          SETTINGS_CRC_BYTES;
     if (capacity < total) {
@@ -149,19 +180,31 @@ bool settings_codec_deserialize(app_settings_t *settings, const uint8_t *data,
                                 size_t length)
 {
     if (settings == NULL || data == NULL ||
-        length < sizeof(settings_codec_header_t) + sizeof(app_settings_t) +
-                     SETTINGS_CRC_BYTES) {
+        length < sizeof(settings_codec_header_t) + SETTINGS_CRC_BYTES) {
         return false;
     }
 
     settings_codec_header_t header;
     memcpy(&header, data, sizeof(header));
-    if (header.magic != SETTINGS_MAGIC || header.version != SETTINGS_VERSION ||
-        header.size != sizeof(app_settings_t)) {
+    if (header.magic != SETTINGS_MAGIC) {
         return false;
     }
 
-    const size_t payload_len = sizeof(settings_codec_header_t) + header.size;
+    size_t payload_size;
+    if (header.version == SETTINGS_VERSION) {
+        payload_size = sizeof(app_settings_t);
+    } else if (header.version == SETTINGS_VERSION_V2) {
+        payload_size = offsetof(app_settings_t, screen_saver_minutes);
+    } else if (header.version == SETTINGS_VERSION_V1) {
+        payload_size = offsetof(app_settings_t, organism_visual);
+    } else {
+        return false;
+    }
+    if ((size_t)header.size != payload_size) {
+        return false;
+    }
+
+    const size_t payload_len = sizeof(settings_codec_header_t) + payload_size;
     if (length != payload_len + SETTINGS_CRC_BYTES) {
         return false;
     }
@@ -174,7 +217,8 @@ bool settings_codec_deserialize(app_settings_t *settings, const uint8_t *data,
     }
 
     app_settings_t decoded;
-    memcpy(&decoded, data + sizeof(settings_codec_header_t), header.size);
+    settings_codec_defaults(&decoded);
+    memcpy(&decoded, data + sizeof(settings_codec_header_t), payload_size);
     settings_codec_validate(&decoded);
     *settings = decoded;
     return true;

@@ -4,7 +4,18 @@
 **Status:** unscheduled; these land after the current M9–M11 plan.
 
 These are product notes, not commitments. Several have open questions at the
-bottom.
+bottom. M11's final-image 24-hour soak is waived/deferred based on the owner's
+successful real-world >24-hour run; refinements use targeted soaks instead.
+
+## In progress: Organism visuals
+
+- Ten scenes added to DRIFT. Fluids: INK, RIPPLE, AURORA, BLOOM, SPECTRA.
+  Audio data: OSCILLOGRAM, SPECTROGRAM, 3D SPECTROGRAM, VECTORSCOPE, CYMATICS.
+- Hideable panel with GAIN/SPEED/TRAIL and SAVE; selected scene and controls
+  persist in NVS v3 with v1/v2 migration. Touch is meaningful in every scene.
+- Host tests and sanitizer pass; final board panel/tuning and per-scene
+  frame-rate check is pending. Detail:
+  [`organism-visuals-validation.md`](organism-visuals-validation.md).
 
 ## Localization
 
@@ -45,12 +56,12 @@ bottom.
 
 ## Screen power
 
-- Automatic screen sleep after an idle timeout.
-- Wake on touch.
-- Sleep should turn the backlight off, pause/limit UI rendering and keep audio,
-  HA and Wi-Fi alive.
-- The wake touch must not activate the tile/control underneath the finger.
-- Timeout and wake brightness should be configurable and persisted.
+- **Implemented:** random Organism screensaver after 10 idle minutes (configurable
+  or off), backlight 0% after 20 (configurable or off), paused Organism render
+  while off, audio/HA/Wi-Fi active, and a consumed wake touch that restores
+  brightness and returns to the previous app.
+- Final 10/20 boot and physical wake-touch check remain. Detail:
+  [`screen-power-validation.md`](screen-power-validation.md).
 
 ## Lighting UX / HA model
 

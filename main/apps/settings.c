@@ -98,6 +98,9 @@ typedef struct {
     lv_obj_t *a4_value;
     lv_obj_t *a4_slider;
     lv_obj_t *da_status;
+    settings_button_t saver_button;
+    settings_button_t screen_off_button;
+    lv_obj_t *screen_status;
 
     /* Network page. */
     lv_obj_t *wifi_state;
@@ -142,6 +145,9 @@ static settings_ui_t s_ui;
 static app_settings_t s_edit;
 static lv_timer_t *s_timer;
 
+static const int s_saver_choices[] = { 0, 1, 5, 10, 15, 30, 60 };
+static const int s_screen_off_choices[] = { 0, 1, 5, 10, 20, 30, 60, 120 };
+
 static const tz_option_t s_tz_options[TZ_COUNT] = {
     {"UTC-3 (Argentina)", "<-03>3"},
     {"UTC", "UTC0"},
@@ -163,8 +169,14 @@ static const char *const s_field_names[FIELD_COUNT] = {
 };
 
 static void refresh_display_values(void);
+static void refresh_screen_power_buttons(void);
+static void format_delay(char *buf, size_t size, int minutes);
+static int next_delay_choice(int current, const int *choices, size_t count,
+                             int fallback);
 static void refresh_all_fields(void);
 static void refresh_timezone_buttons(void);
+static void persist_with_message(const char *ok_message);
+static void persist_screen_with_message(const char *ok_message);
 static void refresh_wifi_status(void);
 static void refresh_scan_ui(void);
 static void update_temperature(void);
@@ -388,6 +400,76 @@ static void refresh_display_values(void)
     label_set(s_ui.a4_value, buf);
 
     s_ui.applying = false;
+    refresh_screen_power_buttons();
+}
+
+static void refresh_screen_power_buttons(void)
+{
+    char delay[16];
+    char text[48];
+    format_delay(delay, sizeof(delay), s_edit.screen_saver_minutes);
+    snprintf(text, sizeof(text), "SCREEN SAVER  %s", delay);
+    label_set(s_ui.saver_button.label, text);
+    format_delay(delay, sizeof(delay), s_edit.screen_off_minutes);
+    snprintf(text, sizeof(text), "DISPLAY OFF  %s", delay);
+    label_set(s_ui.screen_off_button.label, text);
+}
+
+static void screen_saver_clicked_cb(lv_event_t *e)
+{
+    (void)e;
+    s_edit.screen_saver_minutes =
+        next_delay_choice(s_edit.screen_saver_minutes, s_saver_choices,
+                          sizeof(s_saver_choices) / sizeof(s_saver_choices[0]),
+                          10);
+    refresh_screen_power_buttons();
+    persist_screen_with_message("Screensaver delay saved.");
+}
+
+static void screen_off_clicked_cb(lv_event_t *e)
+{
+    (void)e;
+    s_edit.screen_off_minutes =
+        next_delay_choice(s_edit.screen_off_minutes, s_screen_off_choices,
+                          sizeof(s_screen_off_choices) /
+                              sizeof(s_screen_off_choices[0]),
+                          20);
+    refresh_screen_power_buttons();
+    persist_screen_with_message("Display-off delay saved.");
+}
+
+static void format_delay(char *buf, size_t size, int minutes)
+{
+    if (minutes <= 0) {
+        snprintf(buf, size, "OFF");
+    } else if (minutes == 1) {
+        snprintf(buf, size, "1 MIN");
+    } else {
+        snprintf(buf, size, "%d MIN", minutes);
+    }
+}
+
+static int next_delay_choice(int current, const int *choices, size_t count,
+                             int fallback)
+{
+    size_t index = 0;
+    bool found = false;
+    for (size_t i = 0; i < count; i++) {
+        if (choices[i] == current) {
+            index = i;
+            found = true;
+            break;
+        }
+    }
+    if (!found) {
+        for (size_t i = 0; i < count; i++) {
+            if (choices[i] == fallback) {
+                index = i;
+                break;
+            }
+        }
+    }
+    return choices[(index + 1) % count];
 }
 
 static esp_err_t persist_current(void)
@@ -409,6 +491,18 @@ static void persist_with_message(const char *ok_message)
     } else {
         snprintf(buf, sizeof(buf), "Save failed: %s", esp_err_to_name(err));
         status_set(s_ui.da_status, COLOR_RED, buf);
+    }
+}
+
+static void persist_screen_with_message(const char *ok_message)
+{
+    const esp_err_t err = persist_current();
+    char buf[96];
+    if (err == ESP_OK) {
+        status_set(s_ui.screen_status, COLOR_GREEN, ok_message);
+    } else {
+        snprintf(buf, sizeof(buf), "Save failed: %s", esp_err_to_name(err));
+        status_set(s_ui.screen_status, COLOR_RED, buf);
     }
 }
 
@@ -824,22 +918,38 @@ static void build_display_page(lv_obj_t *page)
     lv_label_set_long_mode(s_ui.da_status, LV_LABEL_LONG_WRAP);
 
     lv_obj_t *notes = ui_theme_card(page, 532, 0, 460, PAGE_H);
-    ui_theme_label(notes, "LIVE APPLY", &lv_font_montserrat_20, COLOR_GREEN,
+    ui_theme_label(notes, "SCREEN POWER", &lv_font_montserrat_20, COLOR_GREEN,
                    20, 16);
-    lv_obj_t *body = ui_theme_label(
+    make_button(notes, "SCREEN SAVER  10 MIN", 20, 54, 420, 52,
+                &lv_font_montserrat_20, screen_saver_clicked_cb, NULL,
+                &s_ui.saver_button);
+    make_button(notes, "DISPLAY OFF  20 MIN", 20, 118, 420, 52,
+                &lv_font_montserrat_20, screen_off_clicked_cb, NULL,
+                &s_ui.screen_off_button);
+
+    lv_obj_t *power_help = ui_theme_label(
         notes,
-        "Brightness, microphone gain and output volume apply while you drag. "
-        "The local settings copy changes during the drag; the NVS blob is "
-        "written once when the slider is released or SAVE is pressed.\n\n"
-        "Every save calls settings_update() first, so values are validated "
-        "and clamped before settings_save() writes them.\n\n"
-        "The A4 reference is stored only. It takes effect the next time the "
-        "Tuner app starts.\n\n"
-        "RESET DEFAULTS on the SYSTEM tab restores the Kconfig values for "
-        "every setting in this app.",
-        &lv_font_montserrat_14, COLOR_MUTED, 20, 52);
-    lv_obj_set_width(body, 420);
-    lv_label_set_long_mode(body, LV_LABEL_LONG_WRAP);
+        "After the screensaver delay, a random Organism scene runs without "
+        "controls. After the display-off delay, the backlight turns off. "
+        "Audio, Wi-Fi and Home Assistant stay running.\n\n"
+        "Tap the display to restore brightness and return to the previous app. "
+        "The wake touch is consumed, so it cannot press a control underneath.",
+        &lv_font_montserrat_14, COLOR_MUTED, 20, 188);
+    lv_obj_set_width(power_help, 420);
+    lv_label_set_long_mode(power_help, LV_LABEL_LONG_WRAP);
+
+    s_ui.screen_status = ui_theme_label(notes, "", &lv_font_montserrat_14,
+                                        COLOR_MUTED, 20, 302);
+    lv_obj_set_width(s_ui.screen_status, 420);
+    lv_label_set_long_mode(s_ui.screen_status, LV_LABEL_LONG_WRAP);
+
+    lv_obj_t *fine_print = ui_theme_label(
+        notes,
+        "Brightness and audio controls apply while you drag. Delays and every "
+        "other validated setting are written to NVS on release or SAVE.",
+        &lv_font_montserrat_14, COLOR_DIM, 20, 360);
+    lv_obj_set_width(fine_print, 420);
+    lv_label_set_long_mode(fine_print, LV_LABEL_LONG_WRAP);
 }
 
 /* ------------------------------------------------------------------------- */

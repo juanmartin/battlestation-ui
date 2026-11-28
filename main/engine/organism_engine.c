@@ -1,5 +1,8 @@
 #include "organism_engine.h"
 
+#include "organism_fx.h"
+#include "organism_audio_fx.h"
+
 #include <math.h>
 #include <string.h>
 
@@ -51,6 +54,11 @@ struct organism_engine {
     int particle_count;
     organism_particle_t *particles;
     organism_field_vec_t *field;
+    organism_audio_fx_t *audio_fx;
+    organism_fx_t *fx;
+    organism_visual_t visual;
+    organism_params_t params;
+    bool clear_history;
     uint32_t rng;
     bool rotate_180;
     organism_audio_t audio;
@@ -472,6 +480,27 @@ organism_engine_t *organism_engine_create(const organism_engine_config_t *cfg)
         cfg->free(engine);
         return NULL;
     }
+    engine->fx = organism_fx_create(cfg->width, cfg->height, cfg->rotate_180,
+                                    engine->rng, cfg->alloc, cfg->free);
+    if (engine->fx == NULL) {
+        cfg->free(engine->field);
+        cfg->free(engine->particles);
+        cfg->free(engine);
+        return NULL;
+    }
+    engine->audio_fx = organism_audio_fx_create(
+        cfg->width, cfg->height, cfg->rotate_180, cfg->alloc, cfg->free);
+    if (engine->audio_fx == NULL) {
+        organism_fx_destroy(engine->fx);
+        cfg->free(engine->field);
+        cfg->free(engine->particles);
+        cfg->free(engine);
+        return NULL;
+    }
+    engine->visual = ORGANISM_VISUAL_DRIFT;
+    engine->params.gain = 100;
+    engine->params.speed = 100;
+    engine->params.trail = 60;
 
     size_t bytes = engine->pixel_count * sizeof(uint16_t);
     if (engine->buffers[0] != NULL) {
@@ -513,6 +542,8 @@ void organism_engine_destroy(organism_engine_t *engine)
         return;
     }
     organism_free_fn free_fn = engine->free_fn;
+    organism_audio_fx_destroy(engine->audio_fx);
+    organism_fx_destroy(engine->fx);
     free_fn(engine->particles);
     free_fn(engine->field);
     free_fn(engine);
@@ -523,10 +554,81 @@ void organism_engine_set_audio(organism_engine_t *engine, const organism_audio_t
     if (engine == NULL || audio == NULL) {
         return;
     }
+    engine->audio = *audio;
     engine->audio.bass = sanitize_unit(audio->bass);
     engine->audio.mid = sanitize_unit(audio->mid);
     engine->audio.treble = sanitize_unit(audio->treble);
     engine->audio.level = sanitize_unit(audio->level);
+    if (!isfinite(engine->audio.dominant_hz) || engine->audio.dominant_hz < 0.0f) {
+        engine->audio.dominant_hz = 0.0f;
+    }
+    if (engine->audio.wave_count > ORGANISM_WAVE_SAMPLES) {
+        engine->audio.wave_count = ORGANISM_WAVE_SAMPLES;
+    }
+}
+
+void organism_engine_set_visual(organism_engine_t *engine,
+                                organism_visual_t visual)
+{
+    if (engine == NULL || visual < 0 || visual >= ORGANISM_VISUAL_COUNT ||
+        visual == engine->visual) {
+        return;
+    }
+    engine->visual = visual;
+    engine->clear_history = true;
+    organism_fx_reset(engine->fx, visual);
+    organism_audio_fx_reset(engine->audio_fx, visual);
+}
+
+organism_visual_t organism_engine_get_visual(const organism_engine_t *engine)
+{
+    return engine != NULL ? engine->visual : ORGANISM_VISUAL_DRIFT;
+}
+
+void organism_engine_set_params(organism_engine_t *engine,
+                                const organism_params_t *params)
+{
+    if (engine == NULL) {
+        return;
+    }
+    organism_params_t clean = { 100, 100, 60 };
+    if (params != NULL) {
+        clean = *params;
+    }
+    if (clean.gain < 25) {
+        clean.gain = 25;
+    } else if (clean.gain > 400) {
+        clean.gain = 400;
+    }
+    if (clean.speed < 10) {
+        clean.speed = 10;
+    } else if (clean.speed > 200) {
+        clean.speed = 200;
+    }
+    if (clean.trail < 0) {
+        clean.trail = 0;
+    } else if (clean.trail > 95) {
+        clean.trail = 95;
+    }
+    engine->params = clean;
+}
+
+static uint8_t scale_audio_u8(uint8_t value, int gain)
+{
+    int scaled = value * gain / 100;
+    return (uint8_t)(scaled > 255 ? 255 : scaled);
+}
+
+static int16_t scale_audio_sample(int16_t value, int gain)
+{
+    int32_t scaled = (int32_t)value * gain / 100;
+    if (scaled > INT16_MAX) {
+        return INT16_MAX;
+    }
+    if (scaled < INT16_MIN) {
+        return INT16_MIN;
+    }
+    return (int16_t)scaled;
 }
 
 void organism_engine_set_touch(organism_engine_t *engine, const organism_touch_t *touch)
@@ -570,6 +672,10 @@ static void render_frame(organism_engine_t *engine, uint16_t *dst, const uint16_
     if (engine == NULL || dst == NULL) {
         return;
     }
+    if (engine->clear_history) {
+        src = NULL;
+        engine->clear_history = false;
+    }
 
     engine->smooth.bass = smooth_toward(engine->smooth.bass, engine->audio.bass, 0.35f);
     engine->smooth.mid = smooth_toward(engine->smooth.mid, engine->audio.mid, 0.25f);
@@ -577,10 +683,40 @@ static void render_frame(organism_engine_t *engine, uint16_t *dst, const uint16_
         smooth_toward(engine->smooth.treble, engine->audio.treble, 0.25f);
     engine->smooth.level = smooth_toward(engine->smooth.level, engine->audio.level, 0.25f);
 
-    const float bass = engine->smooth.bass;
-    const float mid = engine->smooth.mid;
-    const float treble = engine->smooth.treble;
-    const float level = engine->smooth.level;
+    const float gain = (float)engine->params.gain / 100.0f;
+    const float bass = sanitize_unit(engine->smooth.bass * gain);
+    const float mid = sanitize_unit(engine->smooth.mid * gain);
+    const float treble = sanitize_unit(engine->smooth.treble * gain);
+    const float level = sanitize_unit(engine->smooth.level * gain);
+
+    if (engine->visual != ORGANISM_VISUAL_DRIFT) {
+        organism_audio_t fx_audio = engine->audio;
+        fx_audio.bass = bass;
+        fx_audio.mid = mid;
+        fx_audio.treble = treble;
+        fx_audio.level = level;
+        for (int i = 0; i < ORGANISM_AUDIO_BANDS; i++) {
+            fx_audio.bands[i] = scale_audio_u8(fx_audio.bands[i],
+                                               engine->params.gain);
+        }
+        for (int i = 0; i < ORGANISM_SPECTRUM_BINS; i++) {
+            fx_audio.spectrum[i] = scale_audio_u8(fx_audio.spectrum[i],
+                                                  engine->params.gain);
+        }
+        for (int i = 0; i < fx_audio.wave_count; i++) {
+            fx_audio.wave_l[i] = scale_audio_sample(fx_audio.wave_l[i],
+                                                    engine->params.gain);
+            fx_audio.wave_r[i] = scale_audio_sample(fx_audio.wave_r[i],
+                                                    engine->params.gain);
+        }
+        if (engine->visual >= ORGANISM_VISUAL_OSCILLOGRAM) {
+            organism_audio_fx_render(engine->audio_fx, &fx_audio, &engine->touch,
+                                     &engine->params, dst, src);
+        } else {
+            organism_fx_render(engine->fx, &fx_audio, &engine->touch, dst);
+        }
+        return;
+    }
 
     int32_t speed_q4 = 8 + (int32_t)(bass * 44.0f + mid * 18.0f + 0.5f);
     /* Loudness brings more of the particle pool into play. The rest of the

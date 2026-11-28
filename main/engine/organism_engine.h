@@ -5,6 +5,24 @@
 #include <stdint.h>
 
 #define ORGANISM_BUFFER_COUNT 3u
+#define ORGANISM_AUDIO_BANDS 16
+#define ORGANISM_SPECTRUM_BINS 128
+#define ORGANISM_WAVE_SAMPLES 256
+
+typedef enum {
+    ORGANISM_VISUAL_DRIFT = 0,
+    ORGANISM_VISUAL_INK,
+    ORGANISM_VISUAL_RIPPLE,
+    ORGANISM_VISUAL_AURORA,
+    ORGANISM_VISUAL_BLOOM,
+    ORGANISM_VISUAL_SPECTRA,
+    ORGANISM_VISUAL_OSCILLOGRAM,
+    ORGANISM_VISUAL_SPECTROGRAM,
+    ORGANISM_VISUAL_SPECTROGRAM_3D,
+    ORGANISM_VISUAL_VECTORSCOPE,
+    ORGANISM_VISUAL_CYMATICS,
+    ORGANISM_VISUAL_COUNT
+} organism_visual_t;
 
 typedef void *(*organism_alloc_fn)(size_t size);
 typedef void (*organism_free_fn)(void *ptr);
@@ -25,7 +43,19 @@ typedef struct {
     float mid;     /* 0..1 */
     float treble;  /* 0..1 */
     float level;   /* 0..1 */
+    uint8_t bands[ORGANISM_AUDIO_BANDS]; /* normalized 0..255 */
+    uint8_t spectrum[ORGANISM_SPECTRUM_BINS]; /* grouped FFT bins, 0..255 */
+    int16_t wave_l[ORGANISM_WAVE_SAMPLES];
+    int16_t wave_r[ORGANISM_WAVE_SAMPLES];
+    uint16_t wave_count; /* oldest-first valid samples in the array prefix */
+    float dominant_hz;   /* strongest interpolated FFT bin; 0 when invalid */
 } organism_audio_t;
+
+typedef struct {
+    int gain;   /* 25..400 percent */
+    int speed;  /* 10..200 percent */
+    int trail;  /* 0..95 percent persistence */
+} organism_params_t;
 
 typedef struct {
     int16_t x;
@@ -48,6 +78,15 @@ void organism_engine_destroy(organism_engine_t *engine);
 
 /* Clamped to 0..1; NaN/Inf is treated as 0. Copies the latest input. */
 void organism_engine_set_audio(organism_engine_t *engine, const organism_audio_t *audio);
+
+/* Selects one of six scenes and clears the old scene's trail history. */
+void organism_engine_set_visual(organism_engine_t *engine,
+                                organism_visual_t visual);
+organism_visual_t organism_engine_get_visual(const organism_engine_t *engine);
+
+/* Live visual tuning; NULL restores the defaults (100/100/60). */
+void organism_engine_set_params(organism_engine_t *engine,
+                                const organism_params_t *params);
 
 /* An active point attracts and swirls nearby particles; a strong bass beat
  * repels them. Each inactive -> active transition also starts a visible
