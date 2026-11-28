@@ -12,11 +12,11 @@ validation gates.
 | M4 — Integrated probe | **Done** 2026-11-06 | All paths concurrent, soaks |
 | M5 — Launcher shell | **Done**, merged | App switching, no leak |
 | M6 — Shared audio service + analysis | **Done** 2026-11-06 | Analysis < 5 ms/frame |
-| M7 — Dashboard + Home Assistant | **In progress** | 4 lights, clock, weather, detail views |
+| M7 — Dashboard + Home Assistant | **Real HA verified** 2026-11-27 | Four group panels, color/temp/effects/scripts; touch/soak pending |
 | M8 — Generative organism | **In progress** | ≥ 30 fps, no UI stall |
 | M9 — Tuner + tone lab | **Done** `m9` | 30-min soak, low-E guitar |
 | M10 — Settings and provisioning | **Done** `m10` | Manual scan/timezone, HA, soak |
-| M11 — Stabilization | Planned | 24 h soak, graceful degradation |
+| M11 — Stabilization | Targeted refinement soaks | 24 h waived/deferred after real >24 h run |
 
 ## M0 — Environment and board identity
 
@@ -103,15 +103,16 @@ configuration are defined in
 - HA client stubbed: “not configured/offline” state, no fake data.
 - **Result:** implemented; dashboard mounted/unmounted 25 times in the
   100-switch self-test with child delta 0 and no errors/stalls; 30 s device
-  smoke passed. Visual check pending.
+  smoke passed. Real HA verified; on-screen touch pass pending.
 
 **M7b — integration**
 - HA WebSocket + REST client, state sync and four light entities.
 - Weather from an HA weather entity.
 - Reconnect after Wi-Fi/HA drop; 30-minute soak.
 - **Result:** WS auth/subscribe, four light states, weather, REST on/off
-  commands and WS pushes validated against a local mock HA. Real HA, visual
-  check and the 30-minute soak remain.
+  commands and WS pushes validated against a local mock HA. Real HA verified
+  2026-11-27 with four group panels, color/temperature/RGB/effects and
+  per-panel scripts; on-screen touch pass and the 30-minute soak remain.
 
 - **Accept:** clock and weather update; four lights reflect HA state and command
   in < 500 ms; state push < 1 s; detail open/close < 100 ms; dashboard ≥ 30 fps;
@@ -179,8 +180,25 @@ One app with three related tools; all audio goes through `audio_service`
   error injection (AP off, HA off, invalid token, unplug speaker).
 - **Accept:** no reboot/leak; heap/PSRAM high-water documented; graceful
   degradation; final memory/performance report.
+- **Decision:** the final-image 24-hour gate is waived/deferred using the owner's
+  successful real-world >24-hour run. Use short targeted soaks for refinements;
+  error injection and final memory reporting remain available as needed.
 
-## Post-M11 backlog
+## Post-M11 refinements
+
+- **Organism visuals, in progress:** ten new scenes alongside DRIFT. Fluids are
+  INK/RIPPLE/AURORA/BLOOM/SPECTRA; audio data now drives OSCILLOGRAM,
+  SPECTROGRAM, 3D SPECTROGRAM, VECTORSCOPE and CYMATICS. A hideable panel tunes
+  GAIN/SPEED/TRAIL and saves the scene plus parameters in NVS v3 (v1/v2
+  migrate). Host suite 8/8, sanitizer clean; board feel/per-scene performance
+  remains. Detail: [`organism-visuals-validation.md`](organism-visuals-validation.md).
+- **Screen power, implemented:** random controls-free Organism screensaver after
+  10 idle minutes and backlight 0% after 20, both configurable in Settings; wake
+  restores brightness and returns to the previous app. Shortened 1/2-minute
+  timing and the final 10/20 boot passed; physical wake touch remains. Detail:
+  [`screen-power-validation.md`](screen-power-validation.md).
+
+## Backlog
 
 Unscheduled product ideas captured for after the current plan. Details and open
 questions: [`backlog.md`](backlog.md).

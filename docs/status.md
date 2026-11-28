@@ -1,8 +1,15 @@
 # Status
 
-**As of:** 2026-11-13  
-**Milestone:** M10 settings/provisioning merged and tagged; manual
-scan/timezone/HA checks and soak pending  
+**As of:** 2026-11-27  
+**Milestone:** M10 merged/tagged; M7b real Home Assistant four-panel dashboard
+verified; Organism 11-scene visual refinement and screen-power idle stages
+implemented. Organism now
+has 11 scenes, including five audio-data visualizations and a persisted control
+panel. Screen power adds a random screensaver and backlight-off stage, both
+configurable in Settings. Board feel/per-scene performance, wake-touch, and the
+four-panel on-screen touch pass + 30-minute HA soak remain. M11's 24-hour soak
+is waived/deferred after the owner's real-world >24-hour run.
+
 **Firmware tag:** `bringup-m1` (bring-up), `m6` (audio), `m7` (dashboard/HA),
 `m8` (organism), `m8.1` (touch + density), `m9` (tuner/tone/metronome),
 `m10` (settings/provisioning)
@@ -80,14 +87,17 @@ No filesystem, no OTA slots. Settings (when added) go to a small NVS namespace.
 | BLE through C6 | Not validated | Separate milestone; not required for M5–M8 |
 | Wi-Fi latency | 30.9 ms avg, 1.6% loss | Acceptable for HA; tune later |
 | dBFS calibration | Not calibrated | Displayed value is relative digital level, not dB SPL |
-| HA integration | Not started | M7 |
+| HA integration | **Real HA verified** 2026-11-27 | On-screen touch pass, 30-min soak |
 | Launcher / app manager | **Done**, merged | Touch and brightness verified 2026-11-07 |
 | M6 audio service | **Done**, merged | — |
-| M7a dashboard shell | Branch `m7-dashboard` | Visual check |
-| M7b HA transport/weather | Mock-validated | Real HA + 30-min soak |
+| M7a dashboard shell | **Real HA verified** 2026-11-27 | On-screen touch pass |
+| M7b HA transport/weather | **Real HA verified** 2026-11-27 | 30-min soak, fault injection |
 | M8 organism | **Merged** `m8.1` | Full 30-min soak at final density |
 | M9 tuner + tone lab | **Merged** `m9` | 30-min soak, low-E guitar |
 | M10 settings/provisioning | **Merged** `m10` | Manual scan/timezone, HA, soak |
+| Organism visual refinement | Implemented and built | Final flash, board feel/performance, targeted soak |
+| Screen saver / display off | Implemented; final 10/20 boot passed | Wake-touch check |
+| M11 24-hour soak | **Waived/deferred** | Owner's successful real-world >24-hour run |
 
 ## M5 launcher shell
 
@@ -146,8 +156,8 @@ Detail: [`m6-audio-validation.md`](m6-audio-validation.md).
 
 ## M7 dashboard + Home Assistant (branch `m7-dashboard`)
 
-Implemented and mock-validated; visual check, real HA and a 30-minute soak
-remain.
+Real Home Assistant verified 2026-11-27; an on-screen touch pass and a
+30-minute soak remain.
 
 - Card grid: clock, weather, status and four light cards.
 - Fullscreen detail view per card; BACK returns; dashboard stays mounted.
@@ -161,6 +171,21 @@ remain.
   PSRAM delta 0, no errors/stalls.
 - Mock HA: WS auth/subscribe, four light states, weather, REST on/off commands,
   WS light/weather pushes; initial WS error/disconnect reconnected.
+- Real HA 2026.11.2 at `http://192.168.1.254:8123`; board at `192.168.1.62`.
+  Four panels map to `light.quincho` (4 bondis), `light.living` (2 veladores),
+  `light.bedroom_cuarto` and `light.living_room_dj`.
+- Brightness is **0–255**. Detail views discover `supported_color_modes`,
+  `supported_features` and `effect_list`, and expose color temperature, RGB
+  presets, effect buttons and per-panel scene/animate scripts. Unsupported
+  controls are hidden.
+- Each panel derives `script.<light-base>_fx`, called with
+  `fx_mode: scene|animate`; `script.turn_off` stops an animation. The source is
+  `server/homeassistant/config/scripts.yaml` in the workspace.
+- HA-side tests passed for all four panels: groups control every member, color
+  temperature and RGB work, and Quincho scene/animate start and stop. The board
+  received group and script state pushes for all four panels over WebSocket.
+- Open: on-screen touch/control pass, 30-minute soak, and 401/timeout fault
+  injection. The 401/offline paths are implemented but not physically injected.
 - Device smoke: launcher/audio/Wi-Fi pass, zero errors.
 - Detail: [`m7-dashboard-validation.md`](m7-dashboard-validation.md).
 
@@ -221,9 +246,41 @@ Merged to `main` and tagged `m10`; manual scan/timezone/HA checks and the
   survived). Normal launcher + Wi-Fi smoke passed; host tests 8/8.
 - Detail: [`m10-settings-validation.md`](m10-settings-validation.md).
 
+## Organism visual refinement (in progress)
+
+Eleven scenes: DRIFT plus INK/RIPPLE/AURORA/BLOOM/SPECTRA and the audio-data
+OSCILLOGRAM/SPECTROGRAM/3D SPECTROGRAM/VECTORSCOPE/CYMATICS.
+
+- Compact PANEL/PREV/NEXT bar plus a hideable panel with GAIN, SPEED, TRAIL and
+  SAVE. Scene and parameters persist through the versioned NVS blob (v3, with
+  v1/v2 migration).
+- Real stereo PCM and 128-point grouped FFT history drive the audio scenes;
+  RIPPLE/AURORA remain ambient. Control gestures never reach the canvas.
+- Host suite 8/8 (Organism 4,492 checks, settings 66), sanitizer clean, firmware
+  1,806,064 B with zero warnings. Final image boots into Organism, opens PCM
+  capture, holds DRIFT at 30.2 fps and has no errors/stalls. Panel and audio-scene
+  feel/per-scene rates still need board verification.
+- Detail: [`organism-visuals-validation.md`](organism-visuals-validation.md).
+
+## Screen power / screensaver
+
+- Defaults: random controls-free Organism scene after 10 idle minutes; backlight
+  0% after 20 idle minutes. Audio/Wi-Fi/HA continue; rendering pauses while off.
+- Wake touch restores brightness, is consumed, and returns to the previous app on
+  release. Delays are configurable on Settings → DISPLAY / AUDIO.
+- Settings blob v3 appends both delays and migrates v2/v1 records.
+- Shortened 1/2-minute hardware test: screensaver at 61.4 s, display off at
+  121.4 s, zero errors/stalls. Final 10/20 image boots with the expected NVS
+  values. Detail: [`screen-power-validation.md`](screen-power-validation.md).
+
 ## Next
 
-1. M11 stabilization: 24-hour soak, error injection, final report.
-2. Manual M10 scan/timezone/HA verification and 30-minute settings soak.
-3. Deferred: 30-minute organism and M9 soaks.
-4. Post-M11 product ideas are captured in [`backlog.md`](backlog.md).
+1. Final 10/20 boot plus physical wake-touch and wake-consumption check.
+2. Board-side Organism panel/all-scene frame-rate check, SAVE/reload and
+   real-audio soak.
+3. On-screen touch pass of the four HA dashboard panels, 30-minute live-HA soak,
+   and physical 401/timeout fault injection; plus remaining M10 manual
+   scan/timezone checks.
+4. M11 24-hour soak waived/deferred after the owner's real >24-hour run; M8/M9
+   longer soaks also remain deferred.
+5. Remaining product ideas are captured in [`backlog.md`](backlog.md).

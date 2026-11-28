@@ -15,8 +15,8 @@ static void ha_selftest_task(void *arg)
 
     vTaskDelay(pdMS_TO_TICKS(8000));
 
-    ESP_LOGI(TAG, "light 0 -> on 40%%");
-    esp_err_t err = ha_client_set_light(0, true, 40);
+    ESP_LOGI(TAG, "light 0 -> on 102/255 (40%%)");
+    esp_err_t err = ha_client_set_light(0, true, 102);
     if (err != ESP_OK) {
         ESP_LOGW(TAG, "on command failed: %s", esp_err_to_name(err));
     }
@@ -24,7 +24,7 @@ static void ha_selftest_task(void *arg)
     vTaskDelay(pdMS_TO_TICKS(3000));
 
     ESP_LOGI(TAG, "light 0 -> off");
-    err = ha_client_set_light(0, false, 40);
+    err = ha_client_set_light(0, false, 102);
     if (err != ESP_OK) {
         ESP_LOGW(TAG, "off command failed: %s", esp_err_to_name(err));
     }

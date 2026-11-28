@@ -1,10 +1,25 @@
 #pragma once
 
 #include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
 
 #include "esp_err.h"
 
 #define HA_LIGHT_COUNT 4
+#define HA_EFFECT_COUNT 4
+#define HA_EFFECT_NAME_MAX 24
+#define HA_LIGHT_NAME_MAX 32
+
+/* Bitmask built from the light's supported_color_modes attribute. */
+#define HA_COLOR_MODE_BRIGHTNESS (1u << 0)
+#define HA_COLOR_MODE_COLOR_TEMP (1u << 1)
+#define HA_COLOR_MODE_HS (1u << 2)
+#define HA_COLOR_MODE_RGB (1u << 3)
+#define HA_COLOR_MODE_XY (1u << 4)
+#define HA_COLOR_MODE_WHITE (1u << 5)
+#define HA_COLOR_MODE_RGBW (1u << 6)
+#define HA_COLOR_MODE_RGBWW (1u << 7)
 
 typedef enum {
     HA_OFFLINE,
@@ -12,10 +27,29 @@ typedef enum {
     HA_CONNECTED,
 } ha_state_t;
 
+typedef enum {
+    HA_SCRIPT_SCENE = 0,
+    HA_SCRIPT_ANIMATE = 1,
+} ha_script_mode_t;
+
 typedef struct {
     bool on;
-    int brightness;   /* 0..100 */
+    int brightness;   /* 0..255, matching HA's brightness attribute */
     bool available;
+
+    char name[HA_LIGHT_NAME_MAX];
+    uint32_t color_modes;
+    uint16_t min_color_temp_k;
+    uint16_t max_color_temp_k;
+    int color_temp_k;
+    uint8_t rgb[3];
+    char effects[HA_EFFECT_COUNT][HA_EFFECT_NAME_MAX];
+    int effect_count;
+    char effect[HA_EFFECT_NAME_MAX];
+
+    bool script_available;
+    bool script_running;
+    ha_script_mode_t script_mode;
 } ha_light_state_t;
 
 typedef struct {
@@ -33,8 +67,19 @@ bool ha_client_get_light(int index, ha_light_state_t *out);
 bool ha_client_get_weather(ha_weather_t *out);
 
 /* Queue a light command. Never blocks the caller; the worker task performs the
- * HTTP POST. Returns ESP_ERR_INVALID_STATE when HA/entity is not configured and
- * ESP_ERR_TIMEOUT when the command queue is full. */
+ * HTTP POST. brightness is 0..255. Returns ESP_ERR_INVALID_STATE when HA/entity
+ * is not configured and ESP_ERR_TIMEOUT when the command queue is full. */
 esp_err_t ha_client_set_light(int index, bool on, int brightness);
+esp_err_t ha_client_set_light_rgb(int index, uint8_t red, uint8_t green,
+                                  uint8_t blue);
+esp_err_t ha_client_set_light_temp(int index, int kelvin);
+esp_err_t ha_client_set_light_effect(int index, const char *effect);
+
+/* Each panel owns one HA script, named script.<light-base>_fx. It accepts the
+ * fx_mode variable ("scene" or "animate"). Stopping uses script.turn_off. */
+esp_err_t ha_client_run_script(int index, ha_script_mode_t mode);
+esp_err_t ha_client_stop_script(int index);
+bool ha_client_script_entity(int index, char *out, size_t out_size);
+
 const char *ha_client_light_entity(int index);
 const char *ha_client_weather_entity(void);

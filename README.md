@@ -13,8 +13,8 @@ lights), the organism and the tuner/tone lab.
 
 ## Status
 
-**Milestone:** M10 settings/provisioning merged and tagged; manual
-scan/timezone/HA checks and soak pending.
+**Milestone:** M10 merged/tagged. Organism refinement: 11 scenes plus a saved
+tuning panel flashed; panel/audio-scene performance check pending.
 
 - ESP32-P4 **rev1.3**, 32 MB flash, 32 MB PSRAM, 360 MHz.
 - EK79007 display + GT911 touch initialized at 180°.
@@ -39,7 +39,9 @@ scan/timezone/HA checks and soak pending.
   mount/unmount passed 25 cycles in the 100-switch self-test.
 - M7b HA client: WebSocket auth/subscribe, REST initial sync/commands, four
   lights and weather; validated against a local mock HA, including WS pushes
-  and an initial reconnect. Real HA and 30-minute soak pending.
+  and an initial reconnect. Real HA verified 2026-11-27: four group panels,
+  brightness 0–255, color temp/RGB/effects, per-panel scripts; 30-minute soak
+  pending.
 - M8.1 organism: touch input via a 16 ms pointer-indev poll, glow/ripple/swirl
   feedback, soft burst, and loudness-driven particle density (1,024 quiet →
   4,096 loud). Full-density hardware 30.2 fps, zero errors/watchdog.
@@ -56,8 +58,19 @@ scan/timezone/HA checks and soak pending.
   Diagnostics. Host tests 8/8; persistence verified across reset; normal
   launcher + Wi-Fi smoke passed. Scan/timezone manual check pending.
   Merged and tagged `m10`.
+- Organism refinement: eleven scenes—DRIFT and five fluid variations, plus
+  Oscillogram, Spectrogram, 3D Spectrogram, Vectorscope and Cymatics using real
+  PCM/FFT data. Hideable panel tunes Gain/Speed/Trail and saves the scene in NVS
+  v3 (v1/v2 migration). Host tests 8/8, sanitizer clean, zero warnings.
+- Screen power: random controls-free Organism screensaver after 10 idle minutes
+  and backlight-off after 20, configurable in Settings. Wake restores brightness
+  and returns to the previous app. Timing and final 10/20 boot passed; physical
+  wake-touch check pending.
 
 Full evidence and open items: [`docs/status.md`](docs/status.md).
+When working inside the parent `BATTLESTATION/` workspace alongside the Home
+Assistant stack, device inventory and NVS/HA provisioning tools, start with
+[`../AGENTS.md`](../AGENTS.md) and [`../docs/INDEX.md`](../docs/INDEX.md).
 
 ## Layout
 

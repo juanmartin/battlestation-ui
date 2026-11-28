@@ -1,6 +1,8 @@
 #include "ha_client.h"
 
+#include <math.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
 
 #include "cJSON.h"
@@ -38,10 +40,29 @@ static char s_ha_url[SETTINGS_HA_URL_MAX] = CONFIG_APP_HA_URL;
 static char s_ha_token[SETTINGS_HA_TOKEN_MAX] = CONFIG_APP_HA_TOKEN;
 static char s_weather_entity[SETTINGS_ENTITY_MAX] = CONFIG_APP_WEATHER_ENTITY;
 
+typedef enum {
+    HA_CMD_LIGHT,
+    HA_CMD_SCRIPT,
+} ha_cmd_kind_t;
+
+typedef enum {
+    HA_LIGHT_CMD_ONOFF,
+    HA_LIGHT_CMD_RGB,
+    HA_LIGHT_CMD_TEMP,
+    HA_LIGHT_CMD_EFFECT,
+} ha_light_cmd_t;
+
 typedef struct {
+    ha_cmd_kind_t kind;
+    ha_light_cmd_t light_cmd;
     int index;
     bool on;
-    int brightness;
+    int brightness; /* 0..255 */
+    uint8_t rgb[3];
+    int color_temp_k;
+    char effect[HA_EFFECT_NAME_MAX];
+    ha_script_mode_t script_mode;
+    bool script_run;
     bool sync;
 } ha_cmd_t;
 
@@ -230,18 +251,6 @@ static bool parse_brightness(const cJSON *attributes, int *out)
         return false;
     }
 
-    const cJSON *pct = cJSON_GetObjectItemCaseSensitive(attributes, "brightness_pct");
-    if (cJSON_IsNumber(pct)) {
-        int value = (int)(pct->valuedouble + 0.5);
-        if (value < 0) {
-            value = 0;
-        } else if (value > 100) {
-            value = 100;
-        }
-        *out = value;
-        return true;
-    }
-
     const cJSON *raw = cJSON_GetObjectItemCaseSensitive(attributes, "brightness");
     if (cJSON_IsNumber(raw)) {
         int value = (int)(raw->valuedouble + 0.5);
@@ -250,10 +259,255 @@ static bool parse_brightness(const cJSON *attributes, int *out)
         } else if (value > 255) {
             value = 255;
         }
-        *out = (value * 100 + 127) / 255;
+        *out = value;
+        return true;
+    }
+
+    const cJSON *pct = cJSON_GetObjectItemCaseSensitive(attributes, "brightness_pct");
+    if (cJSON_IsNumber(pct)) {
+        int value = (int)(pct->valuedouble + 0.5);
+        if (value < 0) {
+            value = 0;
+        } else if (value > 100) {
+            value = 100;
+        }
+        *out = (value * 255 + 50) / 100;
         return true;
     }
     return false;
+}
+
+static bool parse_color_modes(const cJSON *attributes, uint32_t *out)
+{
+    if (!cJSON_IsObject(attributes) || out == NULL) {
+        return false;
+    }
+
+    const cJSON *modes =
+        cJSON_GetObjectItemCaseSensitive(attributes, "supported_color_modes");
+    if (!cJSON_IsArray(modes)) {
+        return false;
+    }
+
+    uint32_t mask = 0;
+    const cJSON *item = NULL;
+    cJSON_ArrayForEach(item, modes) {
+        if (!cJSON_IsString(item)) {
+            continue;
+        }
+        const char *mode = item->valuestring;
+        if (strcmp(mode, "brightness") == 0) {
+            mask |= HA_COLOR_MODE_BRIGHTNESS;
+        } else if (strcmp(mode, "color_temp") == 0) {
+            mask |= HA_COLOR_MODE_COLOR_TEMP;
+        } else if (strcmp(mode, "hs") == 0) {
+            mask |= HA_COLOR_MODE_HS;
+        } else if (strcmp(mode, "rgb") == 0) {
+            mask |= HA_COLOR_MODE_RGB;
+        } else if (strcmp(mode, "xy") == 0) {
+            mask |= HA_COLOR_MODE_XY;
+        } else if (strcmp(mode, "white") == 0) {
+            mask |= HA_COLOR_MODE_WHITE;
+        } else if (strcmp(mode, "rgbw") == 0) {
+            mask |= HA_COLOR_MODE_RGBW;
+        } else if (strcmp(mode, "rgbww") == 0) {
+            mask |= HA_COLOR_MODE_RGBWW;
+        }
+    }
+
+    *out = mask != 0 ? mask : HA_COLOR_MODE_BRIGHTNESS;
+    return true;
+}
+
+static int parse_effect_list(const cJSON *attributes,
+                             char out[HA_EFFECT_COUNT][HA_EFFECT_NAME_MAX])
+{
+    if (!cJSON_IsObject(attributes)) {
+        return -1;
+    }
+    const cJSON *list = cJSON_GetObjectItemCaseSensitive(attributes, "effect_list");
+    if (!cJSON_IsArray(list)) {
+        return -1;
+    }
+
+    int count = 0;
+    const cJSON *item = NULL;
+    cJSON_ArrayForEach(item, list) {
+        if (!cJSON_IsString(item) || count >= HA_EFFECT_COUNT) {
+            continue;
+        }
+        strlcpy(out[count], item->valuestring, HA_EFFECT_NAME_MAX);
+        count++;
+    }
+    return count;
+}
+
+static void hs_to_rgb(float hue, float saturation, uint8_t out[3])
+{
+    hue = fmodf(hue, 360.0f);
+    if (hue < 0.0f) {
+        hue += 360.0f;
+    }
+    saturation /= 100.0f;
+    if (saturation < 0.0f) {
+        saturation = 0.0f;
+    } else if (saturation > 1.0f) {
+        saturation = 1.0f;
+    }
+
+    const float value = 1.0f;
+    const float chroma = value * saturation;
+    const float x = chroma * (1.0f - fabsf(fmodf(hue / 60.0f, 2.0f) - 1.0f));
+    const float m = value - chroma;
+    float red = 0.0f;
+    float green = 0.0f;
+    float blue = 0.0f;
+
+    if (hue < 60.0f) {
+        red = chroma;
+        green = x;
+    } else if (hue < 120.0f) {
+        red = x;
+        green = chroma;
+    } else if (hue < 180.0f) {
+        green = chroma;
+        blue = x;
+    } else if (hue < 240.0f) {
+        green = x;
+        blue = chroma;
+    } else if (hue < 300.0f) {
+        red = x;
+        blue = chroma;
+    } else {
+        red = chroma;
+        blue = x;
+    }
+
+    out[0] = (uint8_t)((red + m) * 255.0f + 0.5f);
+    out[1] = (uint8_t)((green + m) * 255.0f + 0.5f);
+    out[2] = (uint8_t)((blue + m) * 255.0f + 0.5f);
+}
+
+static bool parse_rgb(const cJSON *attributes, uint8_t out[3])
+{
+    if (!cJSON_IsObject(attributes) || out == NULL) {
+        return false;
+    }
+
+    const cJSON *rgb = cJSON_GetObjectItemCaseSensitive(attributes, "rgb_color");
+    if (cJSON_IsArray(rgb) && cJSON_GetArraySize(rgb) >= 3) {
+        for (int i = 0; i < 3; i++) {
+            const cJSON *item = cJSON_GetArrayItem(rgb, i);
+            if (!cJSON_IsNumber(item)) {
+                return false;
+            }
+            int value = (int)(item->valuedouble + 0.5);
+            if (value < 0) {
+                value = 0;
+            } else if (value > 255) {
+                value = 255;
+            }
+            out[i] = (uint8_t)value;
+        }
+        return true;
+    }
+
+    const cJSON *hs = cJSON_GetObjectItemCaseSensitive(attributes, "hs_color");
+    if (cJSON_IsArray(hs) && cJSON_GetArraySize(hs) >= 2) {
+        const cJSON *hue = cJSON_GetArrayItem(hs, 0);
+        const cJSON *sat = cJSON_GetArrayItem(hs, 1);
+        if (cJSON_IsNumber(hue) && cJSON_IsNumber(sat)) {
+            hs_to_rgb((float)hue->valuedouble, (float)sat->valuedouble, out);
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool parse_color_temp_kelvin(const cJSON *attributes, int *out)
+{
+    if (!cJSON_IsObject(attributes) || out == NULL) {
+        return false;
+    }
+
+    const cJSON *kelvin =
+        cJSON_GetObjectItemCaseSensitive(attributes, "color_temp_kelvin");
+    if (cJSON_IsNumber(kelvin)) {
+        int value = (int)(kelvin->valuedouble + 0.5);
+        if (value < 1000) {
+            value = 1000;
+        } else if (value > 10000) {
+            value = 10000;
+        }
+        *out = value;
+        return true;
+    }
+
+    const cJSON *mired = cJSON_GetObjectItemCaseSensitive(attributes, "color_temp");
+    if (cJSON_IsNumber(mired) && mired->valuedouble > 0.0) {
+        int value = (int)(1000000.0 / mired->valuedouble + 0.5);
+        if (value < 1000) {
+            value = 1000;
+        } else if (value > 10000) {
+            value = 10000;
+        }
+        *out = value;
+        return true;
+    }
+    return false;
+}
+
+static bool parse_name(const cJSON *attributes, char *out, size_t out_size)
+{
+    if (!cJSON_IsObject(attributes) || out == NULL || out_size == 0) {
+        return false;
+    }
+    const cJSON *name =
+        cJSON_GetObjectItemCaseSensitive(attributes, "friendly_name");
+    if (!cJSON_IsString(name)) {
+        return false;
+    }
+    strlcpy(out, name->valuestring, out_size);
+    return true;
+}
+
+static bool parse_effect(const cJSON *attributes, char *out, size_t out_size)
+{
+    if (!cJSON_IsObject(attributes) || out == NULL || out_size == 0) {
+        return false;
+    }
+    const cJSON *effect = cJSON_GetObjectItemCaseSensitive(attributes, "effect");
+    if (!cJSON_IsString(effect)) {
+        return false;
+    }
+    strlcpy(out, effect->valuestring, out_size);
+    return true;
+}
+
+static const char *light_base(const char *entity)
+{
+    if (entity == NULL) {
+        return "";
+    }
+    return strncmp(entity, "light.", 6) == 0 ? entity + 6 : entity;
+}
+
+bool ha_client_script_entity(int index, char *out, size_t out_size)
+{
+    if (out == NULL || out_size == 0 || index < 0 || index >= HA_LIGHT_COUNT) {
+        return false;
+    }
+    const char *entity = s_light_entities[index];
+    if (!entity_configured(entity)) {
+        out[0] = '\0';
+        return false;
+    }
+    const int written = snprintf(out, out_size, "script.%s_fx", light_base(entity));
+    if (written <= 0 || (size_t)written >= out_size) {
+        out[0] = '\0';
+        return false;
+    }
+    return true;
 }
 
 static void apply_light_json(int index, const cJSON *state_obj)
@@ -266,10 +520,27 @@ static void apply_light_json(int index, const cJSON *state_obj)
     bool on = false;
     int brightness = 0;
     bool have_brightness = false;
+    char name[HA_LIGHT_NAME_MAX] = {0};
+    bool have_name = false;
+    uint32_t color_modes = 0;
+    bool have_color_modes = false;
+    int min_k = 0;
+    int max_k = 0;
+    bool have_min_k = false;
+    bool have_max_k = false;
+    int color_temp_k = 0;
+    bool have_color_temp = false;
+    uint8_t rgb[3] = {0};
+    bool have_rgb = false;
+    char effects[HA_EFFECT_COUNT][HA_EFFECT_NAME_MAX] = {{0}};
+    int effect_count = -1;
+    char effect[HA_EFFECT_NAME_MAX] = {0};
+    bool have_effect = false;
 
     if (cJSON_IsObject(state_obj)) {
         const cJSON *state = cJSON_GetObjectItemCaseSensitive(state_obj, "state");
-        const cJSON *attributes = cJSON_GetObjectItemCaseSensitive(state_obj, "attributes");
+        const cJSON *attributes =
+            cJSON_GetObjectItemCaseSensitive(state_obj, "attributes");
 
         if (cJSON_IsString(state)) {
             if (strcmp(state->valuestring, "on") == 0) {
@@ -279,35 +550,96 @@ static void apply_light_json(int index, const cJSON *state_obj)
                 available = true;
             }
         }
-        if (available) {
+
+        if (available && cJSON_IsObject(attributes)) {
             have_brightness = parse_brightness(attributes, &brightness);
+            have_name = parse_name(attributes, name, sizeof(name));
+            have_color_modes = parse_color_modes(attributes, &color_modes);
+
+            const cJSON *min_value =
+                cJSON_GetObjectItemCaseSensitive(attributes, "min_color_temp_kelvin");
+            if (cJSON_IsNumber(min_value)) {
+                min_k = (int)(min_value->valuedouble + 0.5);
+                have_min_k = true;
+            }
+            const cJSON *max_value =
+                cJSON_GetObjectItemCaseSensitive(attributes, "max_color_temp_kelvin");
+            if (cJSON_IsNumber(max_value)) {
+                max_k = (int)(max_value->valuedouble + 0.5);
+                have_max_k = true;
+            }
+            have_color_temp = parse_color_temp_kelvin(attributes, &color_temp_k);
+            have_rgb = parse_rgb(attributes, rgb);
+            effect_count = parse_effect_list(attributes, effects);
+            have_effect = parse_effect(attributes, effect, sizeof(effect));
         }
     }
 
     portENTER_CRITICAL(&s_lock);
     ha_light_state_t *dst = &s_lights[index];
+    if (available && !have_brightness) {
+        brightness = dst->brightness;
+        if (brightness <= 0) {
+            brightness = 255;
+        }
+    }
     const bool changed = !dst->available || dst->on != on ||
                          (available && dst->brightness != brightness);
     if (!available) {
         dst->available = false;
     } else {
-        if (!have_brightness) {
-            brightness = dst->brightness;
-            if (on && brightness <= 0) {
-                brightness = 100;
-            }
-        }
         if (on && brightness < 1) {
             brightness = 1;
         }
         dst->on = on;
         dst->brightness = brightness;
         dst->available = true;
+
+        if (have_name) {
+            strlcpy(dst->name, name, sizeof(dst->name));
+        }
+        if (have_color_modes) {
+            dst->color_modes = color_modes;
+        } else if (dst->color_modes == 0) {
+            dst->color_modes = HA_COLOR_MODE_BRIGHTNESS;
+        }
+        if (have_min_k) {
+            dst->min_color_temp_k = (uint16_t)min_k;
+        }
+        if (have_max_k) {
+            dst->max_color_temp_k = (uint16_t)max_k;
+        }
+        if (dst->min_color_temp_k == 0) {
+            dst->min_color_temp_k = 2700;
+        }
+        if (dst->max_color_temp_k == 0) {
+            dst->max_color_temp_k = 6500;
+        }
+        if (have_color_temp) {
+            dst->color_temp_k = color_temp_k;
+        } else if (dst->color_temp_k == 0) {
+            dst->color_temp_k =
+                (dst->min_color_temp_k + dst->max_color_temp_k) / 2;
+        }
+        if (have_rgb) {
+            memcpy(dst->rgb, rgb, sizeof(dst->rgb));
+        }
+        if (effect_count >= 0) {
+            memset(dst->effects, 0, sizeof(dst->effects));
+            for (int i = 0; i < effect_count && i < HA_EFFECT_COUNT; i++) {
+                strlcpy(dst->effects[i], effects[i], sizeof(dst->effects[i]));
+            }
+            dst->effect_count = effect_count;
+        }
+        if (have_effect) {
+            strlcpy(dst->effect, effect, sizeof(dst->effect));
+        }
     }
     portEXIT_CRITICAL(&s_lock);
 
     if (available && changed) {
-        ESP_LOGI(TAG, "light %d: %s %d%%", index, on ? "on" : "off", brightness);
+        ESP_LOGI(TAG, "light %d: %s %d/255", index, on ? "on" : "off",
+                 brightness);
     }
 }
 
@@ -471,6 +803,80 @@ static esp_err_t rest_get_entity(const char *entity, cJSON **out)
     return ESP_OK;
 }
 
+static void mark_script_unavailable(int index)
+{
+    if (index < 0 || index >= HA_LIGHT_COUNT) {
+        return;
+    }
+    portENTER_CRITICAL(&s_lock);
+    s_lights[index].script_available = false;
+    s_lights[index].script_running = false;
+    portEXIT_CRITICAL(&s_lock);
+}
+
+static void apply_script_json(int index, const cJSON *state_obj)
+{
+    if (index < 0 || index >= HA_LIGHT_COUNT) {
+        return;
+    }
+
+    bool available = false;
+    bool running = false;
+    if (cJSON_IsObject(state_obj)) {
+        const cJSON *state = cJSON_GetObjectItemCaseSensitive(state_obj, "state");
+        if (cJSON_IsString(state)) {
+            if (strcmp(state->valuestring, "on") == 0) {
+                available = true;
+                running = true;
+            } else if (strcmp(state->valuestring, "off") == 0) {
+                available = true;
+            }
+        }
+    }
+
+    portENTER_CRITICAL(&s_lock);
+    ha_light_state_t *dst = &s_lights[index];
+    const bool changed =
+        dst->script_available != available || dst->script_running != running;
+    dst->script_available = available;
+    dst->script_running = running;
+    if (available && running) {
+        /* The script state does not say which mode is running. A scene script
+         * normally finishes and returns to off, so an on state is an animation
+         * unless this firmware started a scene and has not seen it end yet. */
+        if (dst->script_mode != HA_SCRIPT_SCENE) {
+            dst->script_mode = HA_SCRIPT_ANIMATE;
+        }
+    }
+    portEXIT_CRITICAL(&s_lock);
+
+    if (changed) {
+        ESP_LOGI(TAG, "light %d script: %s", index,
+                 !available ? "missing" : (running ? "running" : "idle"));
+    }
+}
+
+static void sync_scripts(int index)
+{
+    char entity[SETTINGS_ENTITY_MAX];
+    if (!ha_client_script_entity(index, entity, sizeof(entity))) {
+        mark_script_unavailable(index);
+        return;
+    }
+
+    cJSON *root = NULL;
+    esp_err_t err = rest_get_entity(entity, &root);
+    if (err == ESP_OK) {
+        apply_script_json(index, root);
+        cJSON_Delete(root);
+    } else if (err == ESP_ERR_NOT_FOUND) {
+        mark_script_unavailable(index);
+    } else if (err == ESP_ERR_INVALID_STATE) {
+        s_auth_failed = true;
+        s_transport_ready = false;
+    }
+}
+
 static bool sync_all(void)
 {
     if (s_auth_failed) {
@@ -523,6 +929,17 @@ static bool sync_all(void)
     }
 
     if (transport_ok) {
+        for (int i = 0; i < HA_LIGHT_COUNT; i++) {
+            if (entity_configured(s_light_entities[i])) {
+                sync_scripts(i);
+            }
+        }
+        if (s_auth_failed) {
+            transport_ok = false;
+        }
+    }
+
+    if (transport_ok) {
         set_state(HA_CONNECTED);
     } else if (s_auth_failed) {
         set_state(HA_OFFLINE);
@@ -534,7 +951,70 @@ static bool sync_all(void)
 
 static void rest_post_command(const ha_cmd_t *cmd)
 {
-    if (cmd == NULL || cmd->index < 0 || cmd->index >= HA_LIGHT_COUNT) {
+    if (cmd == NULL) {
+        return;
+    }
+
+    if (cmd->kind == HA_CMD_SCRIPT) {
+        if (cmd->index < 0 || cmd->index >= HA_LIGHT_COUNT) {
+            return;
+        }
+
+        char entity[SETTINGS_ENTITY_MAX];
+        if (!ha_client_script_entity(cmd->index, entity, sizeof(entity))) {
+            return;
+        }
+
+        cJSON *root = cJSON_CreateObject();
+        if (root == NULL) {
+            return;
+        }
+        cJSON_AddStringToObject(root, "entity_id", entity);
+
+        const char *path;
+        if (cmd->script_run) {
+            cJSON *variables = cJSON_CreateObject();
+            if (variables != NULL) {
+                cJSON_AddStringToObject(
+                    variables, "fx_mode",
+                    cmd->script_mode == HA_SCRIPT_SCENE ? "scene" : "animate");
+                cJSON_AddItemToObject(root, "variables", variables);
+            }
+            path = "/api/services/script/turn_on";
+        } else {
+            path = "/api/services/script/turn_off";
+        }
+
+        char *body = cJSON_PrintUnformatted(root);
+        cJSON_Delete(root);
+        if (body == NULL) {
+            return;
+        }
+
+        esp_err_t err = rest_request("POST", path, body, NULL, 0);
+        cJSON_free(body);
+
+        if (err == ESP_OK) {
+            portENTER_CRITICAL(&s_lock);
+            ha_light_state_t *dst = &s_lights[cmd->index];
+            dst->script_available = true;
+            dst->script_running = cmd->script_run;
+            if (cmd->script_run) {
+                dst->script_mode = cmd->script_mode;
+            }
+            portEXIT_CRITICAL(&s_lock);
+            set_state(HA_CONNECTED);
+        } else if (err == ESP_ERR_NOT_FOUND) {
+            mark_script_unavailable(cmd->index);
+        } else if (err == ESP_ERR_INVALID_STATE) {
+            s_auth_failed = true;
+            s_transport_ready = false;
+            set_state(HA_OFFLINE);
+        }
+        return;
+    }
+
+    if (cmd->index < 0 || cmd->index >= HA_LIGHT_COUNT) {
         return;
     }
     const char *entity = s_light_entities[cmd->index];
@@ -547,27 +1027,66 @@ static void rest_post_command(const ha_cmd_t *cmd)
         return;
     }
     cJSON_AddStringToObject(root, "entity_id", entity);
-    if (cmd->on && cmd->brightness > 0) {
-        cJSON_AddNumberToObject(root, "brightness_pct", cmd->brightness);
+
+    const bool turning_off =
+        cmd->light_cmd == HA_LIGHT_CMD_ONOFF && !cmd->on;
+    const char *path = turning_off ? "/api/services/light/turn_off"
+                                   : "/api/services/light/turn_on";
+
+    if (!turning_off) {
+        if (cmd->brightness > 0) {
+            cJSON_AddNumberToObject(root, "brightness", cmd->brightness);
+        }
+        if (cmd->light_cmd == HA_LIGHT_CMD_RGB) {
+            cJSON *rgb = cJSON_CreateArray();
+            if (rgb != NULL) {
+                for (int i = 0; i < 3; i++) {
+                    cJSON_AddItemToArray(rgb, cJSON_CreateNumber(cmd->rgb[i]));
+                }
+                cJSON_AddItemToObject(root, "rgb_color", rgb);
+            }
+        } else if (cmd->light_cmd == HA_LIGHT_CMD_TEMP) {
+            cJSON_AddNumberToObject(root, "color_temp_kelvin", cmd->color_temp_k);
+        } else if (cmd->light_cmd == HA_LIGHT_CMD_EFFECT && cmd->effect[0] != '\0') {
+            cJSON_AddStringToObject(root, "effect", cmd->effect);
+        }
     }
+
     char *body = cJSON_PrintUnformatted(root);
     cJSON_Delete(root);
     if (body == NULL) {
         return;
     }
 
-    const char *path = cmd->on ? "/api/services/light/turn_on"
-                               : "/api/services/light/turn_off";
     esp_err_t err = rest_request("POST", path, body, NULL, 0);
     cJSON_free(body);
 
     if (err == ESP_OK) {
         portENTER_CRITICAL(&s_lock);
-        s_lights[cmd->index].on = cmd->on;
-        s_lights[cmd->index].brightness = cmd->brightness;
-        s_lights[cmd->index].available = true;
+        ha_light_state_t *dst = &s_lights[cmd->index];
+        if (cmd->light_cmd == HA_LIGHT_CMD_ONOFF) {
+            dst->on = cmd->on;
+            if (cmd->on && cmd->brightness > 0) {
+                dst->brightness = cmd->brightness;
+            }
+        } else {
+            dst->on = true;
+            if (cmd->brightness > 0) {
+                dst->brightness = cmd->brightness;
+            }
+            if (cmd->light_cmd == HA_LIGHT_CMD_RGB) {
+                memcpy(dst->rgb, cmd->rgb, sizeof(dst->rgb));
+            } else if (cmd->light_cmd == HA_LIGHT_CMD_TEMP) {
+                dst->color_temp_k = cmd->color_temp_k;
+            } else if (cmd->light_cmd == HA_LIGHT_CMD_EFFECT) {
+                strlcpy(dst->effect, cmd->effect, sizeof(dst->effect));
+            }
+        }
+        dst->available = true;
         portEXIT_CRITICAL(&s_lock);
         set_state(HA_CONNECTED);
+    } else if (err == ESP_ERR_NOT_FOUND) {
+        mark_light_unavailable(cmd->index);
     } else if (err == ESP_ERR_INVALID_STATE) {
         s_auth_failed = true;
         s_transport_ready = false;
@@ -699,6 +1218,16 @@ static void ws_handle_event(const cJSON *root)
     if (entity_configured(s_weather_entity) &&
         strcmp(s_weather_entity, entity_id->valuestring) == 0) {
         apply_weather_json(new_state);
+        return;
+    }
+
+    for (int i = 0; i < HA_LIGHT_COUNT; i++) {
+        char script[SETTINGS_ENTITY_MAX];
+        if (ha_client_script_entity(i, script, sizeof(script)) &&
+            strcmp(script, entity_id->valuestring) == 0) {
+            apply_script_json(i, new_state);
+            return;
+        }
     }
 }
 
@@ -978,28 +1507,130 @@ bool ha_client_get_weather(ha_weather_t *out)
     return available;
 }
 
-esp_err_t ha_client_set_light(int index, bool on, int brightness)
+static esp_err_t queue_light_cmd(const ha_cmd_t *cmd)
 {
-    if (index < 0 || index >= HA_LIGHT_COUNT || brightness < 0 || brightness > 100) {
+    if (cmd == NULL || cmd->index < 0 || cmd->index >= HA_LIGHT_COUNT) {
         return ESP_ERR_INVALID_ARG;
     }
     if (!configured() || !s_transport_ready || s_cmd_queue == NULL) {
         return ESP_ERR_INVALID_STATE;
     }
-    if (!entity_configured(s_light_entities[index])) {
+    if (cmd->kind == HA_CMD_LIGHT &&
+        !entity_configured(s_light_entities[cmd->index])) {
         return ESP_ERR_INVALID_STATE;
     }
+    if (cmd->kind == HA_CMD_SCRIPT) {
+        char entity[SETTINGS_ENTITY_MAX];
+        if (!ha_client_script_entity(cmd->index, entity, sizeof(entity))) {
+            return ESP_ERR_INVALID_STATE;
+        }
+    }
+    if (xQueueSend(s_cmd_queue, cmd, 0) != pdTRUE) {
+        return ESP_ERR_TIMEOUT;
+    }
+    return ESP_OK;
+}
 
+static int current_brightness(int index)
+{
+    portENTER_CRITICAL(&s_lock);
+    int brightness = s_lights[index].brightness;
+    portEXIT_CRITICAL(&s_lock);
+    return brightness > 0 ? brightness : 255;
+}
+
+esp_err_t ha_client_set_light(int index, bool on, int brightness)
+{
+    if (brightness < 0 || brightness > 255) {
+        return ESP_ERR_INVALID_ARG;
+    }
     ha_cmd_t cmd = {
+        .kind = HA_CMD_LIGHT,
+        .light_cmd = HA_LIGHT_CMD_ONOFF,
         .index = index,
         .on = on,
         .brightness = brightness,
         .sync = false,
     };
-    if (xQueueSend(s_cmd_queue, &cmd, 0) != pdTRUE) {
-        return ESP_ERR_TIMEOUT;
+    return queue_light_cmd(&cmd);
+}
+
+esp_err_t ha_client_set_light_rgb(int index, uint8_t red, uint8_t green,
+                                  uint8_t blue)
+{
+    ha_cmd_t cmd = {
+        .kind = HA_CMD_LIGHT,
+        .light_cmd = HA_LIGHT_CMD_RGB,
+        .index = index,
+        .on = true,
+        .brightness = index >= 0 && index < HA_LIGHT_COUNT ? current_brightness(index) : 255,
+        .sync = false,
+    };
+    cmd.rgb[0] = red;
+    cmd.rgb[1] = green;
+    cmd.rgb[2] = blue;
+    return queue_light_cmd(&cmd);
+}
+
+esp_err_t ha_client_set_light_temp(int index, int kelvin)
+{
+    if (kelvin < 1000 || kelvin > 10000) {
+        return ESP_ERR_INVALID_ARG;
     }
-    return ESP_OK;
+    ha_cmd_t cmd = {
+        .kind = HA_CMD_LIGHT,
+        .light_cmd = HA_LIGHT_CMD_TEMP,
+        .index = index,
+        .on = true,
+        .brightness = index >= 0 && index < HA_LIGHT_COUNT ? current_brightness(index) : 255,
+        .color_temp_k = kelvin,
+        .sync = false,
+    };
+    return queue_light_cmd(&cmd);
+}
+
+esp_err_t ha_client_set_light_effect(int index, const char *effect)
+{
+    if (effect == NULL || effect[0] == '\0' ||
+        strlen(effect) >= HA_EFFECT_NAME_MAX) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    ha_cmd_t cmd = {
+        .kind = HA_CMD_LIGHT,
+        .light_cmd = HA_LIGHT_CMD_EFFECT,
+        .index = index,
+        .on = true,
+        .brightness = index >= 0 && index < HA_LIGHT_COUNT ? current_brightness(index) : 255,
+        .sync = false,
+    };
+    strlcpy(cmd.effect, effect, sizeof(cmd.effect));
+    return queue_light_cmd(&cmd);
+}
+
+esp_err_t ha_client_run_script(int index, ha_script_mode_t mode)
+{
+    if (mode != HA_SCRIPT_SCENE && mode != HA_SCRIPT_ANIMATE) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    ha_cmd_t cmd = {
+        .kind = HA_CMD_SCRIPT,
+        .index = index,
+        .script_mode = mode,
+        .script_run = true,
+        .sync = false,
+    };
+    return queue_light_cmd(&cmd);
+}
+
+esp_err_t ha_client_stop_script(int index)
+{
+    ha_cmd_t cmd = {
+        .kind = HA_CMD_SCRIPT,
+        .index = index,
+        .script_run = false,
+        .sync = false,
+    };
+    return queue_light_cmd(&cmd);
 }
 
 const char *ha_client_light_entity(int index)

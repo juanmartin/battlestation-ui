@@ -232,9 +232,64 @@ the detailed document instead of duplicating it.
 - Pending: manual SCAN/CONNECT and timezone tap on the final build, real HA
   config/invalid token, 30-minute settings soak.
 
+## 2026-11-13 — Organism visuals refinement
+
+- Added five scenes alongside the original DRIFT: INK (advected dye), RIPPLE
+  (water waves), AURORA (warped curtains), BLOOM (liquid metaballs) and SPECTRA
+  (live 16-band waterfall). RIPPLE/AURORA are ambient; the others react to sound.
+- Added six rasterized top tabs with touch suppression on controls, mode-local
+  reset/destroy-safe state, live audio bands and low-resolution fluid shading.
+- Host tests 8/8; Organism now covers 3,574 checks, all-scene touch/audio
+  behavior, rotation, direct buffers and guard bytes. ASan/UBSan clean.
+- Firmware 1,794,832 B, 79% free, zero warnings. Initially flashed visual image
+  passed DRIFT hardware smoke at 30.2 fps with Wi-Fi/audio and no errors/stalls.
+- Added OSCILLOGRAM, SPECTROGRAM, 3D SPECTROGRAM, VECTORSCOPE and CYMATICS from a
+  dedicated stereo PCM reader and 128-point grouped FFT history. Added a
+  hideable PANEL with live GAIN/SPEED/TRAIL and SAVE; settings blob v2 appends
+  Organism fields and migrates v1 settings without resetting existing values.
+- Organism now covers 4,492 host checks (settings 66); all eight suites and
+  sanitizer pass. Firmware 1,806,064 B, 78% free, zero warnings. Final image
+  booted on hardware with PCM capture active and DRIFT at 30.2 fps; panel and
+  audio-scene performance/feel checks remain. Detail:
+  [`organism-visuals-validation.md`](organism-visuals-validation.md).
+
+## 2026-11-26 — Screen saver and display power
+
+- Added app-manager idle state: a random controls-free Organism screensaver after
+  10 minutes, backlight 0% after 20, and wake-on-touch that restores brightness
+  and returns to the previous app on release. The wake gesture is consumed.
+- Settings blob v3 appends both delays, configurable in Settings → DISPLAY /
+  AUDIO and migratable from v2/v1 without losing existing values.
+- Shortened 1/2-minute hardware test: screensaver at 61.4 s, display off at
+  121.4 s, zero errors/stalls. Final 10/20 image boots with the expected values;
+  physical wake-touch test remains. Detail:
+  [`screen-power-validation.md`](screen-power-validation.md).
+
+## 2026-11-27 — Four-panel Home Assistant dashboard
+
+- Connected the board to the real HA 2026.11.2 at `192.168.1.254:8123`; board
+  got `192.168.1.62`. HA URL, token, weather entity and four light entities were
+  provisioned into NVS without re-entering Wi-Fi or other settings.
+- Created two HA light group helpers (`light.quincho`, `light.living`) through
+  the HA config-flow API and deployed four `script.<base>_fx` panel scripts
+  through the script config API. No per-bulb dashboard cards.
+- Dashboard: brightness 0–255, color-temperature slider, RGB presets, effect
+  buttons, capability hiding, friendly names, and per-panel SCENE/ANIMATE
+  buttons. Group and script state arrive over WebSocket.
+- Verified HA-side: all four groups control their members, color temp and RGB;
+  Quincho scene/animate scripts start and stop. Board received all four group
+  states and script state changes over WebSocket; weather `clear-night 26.4 °C`.
+- Firmware 1,816,368 B (78% free), zero warnings; host tests 8/8.
+- Open: on-screen touch/control pass, 30-minute soak, 401/timeout fault
+  injection. Token stays in NVS; no token in firmware or git.
+
 ## Next
 
-- Merge/tag M10 after the manual scan/timezone/HA check.
-- M11 stabilization: 24-hour soak, error injection, final report.
-- Deferred: 30-minute organism and M9 soaks.
-- Post-M11 ideas: [`backlog.md`](backlog.md).
+- Boot final 10/20 image and test physical wake brightness/return/consumption.
+- Check Organism panel ergonomics, all 11 scenes, SAVE/reload persistence,
+  real-audio tuning and per-scene frame rate, then targeted soak.
+- On-screen touch pass of the four HA dashboard panels, 30-minute live-HA soak,
+  and physical 401/timeout fault injection.
+- M11 24-hour soak waived/deferred after the owner's successful >24-hour run;
+  targeted refinement soaks instead. M8/M9 longer soaks remain deferred.
+- Remaining post-plan ideas: [`backlog.md`](backlog.md).

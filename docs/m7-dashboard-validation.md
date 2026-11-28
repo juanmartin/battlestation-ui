@@ -99,13 +99,28 @@ This verifies:
 - WebSocket `state_changed` push for lights and weather;
 - reconnect after an initial WS error/disconnect.
 
+## Real Home Assistant validation (2026-11-27)
+
+- HA **2026.11.2** at `http://192.168.1.254:8123`; board got `192.168.1.62`.
+  NVS was provisioned with the HA URL, long-lived token, `weather.home` and the
+  four panel entities without touching Wi-Fi or other settings.
+- Two HA light group helpers were created through the HA config-flow API:
+  `light.quincho` (four bondis) and `light.living` (two veladores only).
+- HA-side tests passed for all four panels: group on/off reached every member,
+  brightness 0–255, color temperature, RGB and color-mode reporting. Quincho
+  `scene` and `animate` scripts started and stopped correctly.
+- The board authenticated over WebSocket and received state pushes for all four
+  group entities and the script state. Weather showed `clear-night 26.4 °C`.
+- Firmware: 1,816,368 B, 78% free, zero warnings; host tests 8/8.
+
 ## Pending
 
-- Visual check of the card layout, detail views and light controls.
-- Real HA instance and token; the mock used `light.desk`/`weather.home`.
-- 30-minute live-HA/Wi-Fi soak; only short mock runs were done.
-- TLS (`https://`/`wss://`) and mDNS are not enabled; use a LAN HTTP URL/IP in
-  M7b.
+- On-screen touch pass of the four cards, detail panels, color/temperature/
+  effect controls and SCENE/ANIMATE buttons.
+- 30-minute live-HA/Wi-Fi soak; only short real-HA runs were done.
+- 401/timeout fault injection; the code paths exist but were not physically
+  exercised.
+- TLS (`https://`/`wss://`) and mDNS are not enabled; use a LAN HTTP URL/IP.
 
 ## Known limitations
 
@@ -116,4 +131,6 @@ This verifies:
   weather/attribute payloads can be dropped. REST resync every 30 s recovers.
 - REST requests use a 4 s timeout and one worker; a slow HA can delay queued
   commands. Commands are best-effort and corrected by the next state push/sync.
-- The HA token is a compile-time Kconfig value until M10 moves it to NVS.
+- The HA token is stored in NVS (M10). The gitignored local Kconfig overlay can
+  provide build-time defaults for a fresh device, but a build using it embeds
+  the token in the app binary; prefer NVS and keep the overlay out of git.
