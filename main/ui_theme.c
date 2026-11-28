@@ -1,16 +1,31 @@
 #include "ui_theme.h"
 
+#include <string.h>
+
+/* ------------------------------------------------------------------------- */
+/* Base widgets                                                              */
+/* ------------------------------------------------------------------------- */
+
 lv_obj_t *ui_theme_card(lv_obj_t *parent, int x, int y, int w, int h)
 {
     lv_obj_t *card = lv_obj_create(parent);
     lv_obj_set_pos(card, x, y);
     lv_obj_set_size(card, w, h);
     lv_obj_remove_flag(card, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_set_style_bg_color(card, lv_color_hex(0x151B23), 0);
+    lv_obj_set_style_bg_color(card, lv_color_hex(0x161F2C), 0);
+    lv_obj_set_style_bg_grad_color(card, lv_color_hex(0x0F151E), 0);
+    lv_obj_set_style_bg_grad_dir(card, LV_GRAD_DIR_VER, 0);
     lv_obj_set_style_bg_opa(card, LV_OPA_COVER, 0);
     lv_obj_set_style_border_width(card, 1, 0);
-    lv_obj_set_style_border_color(card, lv_color_hex(0x2A3542), 0);
-    lv_obj_set_style_radius(card, 12, 0);
+    lv_obj_set_style_border_color(card, lv_color_hex(UI_COLOR_BORDER), 0);
+    lv_obj_set_style_radius(card, 16, 0);
+    /* NOTE: LVGL 9.5's clip_corner path explodes the draw-task list on this
+     * display (LVGL task never returns from the first frame), so corner
+     * clipping is done by insetting the accent bar and inner glow instead. */
+    lv_obj_set_style_shadow_width(card, 14, 0);
+    lv_obj_set_style_shadow_ofs_y(card, 5, 0);
+    lv_obj_set_style_shadow_color(card, lv_color_hex(0x000000), 0);
+    lv_obj_set_style_shadow_opa(card, LV_OPA_40, 0);
     lv_obj_set_style_pad_all(card, 0, 0);
     return card;
 }
@@ -24,4 +39,660 @@ lv_obj_t *ui_theme_label(lv_obj_t *parent, const char *text, const lv_font_t *fo
     lv_obj_set_style_text_color(label, lv_color_hex(color), 0);
     lv_obj_set_pos(label, x, y);
     return label;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Pills, accent bars and icon badges                                        */
+/* ------------------------------------------------------------------------- */
+
+static void pill_fit(lv_obj_t *pill, const char *text)
+{
+    if (pill == NULL || text == NULL) {
+        return;
+    }
+    lv_point_t size = { 0, 0 };
+    lv_text_get_size(&size, text, &lv_font_montserrat_14, 0, 0, LV_COORD_MAX,
+                     LV_TEXT_FLAG_NONE);
+    lv_obj_set_width(pill, size.x + 20);
+}
+
+lv_obj_t *ui_theme_pill(lv_obj_t *parent, const char *text, uint32_t bg_hex,
+                        uint32_t border_hex, uint32_t text_hex, int x, int y,
+                        int h, lv_obj_t **out_label)
+{
+    lv_obj_t *pill = lv_obj_create(parent);
+    lv_obj_set_pos(pill, x, y);
+    lv_obj_set_height(pill, h);
+    lv_obj_remove_flag(pill, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_remove_flag(pill, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_style_bg_color(pill, lv_color_hex(bg_hex), 0);
+    lv_obj_set_style_bg_opa(pill, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(pill, 1, 0);
+    lv_obj_set_style_border_color(pill, lv_color_hex(border_hex), 0);
+    lv_obj_set_style_radius(pill, h / 2, 0);
+    lv_obj_set_style_pad_all(pill, 0, 0);
+
+    lv_obj_t *label = ui_theme_label(pill, text, &lv_font_montserrat_14,
+                                     text_hex, 0, 0);
+    lv_obj_set_style_text_align(label, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_center(label);
+
+    pill_fit(pill, text);
+    if (out_label != NULL) {
+        *out_label = label;
+    }
+    return pill;
+}
+
+void ui_theme_pill_set(lv_obj_t *pill, lv_obj_t *label, const char *text,
+                       uint32_t bg_hex, uint32_t border_hex, uint32_t text_hex)
+{
+    if (pill == NULL) {
+        return;
+    }
+    if (label != NULL && text != NULL) {
+        const char *current = lv_label_get_text(label);
+        if (current == NULL || strcmp(current, text) != 0) {
+            lv_label_set_text(label, text);
+        }
+        pill_fit(pill, text);
+        lv_obj_set_style_text_color(label, lv_color_hex(text_hex), 0);
+    }
+    lv_obj_set_style_bg_color(pill, lv_color_hex(bg_hex), 0);
+    lv_obj_set_style_border_color(pill, lv_color_hex(border_hex), 0);
+}
+
+lv_obj_t *ui_theme_accent_bar(lv_obj_t *card, uint32_t color_hex)
+{
+    lv_obj_t *bar = lv_obj_create(card);
+    /* Inset so the straight bar never pokes past the card's 16 px corners. */
+    const int card_w = lv_obj_get_width(card);
+    const int inset = card_w > 64 ? 16 : 4;
+    lv_obj_set_pos(bar, inset, 0);
+    lv_obj_set_size(bar, card_w - inset * 2, 4);
+    lv_obj_remove_flag(bar, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_remove_flag(bar, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_style_bg_color(bar, lv_color_hex(color_hex), 0);
+    lv_obj_set_style_bg_opa(bar, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(bar, 0, 0);
+    lv_obj_set_style_radius(bar, 2, 0);
+    lv_obj_set_style_pad_all(bar, 0, 0);
+    return bar;
+}
+
+lv_obj_t *ui_theme_icon_badge(lv_obj_t *parent, int x, int y, int size,
+                              uint32_t accent_hex, const char *symbol_or_text,
+                              const lv_font_t *font, lv_obj_t **out_label)
+{
+    const uint8_t r = (uint8_t)((accent_hex >> 16) & 0xffu);
+    const uint8_t g = (uint8_t)((accent_hex >> 8) & 0xffu);
+    const uint8_t b = (uint8_t)(accent_hex & 0xffu);
+
+    lv_obj_t *badge = lv_obj_create(parent);
+    lv_obj_set_pos(badge, x, y);
+    lv_obj_set_size(badge, size, size);
+    lv_obj_remove_flag(badge, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_remove_flag(badge, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_style_bg_color(badge,
+                              lv_color_make((uint8_t)(r / 5u), (uint8_t)(g / 5u),
+                                            (uint8_t)(b / 5u)),
+                              0);
+    lv_obj_set_style_bg_opa(badge, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(badge, 1, 0);
+    lv_obj_set_style_border_color(badge, lv_color_hex(accent_hex), 0);
+    lv_obj_set_style_radius(badge, size >= 56 ? 18 : 12, 0);
+    lv_obj_set_style_shadow_width(badge, 16, 0);
+    lv_obj_set_style_shadow_color(badge, lv_color_hex(accent_hex), 0);
+    lv_obj_set_style_shadow_opa(badge, LV_OPA_40, 0);
+    lv_obj_set_style_pad_all(badge, 0, 0);
+
+    lv_obj_t *label = ui_theme_label(badge, symbol_or_text, font, accent_hex,
+                                     0, 0);
+    lv_obj_set_style_text_align(label, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_center(label);
+
+    if (out_label != NULL) {
+        *out_label = label;
+    }
+    return badge;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Kelvin -> RGB                                                             */
+/* ------------------------------------------------------------------------- */
+
+void ui_theme_kelvin_to_rgb(int kelvin, uint8_t out_rgb[3])
+{
+    static const uint8_t warm[3] = { 255, 182, 110 };
+    static const uint8_t neutral[3] = { 255, 240, 225 };
+    static const uint8_t cool[3] = { 205, 232, 255 };
+
+    if (out_rgb == NULL) {
+        return;
+    }
+    if (kelvin < 2700) {
+        kelvin = 2700;
+    } else if (kelvin > 6500) {
+        kelvin = 6500;
+    }
+
+    if (kelvin <= 4650) {
+        const int span = 4650 - 2700;
+        const int pos = kelvin - 2700;
+        for (int i = 0; i < 3; i++) {
+            out_rgb[i] = (uint8_t)(warm[i] +
+                                   ((int)neutral[i] - (int)warm[i]) * pos / span);
+        }
+    } else {
+        const int span = 6500 - 4650;
+        const int pos = kelvin - 4650;
+        for (int i = 0; i < 3; i++) {
+            out_rgb[i] = (uint8_t)(neutral[i] +
+                                   ((int)cool[i] - (int)neutral[i]) * pos / span);
+        }
+    }
+}
+
+/* ------------------------------------------------------------------------- */
+/* Procedural weather icon                                                   */
+/* ------------------------------------------------------------------------- */
+
+enum {
+    WX_SUN = 0,
+    WX_RAY_TOP,
+    WX_RAY_BOTTOM,
+    WX_RAY_LEFT,
+    WX_RAY_RIGHT,
+    WX_MOON,
+    WX_MOON_CUT,
+    WX_STAR_A,
+    WX_STAR_B,
+    WX_CLOUD_BACK,
+    WX_CLOUD_BACK_PUFF,
+    WX_CLOUD_MAIN,
+    WX_CLOUD_PUFF_A,
+    WX_CLOUD_PUFF_B,
+    WX_DROP_A,
+    WX_DROP_B,
+    WX_DROP_C,
+    WX_BOLT,
+    WX_BOLT_CORE,
+    WX_WIND_A,
+    WX_WIND_B,
+    WX_CHILD_COUNT,
+};
+
+static lv_obj_t *wx_shape(lv_obj_t *parent, int x, int y, int w, int h,
+                          int radius, uint32_t color)
+{
+    if (w < 1) {
+        w = 1;
+    }
+    if (h < 1) {
+        h = 1;
+    }
+    /* One shared style for the invariants; only color and radius stay local.
+     * The weather view builds ~300 of these shapes, so keeping the per-object
+     * style list short saves tens of KB of internal RAM. */
+    static lv_style_t shape_style;
+    static bool shape_style_ready;
+    if (!shape_style_ready) {
+        lv_style_init(&shape_style);
+        lv_style_set_bg_opa(&shape_style, LV_OPA_COVER);
+        lv_style_set_border_width(&shape_style, 0);
+        lv_style_set_pad_all(&shape_style, 0);
+        shape_style_ready = true;
+    }
+
+    lv_obj_t *shape = lv_obj_create(parent);
+    lv_obj_set_pos(shape, x, y);
+    lv_obj_set_size(shape, w, h);
+    lv_obj_remove_flag(shape, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_remove_flag(shape, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_style(shape, &shape_style, 0);
+    lv_obj_set_style_bg_color(shape, lv_color_hex(color), 0);
+    lv_obj_set_style_radius(shape, radius, 0);
+    return shape;
+}
+
+static void wx_show(lv_obj_t *obj, bool visible)
+{
+    if (visible) {
+        lv_obj_remove_flag(obj, LV_OBJ_FLAG_HIDDEN);
+    } else {
+        lv_obj_add_flag(obj, LV_OBJ_FLAG_HIDDEN);
+    }
+}
+
+lv_obj_t *ui_theme_weather_icon_create(lv_obj_t *parent, int x, int y, int size)
+{
+    if (size < 24) {
+        size = 24;
+    }
+
+    lv_obj_t *icon = lv_obj_create(parent);
+    lv_obj_set_pos(icon, x, y);
+    lv_obj_set_size(icon, size, size);
+    lv_obj_remove_flag(icon, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_remove_flag(icon, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_style_bg_opa(icon, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(icon, 0, 0);
+    lv_obj_set_style_radius(icon, 0, 0);
+    lv_obj_set_style_pad_all(icon, 0, 0);
+
+    const int s = size;
+    const int sun_d = s * 34 / 100;
+    const int dot = s * 9 / 100;
+    const int cloud_radius = s * 11 / 100;
+
+    /* Sun and rays. */
+    wx_shape(icon, s * 23 / 100, s * 17 / 100, sun_d, sun_d,
+             LV_RADIUS_CIRCLE, 0xFBBF24);
+    wx_shape(icon, s * 36 / 100, s * 4 / 100, dot, dot, LV_RADIUS_CIRCLE,
+             0xFBBF24);
+    wx_shape(icon, s * 36 / 100, s * 58 / 100, dot, dot, LV_RADIUS_CIRCLE,
+             0xFBBF24);
+    wx_shape(icon, s * 10 / 100, s * 30 / 100, dot, dot, LV_RADIUS_CIRCLE,
+             0xFBBF24);
+    wx_shape(icon, s * 66 / 100, s * 30 / 100, dot, dot, LV_RADIUS_CIRCLE,
+             0xFBBF24);
+
+    /* Moon crescent and stars. */
+    wx_shape(icon, s * 22 / 100, s * 14 / 100, s * 38 / 100, s * 38 / 100,
+             LV_RADIUS_CIRCLE, 0x38BDF8);
+    wx_shape(icon, s * 31 / 100, s * 8 / 100, s * 38 / 100, s * 38 / 100,
+             LV_RADIUS_CIRCLE, UI_COLOR_CARD);
+    wx_shape(icon, s * 70 / 100, s * 12 / 100, s * 7 / 100, s * 7 / 100,
+             LV_RADIUS_CIRCLE, 0xE2E8F0);
+    wx_shape(icon, s * 80 / 100, s * 28 / 100, s * 6 / 100, s * 6 / 100,
+             LV_RADIUS_CIRCLE, 0xE2E8F0);
+
+    /* Clouds: back slate cloud + white main cloud. */
+    wx_shape(icon, s * 8 / 100, s * 46 / 100, s * 46 / 100, s * 22 / 100,
+             cloud_radius, 0x64748B);
+    wx_shape(icon, s * 14 / 100, s * 38 / 100, s * 24 / 100, s * 24 / 100,
+             LV_RADIUS_CIRCLE, 0x64748B);
+    wx_shape(icon, s * 30 / 100, s * 48 / 100, s * 56 / 100, s * 26 / 100,
+             cloud_radius, 0xE2E8F0);
+    wx_shape(icon, s * 36 / 100, s * 34 / 100, s * 28 / 100, s * 28 / 100,
+             LV_RADIUS_CIRCLE, 0xE2E8F0);
+    wx_shape(icon, s * 58 / 100, s * 40 / 100, s * 22 / 100, s * 22 / 100,
+             LV_RADIUS_CIRCLE, 0xE2E8F0);
+
+    /* Rain drops. */
+    const int drop_w = s * 3 / 100 > 2 ? s * 3 / 100 : 2;
+    const int drop_h = s * 11 / 100 > 4 ? s * 11 / 100 : 4;
+    wx_shape(icon, s * 34 / 100, s * 74 / 100, drop_w, drop_h,
+             drop_w / 2, 0x38BDF8);
+    wx_shape(icon, s * 48 / 100, s * 74 / 100, drop_w, drop_h,
+             drop_w / 2, 0x38BDF8);
+    wx_shape(icon, s * 62 / 100, s * 74 / 100, drop_w, drop_h,
+             drop_w / 2, 0x38BDF8);
+
+    /* Lightning badge with a bright core. */
+    wx_shape(icon, s * 44 / 100, s * 62 / 100, s * 20 / 100, s * 24 / 100,
+             s * 5 / 100, 0xFBBF24);
+    wx_shape(icon, s * 50 / 100, s * 68 / 100, s * 5 / 100, s * 12 / 100,
+             2, 0xFFF7D6);
+
+    /* Wind / fog bars. */
+    wx_shape(icon, s * 12 / 100, s * 74 / 100, s * 52 / 100, s * 6 / 100, 3,
+             0x22D3EE);
+    wx_shape(icon, s * 36 / 100, s * 84 / 100, s * 50 / 100, s * 6 / 100, 3,
+             0x22D3EE);
+
+    ui_theme_weather_icon_set(icon, "sunny", 0);
+    return icon;
+}
+
+void ui_theme_weather_icon_set(lv_obj_t *icon, const char *condition,
+                               uint32_t tick)
+{
+    if (icon == NULL) {
+        return;
+    }
+    if (lv_obj_get_child_count(icon) < WX_CHILD_COUNT) {
+        return;
+    }
+    if (condition == NULL) {
+        condition = "";
+    }
+
+    bool sun = false;
+    bool moon = false;
+    bool clouds = false;
+    bool rain = false;
+    bool bolt = false;
+    bool wind = false;
+    bool fog = false;
+
+    if (strcmp(condition, "sunny") == 0 || strcmp(condition, "clear") == 0) {
+        sun = true;
+    } else if (strcmp(condition, "clear-night") == 0) {
+        moon = true;
+    } else if (strcmp(condition, "partlycloudy") == 0) {
+        sun = true;
+        clouds = true;
+    } else if (strcmp(condition, "cloudy") == 0) {
+        clouds = true;
+    } else if (strcmp(condition, "rainy") == 0 ||
+               strcmp(condition, "pouring") == 0 ||
+               strcmp(condition, "snowy") == 0 ||
+               strcmp(condition, "snowy-rainy") == 0 ||
+               strcmp(condition, "hail") == 0) {
+        clouds = true;
+        rain = true;
+    } else if (strcmp(condition, "lightning") == 0) {
+        clouds = true;
+        bolt = true;
+    } else if (strcmp(condition, "lightning-rainy") == 0) {
+        clouds = true;
+        bolt = true;
+        rain = true;
+    } else if (strcmp(condition, "windy") == 0 ||
+               strcmp(condition, "windy-variant") == 0) {
+        clouds = true;
+        wind = true;
+    } else if (strcmp(condition, "fog") == 0) {
+        clouds = true;
+        fog = true;
+    } else if (condition[0] != '\0') {
+        clouds = true;
+    }
+
+    lv_obj_t *child;
+    wx_show(lv_obj_get_child(icon, WX_SUN), sun);
+    wx_show(lv_obj_get_child(icon, WX_RAY_TOP), sun);
+    wx_show(lv_obj_get_child(icon, WX_RAY_BOTTOM), sun);
+    wx_show(lv_obj_get_child(icon, WX_RAY_LEFT), sun);
+    wx_show(lv_obj_get_child(icon, WX_RAY_RIGHT), sun);
+    wx_show(lv_obj_get_child(icon, WX_MOON), moon);
+    wx_show(lv_obj_get_child(icon, WX_MOON_CUT), moon);
+    wx_show(lv_obj_get_child(icon, WX_STAR_A), moon);
+    wx_show(lv_obj_get_child(icon, WX_STAR_B), moon);
+    wx_show(lv_obj_get_child(icon, WX_CLOUD_BACK), clouds);
+    wx_show(lv_obj_get_child(icon, WX_CLOUD_BACK_PUFF), clouds);
+    wx_show(lv_obj_get_child(icon, WX_CLOUD_MAIN), clouds);
+    wx_show(lv_obj_get_child(icon, WX_CLOUD_PUFF_A), clouds);
+    wx_show(lv_obj_get_child(icon, WX_CLOUD_PUFF_B), clouds);
+    wx_show(lv_obj_get_child(icon, WX_DROP_A), rain);
+    wx_show(lv_obj_get_child(icon, WX_DROP_B), rain);
+    wx_show(lv_obj_get_child(icon, WX_DROP_C), clouds && rain);
+    wx_show(lv_obj_get_child(icon, WX_BOLT), bolt);
+    wx_show(lv_obj_get_child(icon, WX_BOLT_CORE), bolt);
+    wx_show(lv_obj_get_child(icon, WX_WIND_A), wind || fog);
+    wx_show(lv_obj_get_child(icon, WX_WIND_B), wind || fog);
+
+    int s = lv_obj_get_width(icon);
+    if (s < 24) {
+        s = 24;
+    }
+    int bob = s / 100 + 1;
+    if (bob > 2) {
+        bob = 2;
+    }
+    const int dx = ((tick / 8u) & 1u) != 0u ? bob : -bob;
+
+    child = lv_obj_get_child(icon, WX_CLOUD_BACK);
+    lv_obj_set_pos(child, s * 8 / 100 + dx, s * 46 / 100);
+    child = lv_obj_get_child(icon, WX_CLOUD_BACK_PUFF);
+    lv_obj_set_pos(child, s * 14 / 100 + dx, s * 38 / 100);
+    child = lv_obj_get_child(icon, WX_CLOUD_MAIN);
+    lv_obj_set_pos(child, s * 30 / 100 - dx, s * 48 / 100);
+    child = lv_obj_get_child(icon, WX_CLOUD_PUFF_A);
+    lv_obj_set_pos(child, s * 36 / 100 - dx, s * 34 / 100);
+    child = lv_obj_get_child(icon, WX_CLOUD_PUFF_B);
+    lv_obj_set_pos(child, s * 58 / 100 - dx, s * 40 / 100);
+
+    const int drop_x[3] = { 34, 48, 62 };
+    for (int i = 0; i < 3; i++) {
+        child = lv_obj_get_child(icon, WX_DROP_A + i);
+        int step = (int)((tick / 3u + (uint32_t)i * 2u) % 4u);
+        lv_obj_set_pos(child, s * drop_x[i] / 100,
+                       s * 74 / 100 + step * (s / 40 > 0 ? s / 40 : 1));
+    }
+
+    child = lv_obj_get_child(icon, WX_BOLT);
+    lv_obj_set_pos(child, s * 44 / 100, s * 62 / 100);
+    child = lv_obj_get_child(icon, WX_BOLT_CORE);
+    lv_obj_set_pos(child, s * 50 / 100, s * 68 / 100);
+
+    const int wave = ((tick / 6u) % 3u) * bob;
+    child = lv_obj_get_child(icon, WX_WIND_A);
+    lv_obj_set_pos(child, s * 12 / 100 + wave, s * 74 / 100);
+    child = lv_obj_get_child(icon, WX_WIND_B);
+    lv_obj_set_pos(child, s * 36 / 100 - wave, s * 84 / 100);
+    lv_obj_set_style_bg_color(child, lv_color_hex(fog ? 0x94A3B8 : 0x22D3EE),
+                              0);
+    child = lv_obj_get_child(icon, WX_WIND_A);
+    lv_obj_set_style_bg_color(child, lv_color_hex(fog ? 0x94A3B8 : 0x22D3EE),
+                              0);
+}
+
+/* ------------------------------------------------------------------------- */
+/* Procedural Wi-Fi bars                                                     */
+/* ------------------------------------------------------------------------- */
+
+lv_obj_t *ui_theme_wifi_bars_create(lv_obj_t *parent, int x, int y)
+{
+    lv_obj_t *bars = lv_obj_create(parent);
+    lv_obj_set_pos(bars, x, y);
+    lv_obj_set_size(bars, 25, 22);
+    lv_obj_remove_flag(bars, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_remove_flag(bars, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_style_bg_opa(bars, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(bars, 0, 0);
+    lv_obj_set_style_radius(bars, 0, 0);
+    lv_obj_set_style_pad_all(bars, 0, 0);
+
+    static const int heights[4] = { 6, 11, 16, 22 };
+    for (int i = 0; i < 4; i++) {
+        lv_obj_t *bar = lv_obj_create(bars);
+        lv_obj_set_pos(bar, i * 7, 22 - heights[i]);
+        lv_obj_set_size(bar, 4, heights[i]);
+        lv_obj_remove_flag(bar, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_remove_flag(bar, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_set_style_bg_color(bar, lv_color_hex(0x263244), 0);
+        lv_obj_set_style_bg_opa(bar, LV_OPA_COVER, 0);
+        lv_obj_set_style_border_width(bar, 0, 0);
+        lv_obj_set_style_radius(bar, 1, 0);
+        lv_obj_set_style_pad_all(bar, 0, 0);
+    }
+    ui_theme_wifi_bars_set(bars, false, 0);
+    return bars;
+}
+
+void ui_theme_wifi_bars_set(lv_obj_t *bars, bool connected, int rssi)
+{
+    if (bars == NULL) {
+        return;
+    }
+
+    int active = 0;
+    if (connected) {
+        if (rssi >= -60) {
+            active = 4;
+        } else if (rssi >= -70) {
+            active = 3;
+        } else if (rssi >= -80) {
+            active = 2;
+        } else {
+            active = 1;
+        }
+    }
+    const uint32_t on_color =
+        (connected && rssi <= -72) ? UI_COLOR_AMBER : UI_COLOR_GREEN;
+
+    for (int i = 0; i < 4; i++) {
+        lv_obj_t *bar = lv_obj_get_child(bars, i);
+        if (bar == NULL) {
+            continue;
+        }
+        lv_obj_set_style_bg_color(
+            bar, lv_color_hex(i < active ? on_color : 0x263244), 0);
+    }
+}
+
+/* ------------------------------------------------------------------------- */
+/* Procedural light fixture icons                                            */
+/* ------------------------------------------------------------------------- */
+
+enum {
+    FIX_ROLE_FILL = 1,
+    FIX_ROLE_RING,
+    FIX_ROLE_MUTED,
+};
+
+static int fixture_pct(int size, int pct)
+{
+    return (size * pct + 50) / 100;
+}
+
+static lv_obj_t *fixture_shape(lv_obj_t *orb, int x, int y, int w, int h,
+                               int radius, int role, bool filled)
+{
+    lv_obj_t *shape = lv_obj_create(orb);
+    lv_obj_set_pos(shape, x, y);
+    lv_obj_set_size(shape, w, h);
+    lv_obj_remove_flag(shape, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_remove_flag(shape, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_style_bg_color(shape, lv_color_hex(0x64748B), 0);
+    lv_obj_set_style_bg_opa(shape, filled ? LV_OPA_COVER : LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(shape, role == FIX_ROLE_RING ? 2 : 0, 0);
+    lv_obj_set_style_border_color(shape, lv_color_hex(0x64748B), 0);
+    lv_obj_set_style_radius(shape, radius, 0);
+    lv_obj_set_style_pad_all(shape, 0, 0);
+    lv_obj_set_user_data(shape, (void *)(intptr_t)role);
+    return shape;
+}
+
+lv_obj_t *ui_theme_fixture_icon_create(lv_obj_t *parent, int index, int x,
+                                       int y, int size)
+{
+    if (size < 24) {
+        size = 24;
+    }
+    lv_obj_t *orb = lv_obj_create(parent);
+    lv_obj_set_pos(orb, x, y);
+    lv_obj_set_size(orb, size, size);
+    lv_obj_remove_flag(orb, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_remove_flag(orb, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_style_bg_color(orb, lv_color_hex(UI_COLOR_CARD_ALT), 0);
+    lv_obj_set_style_bg_opa(orb, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(orb, 1, 0);
+    lv_obj_set_style_border_color(orb, lv_color_hex(0x2A3748), 0);
+    lv_obj_set_style_radius(orb, size * 13 / 46, 0);
+    lv_obj_set_style_pad_all(orb, 0, 0);
+
+    const int s = size;
+    if (index == 0) {
+        const int d = fixture_pct(s, 22);
+        const int gap = fixture_pct(s, 8);
+        const int start = (s - (2 * d + gap)) / 2;
+        fixture_shape(orb, start, start, d, d, LV_RADIUS_CIRCLE,
+                      FIX_ROLE_FILL, true);
+        fixture_shape(orb, start + d + gap, start, d, d, LV_RADIUS_CIRCLE,
+                      FIX_ROLE_FILL, true);
+        fixture_shape(orb, start, start + d + gap, d, d, LV_RADIUS_CIRCLE,
+                      FIX_ROLE_FILL, true);
+        fixture_shape(orb, start + d + gap, start + d + gap, d, d,
+                      LV_RADIUS_CIRCLE, FIX_ROLE_FILL, true);
+    } else if (index == 1) {
+        const int w = fixture_pct(s, 26);
+        const int h = fixture_pct(s, 35);
+        const int top = fixture_pct(s, 21);
+        const int x1 = fixture_pct(s, 18);
+        const int x2 = fixture_pct(s, 56);
+        const int stem_w = fixture_pct(s, 9);
+        const int stem_h = fixture_pct(s, 17);
+        fixture_shape(orb, x1, top, w, h, w / 2, FIX_ROLE_FILL, true);
+        fixture_shape(orb, x2, top, w, h, w / 2, FIX_ROLE_FILL, true);
+        fixture_shape(orb, x1 + w / 2 - 1, top + h, stem_w, stem_h, 1,
+                      FIX_ROLE_MUTED, true);
+        fixture_shape(orb, x2 + w / 2 - 1, top + h, stem_w, stem_h, 1,
+                      FIX_ROLE_MUTED, true);
+    } else if (index == 2) {
+        const int d = fixture_pct(s, 39);
+        const int base_w = fixture_pct(s, 30);
+        fixture_shape(orb, (s - d) / 2, fixture_pct(s, 16), d, d,
+                      LV_RADIUS_CIRCLE, FIX_ROLE_FILL, true);
+        fixture_shape(orb, (s - base_w) / 2, fixture_pct(s, 61), base_w,
+                      fixture_pct(s, 10), 2, FIX_ROLE_MUTED, true);
+    } else {
+        const int d = fixture_pct(s, 39);
+        const int core = fixture_pct(s, 13);
+        const int ring = (s - d) / 2;
+        fixture_shape(orb, ring, fixture_pct(s, 21), d, d, LV_RADIUS_CIRCLE,
+                      FIX_ROLE_RING, false);
+        fixture_shape(orb, (s - core) / 2, (s - core) / 2, core, core,
+                      LV_RADIUS_CIRCLE, FIX_ROLE_FILL, true);
+    }
+
+    const uint8_t off_rgb[3] = { 0, 0, 0 };
+    ui_theme_fixture_icon_set(orb, false, off_rgb);
+    return orb;
+}
+
+void ui_theme_fixture_icon_set(lv_obj_t *orb, bool on, const uint8_t rgb[3])
+{
+    if (orb == NULL) {
+        return;
+    }
+
+    uint8_t r = 0;
+    uint8_t g = 0;
+    uint8_t b = 0;
+    if (on && rgb != NULL) {
+        r = rgb[0];
+        g = rgb[1];
+        b = rgb[2];
+    }
+    const uint32_t lit = ((uint32_t)r << 16) | ((uint32_t)g << 8) | b;
+    const bool lit_visible =
+        on && (r > 4 || g > 4 || b > 4);
+
+    lv_obj_set_style_border_color(
+        orb, lv_color_hex(lit_visible ? lit : (on ? 0x94A3B8 : 0x2A3748)), 0);
+    /* Colored halo when the fixture is lit; no shadow when it is dark. */
+    if (on) {
+        const lv_color_t c = lv_color_make(r, g, b);
+        lv_obj_set_style_shadow_width(orb, 22, 0);
+        lv_obj_set_style_shadow_ofs_x(orb, 0, 0);
+        lv_obj_set_style_shadow_ofs_y(orb, 0, 0);
+        lv_obj_set_style_shadow_color(orb, c, 0);
+        lv_obj_set_style_shadow_opa(orb, LV_OPA_60, 0);
+    } else {
+        lv_obj_set_style_shadow_width(orb, 0, 0);
+        lv_obj_set_style_shadow_opa(orb, LV_OPA_TRANSP, 0);
+    }
+    lv_obj_set_style_bg_color(orb,
+                              lit_visible ? lv_color_make((uint8_t)(r / 5u),
+                                                          (uint8_t)(g / 5u),
+                                                          (uint8_t)(b / 5u))
+                                          : lv_color_hex(UI_COLOR_CARD_ALT),
+                              0);
+
+    const uint32_t fill_color =
+        lit_visible ? lit : (on ? 0x94A3B8 : 0x64748B);
+    const uint32_t dim_r = (uint32_t)(r * 3u / 5u);
+    const uint32_t dim_g = (uint32_t)(g * 3u / 5u);
+    const uint32_t dim_b = (uint32_t)(b * 3u / 5u);
+    const uint32_t muted_color =
+        lit_visible ? ((dim_r << 16) | (dim_g << 8) | dim_b)
+                    : (on ? 0x64748B : 0x475569);
+
+    const uint32_t count = lv_obj_get_child_count(orb);
+    for (uint32_t i = 0; i < count; i++) {
+        lv_obj_t *shape = lv_obj_get_child(orb, i);
+        if (shape == NULL) {
+            continue;
+        }
+        const int role = (int)(intptr_t)lv_obj_get_user_data(shape);
+        const uint32_t color = role == FIX_ROLE_MUTED ? muted_color : fill_color;
+        if (role == FIX_ROLE_RING) {
+            lv_obj_set_style_border_color(shape, lv_color_hex(color), 0);
+        } else {
+            lv_obj_set_style_bg_color(shape, lv_color_hex(color), 0);
+        }
+    }
 }

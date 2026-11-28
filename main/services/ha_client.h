@@ -10,6 +10,8 @@
 #define HA_EFFECT_COUNT 4
 #define HA_EFFECT_NAME_MAX 24
 #define HA_LIGHT_NAME_MAX 32
+#define HA_FORECAST_HOURLY_COUNT 6
+#define HA_FORECAST_DAILY_COUNT 7
 
 /* Bitmask built from the light's supported_color_modes attribute. */
 #define HA_COLOR_MODE_BRIGHTNESS (1u << 0)
@@ -52,10 +54,29 @@ typedef struct {
     ha_script_mode_t script_mode;
 } ha_light_state_t;
 
+/* One forecast slot: an hour ("15:00") for hourly data or a weekday
+ * ("TODAY"/"SAT") for daily data. */
+typedef struct {
+    bool valid;
+    char label[12];
+    char condition[24];
+    float temp_high_c;
+    float temp_low_c;
+    bool has_low;
+    int precip_pct; /* 0..100, or -1 if absent */
+} ha_forecast_item_t;
+
 typedef struct {
     bool available;
     float temperature_c;
+    int humidity_pct;   /* -1 if absent */
+    float wind_speed;   /* -1.0f if absent */
+    float pressure_hpa; /* -1.0f if absent */
     char condition[32];
+    ha_forecast_item_t hourly[HA_FORECAST_HOURLY_COUNT];
+    int hourly_count;
+    ha_forecast_item_t daily[HA_FORECAST_DAILY_COUNT];
+    int daily_count;
 } ha_weather_t;
 
 /* M7b: WebSocket state push plus REST polling/commands over plain LAN HTTP.

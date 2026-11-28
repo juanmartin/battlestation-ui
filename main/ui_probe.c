@@ -9,6 +9,7 @@
 #include "esp_lv_adapter.h"
 #include "esp_log.h"
 #include "temperature_service.h"
+#include "ui_theme.h"
 #include "wifi_probe.h"
 
 static const char *TAG = "ui_probe";
@@ -117,7 +118,7 @@ static void touch_event_cb(lv_event_t *e)
     lv_label_set_text_fmt(s_touch_label, "x = %d   y = %d", (int)p.x, (int)p.y);
 
     if (s_touch_dot != NULL) {
-        lv_obj_set_pos(s_touch_dot, (int)p.x - 9, (int)p.y - 9);
+        lv_obj_set_pos(s_touch_dot, (int)p.x - 20, (int)p.y - 20);
         lv_obj_remove_flag(s_touch_dot, LV_OBJ_FLAG_HIDDEN);
         lv_obj_move_foreground(s_touch_dot);
     }
@@ -199,6 +200,7 @@ esp_err_t ui_probe_mount(lv_obj_t *parent)
                &lv_font_montserrat_14, 0x94A3B8, 34, 62);
 
     lv_obj_t *left = make_card(scr, 32, 108, 600, 372);
+    ui_theme_accent_bar(left, UI_COLOR_CYAN);
     make_label(left, "AUDIO  /  ES7210 DUAL MIC", &lv_font_montserrat_20, 0x22D3EE, 20, 14);
     s_audio_status = make_label(left, "ES7210 starting...", &lv_font_montserrat_14, 0x94A3B8, 20, 44);
 
@@ -237,6 +239,7 @@ esp_err_t ui_probe_mount(lv_obj_t *parent)
                &lv_font_montserrat_14, 0x64748B, 20, 292);
 
     lv_obj_t *right = make_card(scr, 656, 108, 336, 372);
+    ui_theme_accent_bar(right, UI_COLOR_PURPLE);
     make_label(right, "NETWORK  /  ESP32-C6", &lv_font_montserrat_20, 0x22D3EE, 16, 14);
     s_wifi_state = make_label(right, "initializing...", &lv_font_montserrat_20, 0xFBBF24, 16, 48);
     s_wifi_ip = make_label(right, "IP: ---", &lv_font_montserrat_14, 0xE2E8F0, 16, 84);
@@ -270,17 +273,63 @@ esp_err_t ui_probe_mount(lv_obj_t *parent)
 
     /* One persistent marker. Do not delete/recreate an LVGL object inside a
      * touch event callback; that can corrupt the event/draw lists and hang the
-     * UI after a number of touches. */
+     * UI after a number of touches. The marker is a crosshair ring with a
+     * center dot so the exact touchdown point is readable. */
     s_touch_dot = lv_obj_create(s_touch_overlay);
     lv_obj_remove_flag(s_touch_dot, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_remove_flag(s_touch_dot, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_add_flag(s_touch_dot, LV_OBJ_FLAG_EVENT_BUBBLE);
     lv_obj_add_flag(s_touch_dot, LV_OBJ_FLAG_HIDDEN);
-    lv_obj_set_size(s_touch_dot, 18, 18);
-    lv_obj_set_style_radius(s_touch_dot, LV_RADIUS_CIRCLE, 0);
-    lv_obj_set_style_bg_color(s_touch_dot, lv_color_hex(0x22D3EE), 0);
-    lv_obj_set_style_bg_opa(s_touch_dot, LV_OPA_COVER, 0);
+    lv_obj_set_size(s_touch_dot, 40, 40);
+    lv_obj_set_style_bg_opa(s_touch_dot, LV_OPA_TRANSP, 0);
     lv_obj_set_style_border_width(s_touch_dot, 0, 0);
+    lv_obj_set_style_radius(s_touch_dot, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_pad_all(s_touch_dot, 0, 0);
+
+    lv_obj_t *ring = lv_obj_create(s_touch_dot);
+    lv_obj_set_size(ring, 40, 40);
+    lv_obj_center(ring);
+    lv_obj_remove_flag(ring, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_remove_flag(ring, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_style_bg_opa(ring, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(ring, 1, 0);
+    lv_obj_set_style_border_color(ring, lv_color_hex(0x22D3EE), 0);
+    lv_obj_set_style_border_opa(ring, LV_OPA_70, 0);
+    lv_obj_set_style_radius(ring, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_pad_all(ring, 0, 0);
+
+    lv_obj_t *h_line = lv_obj_create(s_touch_dot);
+    lv_obj_set_pos(h_line, 0, 19);
+    lv_obj_set_size(h_line, 40, 1);
+    lv_obj_remove_flag(h_line, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_remove_flag(h_line, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_style_bg_color(h_line, lv_color_hex(0x22D3EE), 0);
+    lv_obj_set_style_bg_opa(h_line, LV_OPA_50, 0);
+    lv_obj_set_style_border_width(h_line, 0, 0);
+    lv_obj_set_style_radius(h_line, 0, 0);
+    lv_obj_set_style_pad_all(h_line, 0, 0);
+
+    lv_obj_t *v_line = lv_obj_create(s_touch_dot);
+    lv_obj_set_pos(v_line, 19, 0);
+    lv_obj_set_size(v_line, 1, 40);
+    lv_obj_remove_flag(v_line, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_remove_flag(v_line, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_style_bg_color(v_line, lv_color_hex(0x22D3EE), 0);
+    lv_obj_set_style_bg_opa(v_line, LV_OPA_50, 0);
+    lv_obj_set_style_border_width(v_line, 0, 0);
+    lv_obj_set_style_radius(v_line, 0, 0);
+    lv_obj_set_style_pad_all(v_line, 0, 0);
+
+    lv_obj_t *dot = lv_obj_create(s_touch_dot);
+    lv_obj_set_size(dot, 8, 8);
+    lv_obj_center(dot);
+    lv_obj_remove_flag(dot, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_remove_flag(dot, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_style_bg_color(dot, lv_color_hex(0x22D3EE), 0);
+    lv_obj_set_style_bg_opa(dot, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(dot, 0, 0);
+    lv_obj_set_style_radius(dot, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_pad_all(dot, 0, 0);
 
     s_timer = lv_timer_create(ui_timer_cb, 50, NULL);
     if (s_timer == NULL) {

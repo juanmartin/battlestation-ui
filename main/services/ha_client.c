@@ -4,6 +4,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
 
 #include "cJSON.h"
 #include "esp_http_client.h"
@@ -23,7 +24,9 @@ static const char *TAG = "ha_client";
  * static reassembly buffer for fragmented text frames; the WS client task is
  * the only writer. */
 #define HA_WS_RX_CAP 4096
-#define HA_REST_RX_CAP 4096
+/* Weather forecast responses (6 hourly + 7 daily slots) are ~4-6 KB. */
+#define HA_REST_RX_CAP 16384
+#define HA_REST_HTTP_BUF_SIZE 4096
 #define HA_CMD_QUEUE_DEPTH 8
 #define HA_SYNC_PERIOD_US (30 * 1000 * 1000)
 #define HA_HTTP_TIMEOUT_MS 4000
@@ -643,38 +646,255 @@ static void apply_light_json(int index, const cJSON *state_obj)
     }
 }
 
+/* ------------------------------------------------------------------------- */
+/* Weather parsing                                                           */
+/* ------------------------------------------------------------------------- */
+
+static const char *const k_weekday_short[7] = {
+    "SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT",
+};
+
+/* Days since 1970-01-01 (Howard Hinnant's civil calendar algorithm). */
+static int64_t days_from_civil(int year, int month, int day)
+{
+    int y = year;
+    y -= month <= 2;
+    const int era = (y >= 0 ? y : y - 399) / 400;
+    const unsigned yoe = (unsigned)(y - era * 400);
+    const unsigned doy =
+        (unsigned)((153 * (month + (month > 2 ? -3 : 9)) + 2) / 5 + day - 1);
+    const unsigned doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return (int64_t)era * 146097 + (int64_t)doe - 719468;
+}
+
+/* HA returns forecast datetimes as ISO-8601 UTC strings. Convert them with the
+ * configured timezone so the hourly slots read in local time. */
+static bool iso_to_local_tm(const char *iso, struct tm *out)
+{
+    int year = 0;
+    int month = 0;
+    int day = 0;
+    int hour = 0;
+    int minute = 0;
+    int second = 0;
+
+    if (iso == NULL || out == NULL) {
+        return false;
+    }
+    if (sscanf(iso, "%d-%d-%dT%d:%d:%d", &year, &month, &day, &hour, &minute,
+               &second) != 6) {
+        return false;
+    }
+    if (month < 1 || month > 12 || day < 1 || day > 31) {
+        return false;
+    }
+
+    const int64_t days = days_from_civil(year, month, day);
+    const time_t epoch =
+        (time_t)(days * 86400 +
+                 (int64_t)hour * 3600 + (int64_t)minute * 60 + second);
+    return localtime_r(&epoch, out) != NULL;
+}
+
+static void hourly_forecast_label(const char *datetime, char *out,
+                                  size_t out_size)
+{
+    struct tm local;
+    if (iso_to_local_tm(datetime, &local)) {
+        snprintf(out, out_size, "%02d:%02d", local.tm_hour, local.tm_min);
+        return;
+    }
+
+    const char *t = datetime != NULL ? strchr(datetime, 'T') : NULL;
+    if (t != NULL && strlen(t + 1) >= 5) {
+        snprintf(out, out_size, "%.5s", t + 1);
+        return;
+    }
+    strlcpy(out, "--:--", out_size);
+}
+
+static void daily_forecast_label(const char *datetime, int index, char *out,
+                                 size_t out_size)
+{
+    if (index == 0) {
+        strlcpy(out, "TODAY", out_size);
+        return;
+    }
+
+    int year = 0;
+    int month = 0;
+    int day = 0;
+    if (datetime != NULL &&
+        sscanf(datetime, "%d-%d-%d", &year, &month, &day) == 3 &&
+        month >= 1 && month <= 12 && day >= 1 && day <= 31) {
+        /* Sakamoto's day-of-week. */
+        static const int t[] = { 0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4 };
+        int y = year;
+        if (month < 3) {
+            y -= 1;
+        }
+        int dow = (y + y / 4 - y / 100 + y / 400 + t[month - 1] + day) % 7;
+        if (dow < 0) {
+            dow += 7;
+        }
+        strlcpy(out, k_weekday_short[dow], out_size);
+        return;
+    }
+    snprintf(out, out_size, "DAY %d", index + 1);
+}
+
+static void parse_forecast_item(const cJSON *item, bool is_daily, int index,
+                                ha_forecast_item_t *out)
+{
+    if (out == NULL) {
+        return;
+    }
+    memset(out, 0, sizeof(*out));
+    out->precip_pct = -1;
+
+    if (!cJSON_IsObject(item)) {
+        return;
+    }
+
+    const cJSON *condition =
+        cJSON_GetObjectItemCaseSensitive(item, "condition");
+    const cJSON *temperature =
+        cJSON_GetObjectItemCaseSensitive(item, "temperature");
+    const cJSON *templow = cJSON_GetObjectItemCaseSensitive(item, "templow");
+    const cJSON *precip = cJSON_GetObjectItemCaseSensitive(
+        item, "precipitation_probability");
+    const cJSON *datetime =
+        cJSON_GetObjectItemCaseSensitive(item, "datetime");
+
+    if (cJSON_IsNumber(temperature)) {
+        out->temp_high_c = (float)temperature->valuedouble;
+    }
+    if (cJSON_IsNumber(templow)) {
+        out->temp_low_c = (float)templow->valuedouble;
+        out->has_low = true;
+    }
+    if (cJSON_IsNumber(precip)) {
+        int pct = (int)(precip->valuedouble + 0.5);
+        if (pct < 0) {
+            pct = 0;
+        } else if (pct > 100) {
+            pct = 100;
+        }
+        out->precip_pct = pct;
+    }
+    strlcpy(out->condition,
+            cJSON_IsString(condition) ? condition->valuestring : "cloudy",
+            sizeof(out->condition));
+
+    const char *dt = cJSON_IsString(datetime) ? datetime->valuestring : NULL;
+    if (is_daily) {
+        daily_forecast_label(dt, index, out->label, sizeof(out->label));
+    } else {
+        hourly_forecast_label(dt, out->label, sizeof(out->label));
+    }
+    out->valid = true;
+}
+
+static int parse_forecast_array(const cJSON *array, ha_forecast_item_t *out,
+                                int max_count, bool is_daily)
+{
+    if (!cJSON_IsArray(array) || out == NULL || max_count <= 0) {
+        return 0;
+    }
+
+    int count = 0;
+    const cJSON *item = NULL;
+    cJSON_ArrayForEach(item, array) {
+        if (count >= max_count) {
+            break;
+        }
+        parse_forecast_item(item, is_daily, count, &out[count]);
+        count++;
+    }
+    return count;
+}
+
 static void apply_weather_json(const cJSON *state_obj)
 {
     bool available = false;
     float temperature_c = 0.0f;
+    int humidity_pct = -1;
+    float wind_speed = -1.0f;
+    float pressure_hpa = -1.0f;
     char condition[sizeof(s_weather.condition)] = {0};
+    ha_forecast_item_t fallback[HA_FORECAST_DAILY_COUNT];
+    int fallback_count = 0;
 
     if (cJSON_IsObject(state_obj)) {
         const cJSON *state = cJSON_GetObjectItemCaseSensitive(state_obj, "state");
-        const cJSON *attributes = cJSON_GetObjectItemCaseSensitive(state_obj, "attributes");
-        const cJSON *temperature = cJSON_IsObject(attributes)
-                                       ? cJSON_GetObjectItemCaseSensitive(attributes, "temperature")
-                                       : NULL;
+        const cJSON *attributes =
+            cJSON_GetObjectItemCaseSensitive(state_obj, "attributes");
+        const cJSON *temperature =
+            cJSON_IsObject(attributes)
+                ? cJSON_GetObjectItemCaseSensitive(attributes, "temperature")
+                : NULL;
 
         if (cJSON_IsString(state) && cJSON_IsNumber(temperature)) {
             available = true;
             temperature_c = (float)temperature->valuedouble;
             strlcpy(condition, state->valuestring, sizeof(condition));
         }
+
+        if (available && cJSON_IsObject(attributes)) {
+            const cJSON *humidity =
+                cJSON_GetObjectItemCaseSensitive(attributes, "humidity");
+            if (cJSON_IsNumber(humidity)) {
+                humidity_pct = (int)(humidity->valuedouble + 0.5);
+            }
+            const cJSON *wind =
+                cJSON_GetObjectItemCaseSensitive(attributes, "wind_speed");
+            if (cJSON_IsNumber(wind)) {
+                wind_speed = (float)wind->valuedouble;
+            }
+            const cJSON *pressure =
+                cJSON_GetObjectItemCaseSensitive(attributes, "pressure");
+            if (cJSON_IsNumber(pressure)) {
+                pressure_hpa = (float)pressure->valuedouble;
+            }
+
+            /* Older/other integrations expose a daily forecast array as an
+             * attribute instead of the get_forecasts service. */
+            const cJSON *forecast =
+                cJSON_GetObjectItemCaseSensitive(attributes, "forecast");
+            if (cJSON_IsArray(forecast)) {
+                fallback_count = parse_forecast_array(
+                    forecast, fallback, HA_FORECAST_DAILY_COUNT, true);
+            }
+        }
     }
 
     portENTER_CRITICAL(&s_lock);
-    const bool changed = !s_weather.available || s_weather.temperature_c != temperature_c ||
+    const bool changed = !s_weather.available ||
+                         s_weather.temperature_c != temperature_c ||
+                         s_weather.humidity_pct != humidity_pct ||
+                         s_weather.wind_speed != wind_speed ||
+                         s_weather.pressure_hpa != pressure_hpa ||
                          strcmp(s_weather.condition, condition) != 0;
     s_weather.available = available;
     if (available) {
         s_weather.temperature_c = temperature_c;
+        s_weather.humidity_pct = humidity_pct;
+        s_weather.wind_speed = wind_speed;
+        s_weather.pressure_hpa = pressure_hpa;
         memcpy(s_weather.condition, condition, sizeof(s_weather.condition));
+        /* Hourly/daily arrays are owned by the REST forecast sync; a
+         * WebSocket state push must never wipe them. */
+        if (s_weather.daily_count == 0 && fallback_count > 0) {
+            memcpy(s_weather.daily, fallback,
+                   sizeof(fallback[0]) * (size_t)fallback_count);
+            s_weather.daily_count = fallback_count;
+        }
     }
     portEXIT_CRITICAL(&s_lock);
 
     if (available && changed) {
-        ESP_LOGI(TAG, "weather: %s %.1f C", condition, temperature_c);
+        ESP_LOGI(TAG, "weather: %s %.1f C %d%% %.1f", condition, temperature_c,
+                 humidity_pct, wind_speed);
     }
 }
 
@@ -722,7 +942,7 @@ static esp_err_t rest_request(const char *method, const char *path, const char *
     esp_http_client_config_t config = {
         .url = url,
         .timeout_ms = HA_HTTP_TIMEOUT_MS,
-        .buffer_size = HA_REST_RX_CAP,
+        .buffer_size = HA_REST_HTTP_BUF_SIZE,
         .buffer_size_tx = 2048,
         .disable_auto_redirect = true,
         .event_handler = http_event_cb,
@@ -877,6 +1097,83 @@ static void sync_scripts(int index)
     }
 }
 
+static void sync_weather_forecast_type(const char *entity, const char *type,
+                                       bool is_daily)
+{
+    if (!entity_configured(entity)) {
+        return;
+    }
+
+    cJSON *request = cJSON_CreateObject();
+    if (request == NULL) {
+        return;
+    }
+    cJSON_AddStringToObject(request, "entity_id", entity);
+    cJSON_AddStringToObject(request, "type", type);
+
+    char *body = cJSON_PrintUnformatted(request);
+    cJSON_Delete(request);
+    if (body == NULL) {
+        return;
+    }
+
+    esp_err_t err = rest_request(
+        "POST", "/api/services/weather/get_forecasts?return_response", body,
+        s_rest_rx, sizeof(s_rest_rx));
+    cJSON_free(body);
+    if (err != ESP_OK) {
+        /* Integrations that only provide the other forecast type answer 400
+         * here. Keep whatever arrays are already known. */
+        ESP_LOGI(TAG, "weather %s forecast unavailable", type);
+        return;
+    }
+
+    cJSON *root = cJSON_Parse(s_rest_rx);
+    if (root == NULL) {
+        ESP_LOGW(TAG, "Invalid %s forecast JSON", type);
+        return;
+    }
+
+    const cJSON *service_response =
+        cJSON_GetObjectItemCaseSensitive(root, "service_response");
+    const cJSON *container =
+        cJSON_IsObject(service_response) ? service_response : root;
+    const cJSON *entity_obj =
+        cJSON_GetObjectItemCaseSensitive(container, entity);
+    const cJSON *forecast = NULL;
+    if (cJSON_IsObject(entity_obj)) {
+        forecast = cJSON_GetObjectItemCaseSensitive(entity_obj, "forecast");
+    } else if (cJSON_IsArray(entity_obj)) {
+        forecast = entity_obj;
+    }
+    if (!cJSON_IsArray(forecast)) {
+        cJSON_Delete(root);
+        return;
+    }
+
+    ha_forecast_item_t items[HA_FORECAST_DAILY_COUNT];
+    const int max_count =
+        is_daily ? HA_FORECAST_DAILY_COUNT : HA_FORECAST_HOURLY_COUNT;
+    const int count = parse_forecast_array(forecast, items, max_count, is_daily);
+    cJSON_Delete(root);
+
+    if (count <= 0) {
+        return;
+    }
+
+    portENTER_CRITICAL(&s_lock);
+    if (is_daily) {
+        memcpy(s_weather.daily, items, sizeof(items[0]) * (size_t)count);
+        s_weather.daily_count = count;
+    } else {
+        memcpy(s_weather.hourly, items, sizeof(items[0]) * (size_t)count);
+        s_weather.hourly_count = count;
+    }
+    portEXIT_CRITICAL(&s_lock);
+
+    ESP_LOGI(TAG, "weather %s forecast: %d slot(s)", type, count);
+}
+
 static bool sync_all(void)
 {
     if (s_auth_failed) {
@@ -916,6 +1213,8 @@ static bool sync_all(void)
             if (err == ESP_OK) {
                 apply_weather_json(root);
                 cJSON_Delete(root);
+                sync_weather_forecast_type(weather_entity, "hourly", false);
+                sync_weather_forecast_type(weather_entity, "daily", true);
             } else if (err == ESP_ERR_NOT_FOUND) {
                 mark_weather_unavailable();
             } else {

@@ -13,6 +13,7 @@
 #include "freertos/task.h"
 #include "sdkconfig.h"
 #include "settings.h"
+#include "ui_theme.h"
 
 static const char *TAG = "app_manager";
 
@@ -72,21 +73,23 @@ static void add_home_button(void)
     }
 
     lv_obj_t *btn = lv_obj_create(s_content);
-    lv_obj_set_pos(btn, BSP_LCD_H_RES - 32 - 78, 16);
-    lv_obj_set_size(btn, 78, 36);
+    lv_obj_set_pos(btn, BSP_LCD_H_RES - 28 - 88, 16);
+    lv_obj_set_size(btn, 88, 38);
     lv_obj_remove_flag(btn, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_add_flag(btn, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_set_style_bg_color(btn, lv_color_hex(0x151B23), 0);
+    lv_obj_set_style_bg_color(btn, lv_color_hex(UI_COLOR_ELEVATED), 0);
+    lv_obj_set_style_bg_color(btn, lv_color_hex(UI_COLOR_PRESSED),
+                              LV_STATE_PRESSED);
     lv_obj_set_style_bg_opa(btn, LV_OPA_COVER, 0);
     lv_obj_set_style_border_width(btn, 1, 0);
-    lv_obj_set_style_border_color(btn, lv_color_hex(0x2A3542), 0);
-    lv_obj_set_style_radius(btn, 8, 0);
+    lv_obj_set_style_border_color(btn, lv_color_hex(UI_COLOR_BORDER_HI), 0);
+    lv_obj_set_style_radius(btn, 10, 0);
     lv_obj_set_style_pad_all(btn, 0, 0);
 
     lv_obj_t *label = lv_label_create(btn);
-    lv_label_set_text(label, "HOME");
+    lv_label_set_text(label, LV_SYMBOL_HOME " HOME");
     lv_obj_set_style_text_font(label, &lv_font_montserrat_14, 0);
-    lv_obj_set_style_text_color(label, lv_color_hex(0xE2E8F0), 0);
+    lv_obj_set_style_text_color(label, lv_color_hex(UI_COLOR_TEXT), 0);
     lv_obj_center(label);
 
     lv_obj_add_event_cb(btn, home_clicked_cb, LV_EVENT_CLICKED, NULL);
@@ -310,7 +313,7 @@ esp_err_t app_manager_start(lv_display_t *disp)
     lv_obj_set_pos(s_root, 0, 0);
     lv_obj_set_size(s_root, BSP_LCD_H_RES, BSP_LCD_V_RES);
     lv_obj_remove_flag(s_root, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_set_style_bg_color(s_root, lv_color_hex(0x0B0F14), 0);
+    lv_obj_set_style_bg_color(s_root, lv_color_hex(UI_COLOR_BG), 0);
     lv_obj_set_style_bg_opa(s_root, LV_OPA_COVER, 0);
     lv_obj_set_style_border_width(s_root, 0, 0);
     lv_obj_set_style_radius(s_root, 0, 0);

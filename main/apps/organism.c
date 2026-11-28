@@ -90,6 +90,9 @@ static const char *TAG = "organism";
 
 #define COLOR_HINT_BG 0x0862u     /* 0x0B0F14 in RGB565 */
 #define COLOR_HINT_BORDER 0x269Du /* 0x22D3EE in RGB565 */
+#define COLOR_HINT_BORDER_DATA 0xE3DFu     /* 0xE879F9 magenta in RGB565 */
+#define COLOR_HINT_BORDER_DATA_DIM 0x518Fu /* muted purple bevel */
+#define COLOR_HINT_HIGHLIGHT 0x5AEBu       /* top bevel highlight */
 #define COLOR_HINT_TEXT 0xFFFFu
 
 _Static_assert(AUDIO_BAND_COUNT == 16u, "organism maps all 16 audio bands");
@@ -530,13 +533,32 @@ static void draw_text(uint16_t *dst, const char *text, int x, int y,
 }
 
 static void draw_badge(uint16_t *dst, const char *text, int x, int y,
-                       int width, bool selected)
+                       int width, bool selected, bool data_scene)
 {
-    uint16_t border = selected ? COLOR_HINT_BORDER : 0x3186u;
+    uint16_t border;
+    if (selected) {
+        border = data_scene ? COLOR_HINT_BORDER_DATA : COLOR_HINT_BORDER;
+    } else if (data_scene) {
+        border = COLOR_HINT_BORDER_DATA_DIM;
+    } else {
+        border = 0x3186u;
+    }
     uint16_t foreground = selected ? COLOR_HINT_TEXT : 0x9CF3u;
-    hint_fill(dst, x, y, width, MODE_H, border);
+
+    /* 2 px bevel: paint the border without the four corner pixels, then the
+     * dark interior and a subtle top highlight line. */
+    hint_fill(dst, x + 1, y, width - 2, 2, border);
+    hint_fill(dst, x + 1, y + MODE_H - 2, width - 2, 2, border);
+    hint_fill(dst, x, y + 1, 2, MODE_H - 2, border);
+    hint_fill(dst, x + width - 2, y + 1, 2, MODE_H - 2, border);
     hint_fill(dst, x + 1, y + 1, width - 2, MODE_H - 2, COLOR_HINT_BG);
+    hint_fill(dst, x + 2, y + 2, width - 4, 1, COLOR_HINT_HIGHLIGHT);
     draw_text(dst, text, x, y, width, foreground);
+}
+
+static bool data_scene_index(int visual)
+{
+    return visual >= 6;
 }
 
 static void draw_slider(uint16_t *dst, const char *label, int value,
@@ -557,11 +579,14 @@ static void draw_slider(uint16_t *dst, const char *label, int value,
     if (filled > 0) {
         hint_fill(dst, x, track_y, filled, PARAM_TRACK_H, COLOR_HINT_BORDER);
     }
-    int thumb_x = x + filled;
-    if (thumb_x >= x + PARAM_TRACK_W) {
-        thumb_x = x + PARAM_TRACK_W - 1;
+    int thumb_x = x + filled - 3;
+    if (thumb_x < x - 3) {
+        thumb_x = x - 3;
+    } else if (thumb_x > x + PARAM_TRACK_W - 3) {
+        thumb_x = x + PARAM_TRACK_W - 3;
     }
-    hint_fill(dst, thumb_x, track_y - 2, 2, PARAM_TRACK_H + 4, COLOR_HINT_TEXT);
+    hint_fill(dst, thumb_x, track_y - 3, 6, PARAM_TRACK_H + 6,
+              COLOR_HINT_TEXT);
 }
 
 static void draw_controls(uint16_t *dst, organism_visual_t visual,
@@ -570,13 +595,13 @@ static void draw_controls(uint16_t *dst, organism_visual_t visual,
 {
     if (panel) {
         hint_fill(dst, 0, 0, ORGANISM_WIDTH, PANEL_HEIGHT, COLOR_HINT_BG);
-        draw_badge(dst, "HIDE", MODE_X, MODE_Y, MODE_W, false);
+        draw_badge(dst, "HIDE", MODE_X, MODE_Y, MODE_W, false, false);
         draw_badge(dst, s_visual_names[visual], MODE_X + MODE_STRIDE, MODE_Y,
-                   580, true);
+                   580, true, data_scene_index((int)visual));
         for (int i = 0; i < ORGANISM_VISUAL_COUNT; i++) {
             draw_badge(dst, s_visual_names[i],
                        MODE_X + (i % 6) * MODE_STRIDE, 64 + (i / 6) * 44,
-                       MODE_W, i == (int)visual);
+                       MODE_W, i == (int)visual, data_scene_index(i));
         }
         draw_slider(dst, "GAIN", params->gain, 25, 400,
                     PARAM_LEFT_X, PARAM_GAIN_Y);
@@ -585,16 +610,18 @@ static void draw_controls(uint16_t *dst, organism_visual_t visual,
         draw_slider(dst, "TRAIL", params->trail, 0, 95,
                     PARAM_LEFT_X, PARAM_TRAIL_Y);
         draw_badge(dst, saved ? "SAVED" : "SAVE", SAVE_X, SAVE_Y,
-                   SAVE_W, saved);
+                   SAVE_W, saved, false);
     } else {
-        draw_badge(dst, "PANEL", MODE_X, MODE_Y, MODE_W, false);
-        draw_badge(dst, "PREV", MODE_X + MODE_STRIDE, MODE_Y, MODE_W, false);
-        draw_badge(dst, "NEXT", MODE_X + MODE_STRIDE * 2, MODE_Y, MODE_W, false);
+        draw_badge(dst, "PANEL", MODE_X, MODE_Y, MODE_W, false, false);
+        draw_badge(dst, "PREV", MODE_X + MODE_STRIDE, MODE_Y, MODE_W, false,
+                   false);
+        draw_badge(dst, "NEXT", MODE_X + MODE_STRIDE * 2, MODE_Y, MODE_W, false,
+                   false);
         draw_badge(dst, s_visual_names[visual], MODE_COMPACT_CURRENT_X, MODE_Y,
-                   MODE_COMPACT_CURRENT_W, true);
+                   MODE_COMPACT_CURRENT_W, true, data_scene_index((int)visual));
     }
     draw_badge(dst, "HOME", ORGANISM_HOME_X, ORGANISM_HOME_Y,
-               ORGANISM_HOME_W, false);
+               ORGANISM_HOME_W, false, false);
 }
 
 static void engine_task(void *arg)

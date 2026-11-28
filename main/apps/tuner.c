@@ -18,6 +18,7 @@ static const char *TAG = "tuner";
 #define COLOR_BUTTON 0x1B2430
 #define COLOR_BUTTON_PRESSED 0x243040
 #define COLOR_BORDER 0x2A3542
+#define COLOR_BORDER_HI UI_COLOR_BORDER_HI
 #define COLOR_TEXT 0xE2E8F0
 #define COLOR_MUTED 0x94A3B8
 #define COLOR_DIM 0x64748B
@@ -38,9 +39,13 @@ static const char *TAG = "tuner";
 
 #define NEEDLE_TRACK_X 24
 #define NEEDLE_TRACK_W 432
-#define NEEDLE_WIDTH 4
-#define NEEDLE_Y 270
-#define NEEDLE_HEIGHT 24
+#define NEEDLE_WIDTH 6
+#define NEEDLE_Y 268
+#define NEEDLE_HEIGHT 28
+
+#define TONE_PREVIEW_POINTS 32
+#define TONE_PREVIEW_W 340
+#define TONE_PREVIEW_H 110
 
 typedef enum {
     TAB_TUNER = 0,
@@ -65,6 +70,8 @@ typedef struct {
     lv_obj_t *frequency;
     lv_obj_t *cents;
     lv_obj_t *status;
+    lv_obj_t *direction_pill;
+    lv_obj_t *direction_label;
     lv_obj_t *confidence;
     lv_obj_t *confidence_bar;
     lv_obj_t *needle;
@@ -81,6 +88,7 @@ typedef struct {
     lv_obj_t *tone_amp_value;
     lv_obj_t *tone_amp_slider;
     lv_obj_t *tone_big;
+    lv_obj_t *tone_preview_line;
     tuner_button_t tone_sweep;
 
     /* Metronome page. */
@@ -116,12 +124,23 @@ typedef struct {
 static tuner_ui_t s_ui;
 static lv_timer_t *s_timer;
 static lv_point_precise_t s_wave_points[WAVE_POINTS];
+static lv_point_precise_t s_tone_points[TONE_PREVIEW_POINTS];
 
 static void update_tuner_view(void);
 static void update_waveform(void);
 static void update_metronome_visual(void);
 static void tone_refresh(void);
 static void metro_refresh(void);
+static void tone_update_preview(void);
+static void tone_update_state(void);
+
+static uint32_t tuner_tint(uint32_t hex, uint32_t div)
+{
+    const uint32_t r = ((hex >> 16) & 0xffu) / div;
+    const uint32_t g = ((hex >> 8) & 0xffu) / div;
+    const uint32_t b = (hex & 0xffu) / div;
+    return (r << 16) | (g << 8) | b;
+}
 
 static void volume_cb(lv_event_t *e)
 {
@@ -283,6 +302,7 @@ static void set_needle(float cents, bool valid)
         }
     }
     lv_obj_set_style_bg_color(s_ui.needle, lv_color_hex(color), 0);
+    lv_obj_set_style_border_color(s_ui.needle, lv_color_hex(color), 0);
 }
 
 static void update_tuner_view(void)
@@ -292,6 +312,9 @@ static void update_tuner_view(void)
     const bool analyzed = have && result.updates > 0u;
     const bool valid = analyzed && result.valid && isfinite(result.frequency_hz);
     char buf[48];
+    uint32_t note_color = COLOR_TEXT;
+    const char *direction = "WAIT";
+    uint32_t direction_color = COLOR_DIM;
 
     if (valid) {
         snprintf(buf, sizeof(buf), "%s%d", result.note_name,
@@ -303,6 +326,21 @@ static void update_tuner_view(void)
         label_set(s_ui.cents, buf);
         label_set(s_ui.status, "tracking");
         lv_obj_set_style_text_color(s_ui.status, lv_color_hex(COLOR_GREEN), 0);
+
+        const float magnitude = fabsf(result.cents);
+        if (magnitude <= 5.0f) {
+            note_color = COLOR_GREEN;
+            direction = "IN TUNE";
+            direction_color = COLOR_GREEN;
+        } else if (magnitude <= 20.0f) {
+            note_color = COLOR_AMBER;
+            direction = result.cents > 0.0f ? "TUNE DOWN" : "TUNE UP";
+            direction_color = COLOR_AMBER;
+        } else {
+            note_color = COLOR_RED;
+            direction = result.cents > 0.0f ? "TUNE DOWN" : "TUNE UP";
+            direction_color = COLOR_RED;
+        }
 
         int percent = (int)lroundf(result.confidence * 100.0f);
         if (percent < 0) {
@@ -340,6 +378,15 @@ static void update_tuner_view(void)
         lv_bar_set_value(s_ui.confidence_bar, percent, LV_ANIM_OFF);
         set_needle(0.0f, false);
     }
+
+    if (s_ui.note != NULL) {
+        lv_obj_set_style_text_color(s_ui.note, lv_color_hex(note_color), 0);
+    }
+    if (s_ui.direction_pill != NULL) {
+        ui_theme_pill_set(s_ui.direction_pill, s_ui.direction_label, direction,
+                          tuner_tint(direction_color, 5), direction_color,
+                          direction_color);
+    }
 }
 
 static void update_waveform(void)
@@ -375,6 +422,9 @@ static void build_tuner_page(lv_obj_t *page)
 
     s_ui.note = ui_theme_label(pitch, "--", &lv_font_montserrat_48,
                                COLOR_TEXT, 24, 44);
+    s_ui.direction_pill = ui_theme_pill(
+        pitch, "WAIT", tuner_tint(COLOR_DIM, 5), COLOR_DIM, COLOR_DIM, 140, 58,
+        28, &s_ui.direction_label);
     s_ui.frequency = ui_theme_label(pitch, "-- Hz", &lv_font_montserrat_20,
                                     COLOR_TEXT, 24, 112);
     s_ui.cents = ui_theme_label(pitch, "-- cents", &lv_font_montserrat_20,
@@ -404,7 +454,7 @@ static void build_tuner_page(lv_obj_t *page)
     ui_theme_label(pitch, "CENTS", &lv_font_montserrat_14, COLOR_MUTED, 24, 246);
 
     lv_obj_t *track = lv_obj_create(pitch);
-    lv_obj_set_pos(track, NEEDLE_TRACK_X, 282);
+    lv_obj_set_pos(track, NEEDLE_TRACK_X, NEEDLE_Y + NEEDLE_HEIGHT / 2 - 2);
     lv_obj_set_size(track, NEEDLE_TRACK_W, 4);
     lv_obj_remove_flag(track, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_remove_flag(track, LV_OBJ_FLAG_CLICKABLE);
@@ -414,16 +464,53 @@ static void build_tuner_page(lv_obj_t *page)
     lv_obj_set_style_radius(track, 2, 0);
     lv_obj_set_style_pad_all(track, 0, 0);
 
-    lv_obj_t *center = lv_obj_create(pitch);
-    lv_obj_set_pos(center, NEEDLE_TRACK_X + NEEDLE_TRACK_W / 2 - 1, 274);
-    lv_obj_set_size(center, 2, 20);
-    lv_obj_remove_flag(center, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_remove_flag(center, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_set_style_bg_color(center, lv_color_hex(COLOR_TEXT), 0);
-    lv_obj_set_style_bg_opa(center, LV_OPA_COVER, 0);
-    lv_obj_set_style_border_width(center, 0, 0);
-    lv_obj_set_style_radius(center, 1, 0);
-    lv_obj_set_style_pad_all(center, 0, 0);
+    /* Green center lock zone (+/-5 cents). */
+    lv_obj_t *zone = lv_obj_create(pitch);
+    lv_obj_set_pos(zone, NEEDLE_TRACK_X + NEEDLE_TRACK_W / 2 - 12, NEEDLE_Y);
+    lv_obj_set_size(zone, 24, NEEDLE_HEIGHT);
+    lv_obj_remove_flag(zone, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_remove_flag(zone, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_style_bg_color(zone, lv_color_hex(tuner_tint(COLOR_GREEN, 8)), 0);
+    lv_obj_set_style_bg_opa(zone, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(zone, 1, 0);
+    lv_obj_set_style_border_color(zone, lv_color_hex(COLOR_GREEN), 0);
+    lv_obj_set_style_border_opa(zone, LV_OPA_40, 0);
+    lv_obj_set_style_radius(zone, 4, 0);
+    lv_obj_set_style_pad_all(zone, 0, 0);
+
+    /* 11 ticks across -50..+50 cents, taller at the endpoints and center. */
+    for (int i = 0; i <= 10; i++) {
+        lv_obj_t *tick = lv_obj_create(pitch);
+        const bool major = (i == 0 || i == 5 || i == 10);
+        const int x = NEEDLE_TRACK_X + (NEEDLE_TRACK_W - 1) * i / 10;
+        const int h = major ? 16 : 8;
+        lv_obj_set_pos(tick, x, NEEDLE_Y + (NEEDLE_HEIGHT - h) / 2);
+        lv_obj_set_size(tick, major ? 2 : 1, h);
+        lv_obj_remove_flag(tick, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_remove_flag(tick, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_set_style_bg_color(
+            tick, lv_color_hex(major ? COLOR_TEXT : COLOR_BORDER_HI), 0);
+        lv_obj_set_style_bg_opa(tick, LV_OPA_COVER, 0);
+        lv_obj_set_style_border_width(tick, 0, 0);
+        lv_obj_set_style_radius(tick, 0, 0);
+        lv_obj_set_style_pad_all(tick, 0, 0);
+    }
+
+    /* Major +/-25 cent marks. */
+    for (int s = -1; s <= 1; s += 2) {
+        lv_obj_t *tick = lv_obj_create(pitch);
+        const int x =
+            NEEDLE_TRACK_X + (NEEDLE_TRACK_W - 1) * (s < 0 ? 25 : 75) / 100;
+        lv_obj_set_pos(tick, x, NEEDLE_Y + 4);
+        lv_obj_set_size(tick, 2, 20);
+        lv_obj_remove_flag(tick, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_remove_flag(tick, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_set_style_bg_color(tick, lv_color_hex(COLOR_MUTED), 0);
+        lv_obj_set_style_bg_opa(tick, LV_OPA_COVER, 0);
+        lv_obj_set_style_border_width(tick, 0, 0);
+        lv_obj_set_style_radius(tick, 0, 0);
+        lv_obj_set_style_pad_all(tick, 0, 0);
+    }
 
     s_ui.needle = lv_obj_create(pitch);
     lv_obj_set_pos(s_ui.needle,
@@ -434,8 +521,10 @@ static void build_tuner_page(lv_obj_t *page)
     lv_obj_remove_flag(s_ui.needle, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_set_style_bg_color(s_ui.needle, lv_color_hex(COLOR_DIM), 0);
     lv_obj_set_style_bg_opa(s_ui.needle, LV_OPA_COVER, 0);
-    lv_obj_set_style_border_width(s_ui.needle, 0, 0);
-    lv_obj_set_style_radius(s_ui.needle, 2, 0);
+    lv_obj_set_style_border_width(s_ui.needle, 2, 0);
+    lv_obj_set_style_border_color(s_ui.needle, lv_color_hex(COLOR_DIM), 0);
+    lv_obj_set_style_border_opa(s_ui.needle, LV_OPA_40, 0);
+    lv_obj_set_style_radius(s_ui.needle, 3, 0);
     lv_obj_set_style_pad_all(s_ui.needle, 0, 0);
 
     lv_obj_t *neg = ui_theme_label(pitch, "-50", &lv_font_montserrat_14,
@@ -487,6 +576,33 @@ static void build_tuner_page(lv_obj_t *page)
     lv_obj_set_style_radius(baseline, 0, 0);
     lv_obj_set_style_pad_all(baseline, 0, 0);
 
+    /* Oscilloscope graticule: 25 %, 50 % and 75 % horizontals plus a
+     * mid-screen vertical. */
+    static const int grid_y[3] = { WAVE_HEIGHT / 4, WAVE_HEIGHT / 2,
+                                   3 * WAVE_HEIGHT / 4 };
+    for (int i = 0; i < 3; i++) {
+        lv_obj_t *line = lv_obj_create(graph);
+        lv_obj_set_pos(line, 0, grid_y[i]);
+        lv_obj_set_size(line, WAVE_WIDTH, 1);
+        lv_obj_remove_flag(line, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_remove_flag(line, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_set_style_bg_color(line, lv_color_hex(COLOR_BORDER_HI), 0);
+        lv_obj_set_style_bg_opa(line, LV_OPA_40, 0);
+        lv_obj_set_style_border_width(line, 0, 0);
+        lv_obj_set_style_radius(line, 0, 0);
+        lv_obj_set_style_pad_all(line, 0, 0);
+    }
+    lv_obj_t *vline = lv_obj_create(graph);
+    lv_obj_set_pos(vline, WAVE_WIDTH / 2, 0);
+    lv_obj_set_size(vline, 1, WAVE_HEIGHT);
+    lv_obj_remove_flag(vline, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_remove_flag(vline, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_style_bg_color(vline, lv_color_hex(COLOR_BORDER_HI), 0);
+    lv_obj_set_style_bg_opa(vline, LV_OPA_40, 0);
+    lv_obj_set_style_border_width(vline, 0, 0);
+    lv_obj_set_style_radius(vline, 0, 0);
+    lv_obj_set_style_pad_all(vline, 0, 0);
+
     s_ui.wave_line = lv_line_create(graph);
     lv_obj_set_pos(s_ui.wave_line, 0, 0);
     lv_obj_set_size(s_ui.wave_line, WAVE_WIDTH, WAVE_HEIGHT);
@@ -522,6 +638,64 @@ static void tone_update_values(void)
         snprintf(buf, sizeof(buf), "%d Hz", s_ui.tone_hz);
         label_set(s_ui.tone_big, buf);
     }
+
+    tone_update_preview();
+}
+
+static void tone_update_preview(void)
+{
+    if (s_ui.tone_preview_line == NULL) {
+        return;
+    }
+
+    const float mid = (float)TONE_PREVIEW_H / 2.0f;
+    const float amp = (float)s_ui.tone_amp / 100.0f *
+                      ((float)TONE_PREVIEW_H / 2.0f - 6.0f);
+
+    for (int i = 0; i < TONE_PREVIEW_POINTS; i++) {
+        const float t = (float)i / (float)(TONE_PREVIEW_POINTS - 1);
+        const float phase = t * 12.5663706f; /* two cycles */
+        float v;
+
+        switch (s_ui.tone_waveform) {
+        case TONE_WAVE_SQUARE:
+            v = sinf(phase) >= 0.0f ? 1.0f : -1.0f;
+            break;
+        case TONE_WAVE_TRIANGLE: {
+            const float u = fmodf(t * 2.0f, 1.0f);
+            v = 1.0f - 4.0f * fabsf(u - 0.5f);
+            break;
+        }
+        case TONE_WAVE_SAW: {
+            const float u = fmodf(t * 2.0f, 1.0f);
+            v = 2.0f * u - 1.0f;
+            break;
+        }
+        case TONE_WAVE_SINE:
+        default:
+            v = sinf(phase);
+            break;
+        }
+
+        s_tone_points[i].x = (lv_value_precise_t)(
+            i * (TONE_PREVIEW_W - 1) / (TONE_PREVIEW_POINTS - 1));
+        s_tone_points[i].y = (lv_value_precise_t)(mid - v * amp);
+    }
+    lv_line_set_points(s_ui.tone_preview_line, s_tone_points,
+                       TONE_PREVIEW_POINTS);
+}
+
+static void tone_preset_cb(lv_event_t *e)
+{
+    const int hz = (int)(intptr_t)lv_event_get_user_data(e);
+
+    s_ui.tone_hz = hz;
+    tuner_service_set_tone_frequency((float)hz);
+    s_ui.applying = true;
+    lv_slider_set_value(s_ui.tone_freq_slider, hz, LV_ANIM_OFF);
+    s_ui.applying = false;
+    tone_update_state();
+    tone_update_values();
 }
 
 static void tone_update_state(void)
@@ -592,6 +766,9 @@ static void tone_wave_cb(lv_event_t *e)
 
 static void tone_freq_cb(lv_event_t *e)
 {
+    if (s_ui.applying) {
+        return;
+    }
     lv_obj_t *slider = lv_event_get_target(e);
     const int value = (int)lv_slider_get_value(slider);
 
@@ -658,29 +835,38 @@ static void build_tone_page(lv_obj_t *page)
     }
 
     ui_theme_label(card, "FREQUENCY", &lv_font_montserrat_14, COLOR_MUTED,
-                   24, 236);
+                   24, 232);
     s_ui.tone_freq_value = ui_theme_label(card, "440 Hz",
                                           &lv_font_montserrat_20, COLOR_TEXT,
-                                          412, 232);
+                                          412, 228);
     lv_obj_set_width(s_ui.tone_freq_value, 124);
     lv_obj_set_style_text_align(s_ui.tone_freq_value, LV_TEXT_ALIGN_RIGHT, 0);
-    s_ui.tone_freq_slider = make_slider(card, 24, 266, 512, 16, 40, 1200,
+    s_ui.tone_freq_slider = make_slider(card, 24, 256, 512, 16, 40, 1200,
                                         440, tone_freq_cb, NULL);
 
+    static const int presets[4] = { 100, 262, 440, 1000 };
+    for (int i = 0; i < 4; i++) {
+        char label[16];
+        snprintf(label, sizeof(label), "%d Hz", presets[i]);
+        make_button(card, label, 24 + i * 130, 282, 122, 32,
+                    &lv_font_montserrat_14, tone_preset_cb,
+                    (void *)(intptr_t)presets[i], NULL);
+    }
+
     ui_theme_label(card, "AMPLITUDE", &lv_font_montserrat_14, COLOR_MUTED,
-                   24, 298);
+                   24, 320);
     s_ui.tone_amp_value = ui_theme_label(card, "30%", &lv_font_montserrat_20,
-                                         COLOR_TEXT, 412, 294);
+                                         COLOR_TEXT, 412, 316);
     lv_obj_set_width(s_ui.tone_amp_value, 124);
     lv_obj_set_style_text_align(s_ui.tone_amp_value, LV_TEXT_ALIGN_RIGHT, 0);
-    s_ui.tone_amp_slider = make_slider(card, 24, 328, 512, 16, 0, 100, 30,
+    s_ui.tone_amp_slider = make_slider(card, 24, 344, 512, 16, 0, 100, 30,
                                        tone_amp_cb, NULL);
 
-    make_button(card, "SWEEP 100 > 1000 Hz / 5 s", 24, 358, 512, 44,
+    make_button(card, "SWEEP 100 > 1000 Hz / 5 s", 24, 368, 512, 40,
                 &lv_font_montserrat_14, tone_sweep_cb, NULL,
                 &s_ui.tone_sweep);
     ui_theme_label(card, "ES8311 output / tone + metronome share the mixer",
-                   &lv_font_montserrat_14, COLOR_DIM, 24, 410);
+                   &lv_font_montserrat_14, COLOR_DIM, 24, 414);
 
     lv_obj_t *info = ui_theme_card(page, 612, 0, 380, PAGE_H);
     ui_theme_label(info, "OUTPUT", &lv_font_montserrat_20, COLOR_CYAN, 20, 18);
@@ -689,20 +875,57 @@ static void build_tone_page(lv_obj_t *page)
     lv_obj_set_width(s_ui.tone_big, 340);
     lv_label_set_long_mode(s_ui.tone_big, LV_LABEL_LONG_CLIP);
     ui_theme_label(info, "ES8311 SPEAKER", &lv_font_montserrat_20,
-                   COLOR_GREEN, 20, 124);
+                   COLOR_GREEN, 20, 120);
+
+    ui_theme_label(info, "LIVE WAVE SHAPE", &lv_font_montserrat_14,
+                   COLOR_MUTED, 20, 146);
+    lv_obj_t *preview = lv_obj_create(info);
+    lv_obj_set_pos(preview, 20, 166);
+    lv_obj_set_size(preview, TONE_PREVIEW_W, TONE_PREVIEW_H);
+    lv_obj_remove_flag(preview, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_remove_flag(preview, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_style_bg_color(preview, lv_color_hex(COLOR_BG), 0);
+    lv_obj_set_style_bg_opa(preview, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(preview, 1, 0);
+    lv_obj_set_style_border_color(preview, lv_color_hex(COLOR_BORDER), 0);
+    lv_obj_set_style_radius(preview, 8, 0);
+    lv_obj_set_style_pad_all(preview, 0, 0);
+
+    lv_obj_t *preview_mid = lv_obj_create(preview);
+    lv_obj_set_pos(preview_mid, 0, TONE_PREVIEW_H / 2);
+    lv_obj_set_size(preview_mid, TONE_PREVIEW_W, 1);
+    lv_obj_remove_flag(preview_mid, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_remove_flag(preview_mid, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_style_bg_color(preview_mid, lv_color_hex(COLOR_BORDER_HI), 0);
+    lv_obj_set_style_bg_opa(preview_mid, LV_OPA_40, 0);
+    lv_obj_set_style_border_width(preview_mid, 0, 0);
+    lv_obj_set_style_radius(preview_mid, 0, 0);
+    lv_obj_set_style_pad_all(preview_mid, 0, 0);
+
+    s_ui.tone_preview_line = lv_line_create(preview);
+    lv_obj_set_pos(s_ui.tone_preview_line, 0, 0);
+    lv_obj_set_size(s_ui.tone_preview_line, TONE_PREVIEW_W, TONE_PREVIEW_H);
+    lv_obj_remove_flag(s_ui.tone_preview_line, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_style_bg_opa(s_ui.tone_preview_line, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(s_ui.tone_preview_line, 0, 0);
+    lv_obj_set_style_pad_all(s_ui.tone_preview_line, 0, 0);
+    lv_obj_set_style_line_width(s_ui.tone_preview_line, 2, 0);
+    lv_obj_set_style_line_color(s_ui.tone_preview_line, lv_color_hex(COLOR_CYAN),
+                                0);
+    lv_obj_set_style_line_rounded(s_ui.tone_preview_line, true, 0);
+
     ui_theme_label(info,
                    "Tone and metronome share one output mixer.\n"
                    "The tone lane has priority and ducks the\n"
                    "metronome by 9 dB when both are active.\n"
                    "5 ms ramps keep frequency, waveform and\n"
                    "level changes click-free.",
-                   &lv_font_montserrat_14, COLOR_MUTED, 20, 160);
+                   &lv_font_montserrat_14, COLOR_MUTED, 20, 288);
     ui_theme_label(info, "Sweep: 100 -> 1000 Hz over 5 s.",
-                   &lv_font_montserrat_14, COLOR_CYAN, 20, 280);
+                   &lv_font_montserrat_14, COLOR_CYAN, 20, 386);
     ui_theme_label(info,
-                   "The tone stops when the app is closed;\n"
-                   "switching tabs leaves it running.",
-                   &lv_font_montserrat_14, COLOR_DIM, 20, 316);
+                   "The tone stops when the app is closed.",
+                   &lv_font_montserrat_14, COLOR_DIM, 20, 410);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -893,6 +1116,11 @@ static void metro_style_circle(int index, int beat, bool accent)
     lv_obj_set_style_bg_color(s_ui.metro_circle[index], lv_color_hex(bg), 0);
     lv_obj_set_style_border_color(s_ui.metro_circle[index],
                                   lv_color_hex(border), 0);
+    lv_obj_set_style_border_width(s_ui.metro_circle[index], 2, 0);
+    lv_obj_set_style_outline_width(s_ui.metro_circle[index], active ? 3 : 0, 0);
+    lv_obj_set_style_outline_color(s_ui.metro_circle[index],
+                                   lv_color_hex(border), 0);
+    lv_obj_set_style_outline_opa(s_ui.metro_circle[index], LV_OPA_50, 0);
     lv_obj_set_style_text_color(s_ui.metro_circle_text[index],
                                 lv_color_hex(text), 0);
 }
@@ -988,14 +1216,14 @@ static void build_metronome_page(lv_obj_t *page)
     for (int i = 0; i < 6; i++) {
         lv_obj_t *circle = lv_obj_create(visual);
         lv_obj_set_pos(circle, 20 + i * 56, 58);
-        lv_obj_set_size(circle, 48, 48);
+        lv_obj_set_size(circle, 52, 52);
         lv_obj_remove_flag(circle, LV_OBJ_FLAG_SCROLLABLE);
         lv_obj_remove_flag(circle, LV_OBJ_FLAG_CLICKABLE);
         lv_obj_set_style_bg_color(circle, lv_color_hex(COLOR_BG), 0);
         lv_obj_set_style_bg_opa(circle, LV_OPA_COVER, 0);
-        lv_obj_set_style_border_width(circle, 1, 0);
+        lv_obj_set_style_border_width(circle, 2, 0);
         lv_obj_set_style_border_color(circle, lv_color_hex(COLOR_BORDER), 0);
-        lv_obj_set_style_radius(circle, 24, 0);
+        lv_obj_set_style_radius(circle, 26, 0);
         lv_obj_set_style_pad_all(circle, 0, 0);
 
         lv_obj_t *number = lv_label_create(circle);
@@ -1121,8 +1349,9 @@ esp_err_t tuner_mount(lv_obj_t *parent)
                     (void *)(intptr_t)i, &s_ui.tabs[i]);
     }
 
-    ui_theme_label(s_ui.root, "OUTPUT VOLUME", &lv_font_montserrat_14,
-                   COLOR_MUTED, 620, 82);
+    ui_theme_label(s_ui.root,
+                   LV_SYMBOL_VOLUME_MAX "  OUTPUT VOLUME",
+                   &lv_font_montserrat_14, COLOR_MUTED, 620, 82);
     s_ui.volume_value = ui_theme_label(s_ui.root, "60%",
                                        &lv_font_montserrat_14, COLOR_TEXT,
                                        930, 82);

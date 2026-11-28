@@ -283,6 +283,52 @@ the detailed document instead of duplicating it.
 - Open: on-screen touch/control pass, 30-minute soak, 401/timeout fault
   injection. Token stays in NVS; no token in firmware or git.
 
+## 2026-11-27 — UI v2 visual pass (build-only, not flashed)
+
+- Implemented `docs/UI_V2_SPEC.md` in the firmware; no service/HA/tuner API
+  changes and no new heap allocations at runtime.
+- `ui_theme`: shared palette, pill/accent-bar/icon-badge helpers, Kelvin->RGB,
+  and procedural weather, Wi-Fi-bar and per-panel fixture-icon widgets built
+  from preallocated LVGL child shapes.
+- Dashboard: HA status pill header with ALL ON/ALL OFF, clock seconds + NTP
+  badge + progress bar, weather card/detail with animated condition icons,
+  status card/detail with Wi-Fi bars and color-zoned audio meters, and four
+  light cards with dynamic RGB/Kelvin accent bars, fixture orbs, state/FX
+  pills, percentage brightness and full detail (presets, Kelvin ramp, RGB
+  swatches, highlighted SCENE/ANIMATE).
+- Launcher: status strip, accent bars, icon badges, capability pills and a
+  footer DIAGNOSTICS button. Tuner: colored note + direction pill, 11-tick
+  cents gauge with lock zone, oscilloscope graticule, frequency preset chips,
+  waveform preview and glowing beat circles. Organism: beveled HUD badges,
+  purple audio-scene borders, wider slider thumb. Settings/Diagnostics: card
+  accent bars, Wi-Fi scan symbols with color-coded RSSI, die-temp colors and a
+  touch crosshair ring.
+- `make ci-quick` 8/8; firmware builds with zero warnings at 1,835,120 B
+  (78% free). On-screen pass, animation feel and board soak still pending; the
+  board was not flashed in this pass.
+
+## 2026-11-27 — UI v2.1 fidelity, color palette and weather forecasts
+
+- `docs/UI_V2_1_SPEC.md` implemented: gradient cards with drop shadows and halo
+  glows, color-matched light cards (ambient glow, border, power button, slider),
+  `EVENT_BUBBLE` sub-panels, `UNSET` pill fix, HOME pill and `UI_COLOR_BG` root.
+- Free-choice color: 8 one-tap swatches per light card; detail view gains a
+  16-color palette, continuous 0..359° hue (6-segment rainbow bar) and 0..100 %
+  saturation sliders, live preview + `#RRGGBB` and the 6 named presets.
+- Weather: humidity/wind/pressure plus 6 hourly and 7 daily forecast slots from
+  `weather.get_forecasts`; compact card shows humidity/wind and the new
+  fullscreen view has `TODAY'S FORECAST` and `7-DAY OUTLOOK` rows with
+  procedural mini icons.
+- Found and worked around an LVGL 9.5 trap: `clip_corner` on the dashboard's
+  cards grows the draw task list forever (first frame never completes; watchdog
+  storm). Corner clipping is replaced by inset accent bars / ambient glow.
+- Also shared one static style across weather shapes and made forecast labels
+  update only on change; both cut internal-heap churn in the detail view.
+- Verified on hardware: `make ci-quick` 8/8, firmware 1,845,344 B (78 % free),
+  zero build warnings, flashed to `/dev/cu.usbmodem2101`; 3-minute automated
+  detail open/close soak with zero watchdogs/asserts and no heap drift.
+  Physical touch pass of the new palette/forecast screens is still pending.
+
 ## Next
 
 - Boot final 10/20 image and test physical wake brightness/return/consumption.

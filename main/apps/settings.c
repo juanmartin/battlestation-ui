@@ -110,6 +110,7 @@ typedef struct {
     settings_button_t scan_button;
     lv_obj_t *scan_rows[SCAN_ROWS];
     lv_obj_t *scan_labels[SCAN_ROWS];
+    lv_obj_t *scan_rssi[SCAN_ROWS];
     wifi_probe_scan_ap_t scan_aps[SCAN_ROWS];
     size_t scan_count;
     bool scan_applied;
@@ -867,6 +868,7 @@ static void save_display_cb(lv_event_t *e)
 static void build_display_page(lv_obj_t *page)
 {
     lv_obj_t *card = ui_theme_card(page, 32, 0, 480, PAGE_H);
+    ui_theme_accent_bar(card, UI_COLOR_CYAN);
     ui_theme_label(card, "DISPLAY / AUDIO", &lv_font_montserrat_20, COLOR_CYAN,
                    24, 16);
 
@@ -918,6 +920,7 @@ static void build_display_page(lv_obj_t *page)
     lv_label_set_long_mode(s_ui.da_status, LV_LABEL_LONG_WRAP);
 
     lv_obj_t *notes = ui_theme_card(page, 532, 0, 460, PAGE_H);
+    ui_theme_accent_bar(notes, UI_COLOR_GREEN);
     ui_theme_label(notes, "SCREEN POWER", &lv_font_montserrat_20, COLOR_GREEN,
                    20, 16);
     make_button(notes, "SCREEN SAVER  10 MIN", 20, 54, 420, 52,
@@ -1073,10 +1076,19 @@ static void refresh_scan_ui(void)
     for (int i = 0; i < SCAN_ROWS; i++) {
         if ((size_t)i < s_ui.scan_count) {
             char text[80];
+            char rssi_text[24];
             const wifi_probe_scan_ap_t *ap = &s_ui.scan_aps[i];
-            snprintf(text, sizeof(text), "%s   %d dBm%s", ap->ssid,
-                     (int)ap->rssi, ap->secure ? "   secure" : "");
+            snprintf(text, sizeof(text), "%s%s", ap->ssid,
+                     ap->secure ? "  secure" : "");
             label_set(s_ui.scan_labels[i], text);
+            snprintf(rssi_text, sizeof(rssi_text), "%d dBm", (int)ap->rssi);
+            label_set(s_ui.scan_rssi[i], rssi_text);
+            const int rssi = (int)ap->rssi;
+            const uint32_t color = rssi >= -60   ? COLOR_GREEN
+                                   : rssi >= -75 ? COLOR_AMBER
+                                                 : COLOR_RED;
+            lv_obj_set_style_text_color(s_ui.scan_rssi[i],
+                                        lv_color_hex(color), 0);
             lv_obj_remove_flag(s_ui.scan_rows[i], LV_OBJ_FLAG_HIDDEN);
         } else {
             lv_obj_add_flag(s_ui.scan_rows[i], LV_OBJ_FLAG_HIDDEN);
@@ -1131,6 +1143,7 @@ static void connect_clicked_cb(lv_event_t *e)
 static void build_network_page(lv_obj_t *page)
 {
     lv_obj_t *status = ui_theme_card(page, 32, 0, 480, PAGE_H);
+    ui_theme_accent_bar(status, UI_COLOR_CYAN);
     ui_theme_label(status, "WI-FI STATUS", &lv_font_montserrat_20, COLOR_CYAN,
                    20, 16);
 
@@ -1159,20 +1172,33 @@ static void build_network_page(lv_obj_t *page)
         make_button(status, "", 20, 160 + i * 30, 440, 28,
                     &lv_font_montserrat_14, scan_result_cb,
                     (void *)(intptr_t)i, &row);
-        lv_obj_set_width(row.label, 416);
-        lv_obj_align(row.label, LV_ALIGN_LEFT_MID, 10, 0);
+        lv_obj_set_width(row.label, 280);
+        lv_obj_align(row.label, LV_ALIGN_LEFT_MID, 34, 0);
         lv_label_set_long_mode(row.label, LV_LABEL_LONG_DOT);
         lv_obj_set_style_text_align(row.label, LV_TEXT_ALIGN_LEFT, 0);
         lv_obj_set_style_radius(row.btn, 8, 0);
+
+        lv_obj_t *wifi = ui_theme_label(row.btn, LV_SYMBOL_WIFI,
+                                        &lv_font_montserrat_14, COLOR_CYAN, 10,
+                                        5);
+        lv_obj_set_style_text_align(wifi, LV_TEXT_ALIGN_LEFT, 0);
+
+        lv_obj_t *rssi = ui_theme_label(row.btn, "", &lv_font_montserrat_14,
+                                        COLOR_MUTED, 330, 5);
+        lv_obj_set_width(rssi, 96);
+        lv_obj_set_style_text_align(rssi, LV_TEXT_ALIGN_RIGHT, 0);
+
         lv_obj_add_flag(row.btn, LV_OBJ_FLAG_HIDDEN);
         s_ui.scan_rows[i] = row.btn;
         s_ui.scan_labels[i] = row.label;
+        s_ui.scan_rssi[i] = rssi;
     }
 
     ui_theme_label(status, "2.4 GHz only. Tap a network to fill the SSID field.",
                    &lv_font_montserrat_14, COLOR_DIM, 20, 410);
 
     lv_obj_t *conn = ui_theme_card(page, 532, 0, 460, PAGE_H);
+    ui_theme_accent_bar(conn, UI_COLOR_PURPLE);
     ui_theme_label(conn, "CONNECTION", &lv_font_montserrat_20, COLOR_CYAN,
                    20, 16);
 
@@ -1270,6 +1296,7 @@ static void save_restart_cb(lv_event_t *e)
 static void build_ha_page(lv_obj_t *page)
 {
     lv_obj_t *fields = ui_theme_card(page, 32, 0, 560, PAGE_H);
+    ui_theme_accent_bar(fields, UI_COLOR_CYAN);
     ui_theme_label(fields, "HOME ASSISTANT", &lv_font_montserrat_20,
                    COLOR_CYAN, 20, 16);
 
@@ -1290,6 +1317,7 @@ static void build_ha_page(lv_obj_t *page)
                    &lv_font_montserrat_14, COLOR_DIM, 20, 418);
 
     lv_obj_t *actions = ui_theme_card(page, 612, 0, 380, PAGE_H);
+    ui_theme_accent_bar(actions, UI_COLOR_AMBER);
     ui_theme_label(actions, "APPLY", &lv_font_montserrat_20, COLOR_CYAN,
                    24, 16);
 
@@ -1387,8 +1415,14 @@ static void update_temperature(void)
     char buf[24];
     if (temperature_service_read(&celsius)) {
         snprintf(buf, sizeof(buf), "%.1f C", (double)celsius);
+        const uint32_t color = celsius < 45.0f   ? COLOR_GREEN
+                               : celsius <= 60.0f ? COLOR_AMBER
+                                                  : COLOR_RED;
+        lv_obj_set_style_text_color(s_ui.temp_value, lv_color_hex(color), 0);
     } else {
         snprintf(buf, sizeof(buf), "--");
+        lv_obj_set_style_text_color(s_ui.temp_value, lv_color_hex(COLOR_MUTED),
+                                    0);
     }
     label_set(s_ui.temp_value, buf);
 }
@@ -1476,6 +1510,7 @@ static void reset_defaults_cb(lv_event_t *e)
 static void build_system_page(lv_obj_t *page)
 {
     lv_obj_t *tz = ui_theme_card(page, 32, 0, 480, PAGE_H);
+    ui_theme_accent_bar(tz, UI_COLOR_CYAN);
     ui_theme_label(tz, "TIMEZONE", &lv_font_montserrat_20, COLOR_CYAN,
                    20, 16);
 
@@ -1512,6 +1547,7 @@ static void build_system_page(lv_obj_t *page)
     lv_label_set_long_mode(note, LV_LABEL_LONG_WRAP);
 
     lv_obj_t *system = ui_theme_card(page, 532, 0, 460, PAGE_H);
+    ui_theme_accent_bar(system, UI_COLOR_PURPLE);
     ui_theme_label(system, "SYSTEM", &lv_font_montserrat_20, COLOR_CYAN,
                    24, 16);
 

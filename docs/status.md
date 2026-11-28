@@ -6,9 +6,12 @@ verified; Organism 11-scene visual refinement and screen-power idle stages
 implemented. Organism now
 has 11 scenes, including five audio-data visualizations and a persisted control
 panel. Screen power adds a random screensaver and backlight-off stage, both
-configurable in Settings. Board feel/per-scene performance, wake-touch, and the
-four-panel on-screen touch pass + 30-minute HA soak remain. M11's 24-hour soak
-is waived/deferred after the owner's real-world >24-hour run.
+configurable in Settings. A build-only UI v2 visual pass (shared theme,
+procedural weather/Wi-Fi/fixture icons, redesigned dashboard, launcher, tuner,
+organism HUD, settings and diagnostics) is implemented and builds clean; it
+still needs a flash and on-screen check. Board feel/per-scene performance,
+wake-touch, and the four-panel on-screen touch pass + 30-minute HA soak remain.
+M11's 24-hour soak is waived/deferred after the owner's real-world >24-hour run.
 
 **Firmware tag:** `bringup-m1` (bring-up), `m6` (audio), `m7` (dashboard/HA),
 `m8` (organism), `m8.1` (touch + density), `m9` (tuner/tone/metronome),
@@ -97,6 +100,7 @@ No filesystem, no OTA slots. Settings (when added) go to a small NVS namespace.
 | M10 settings/provisioning | **Merged** `m10` | Manual scan/timezone, HA, soak |
 | Organism visual refinement | Implemented and built | Final flash, board feel/performance, targeted soak |
 | Screen saver / display off | Implemented; final 10/20 boot passed | Wake-touch check |
+| UI v2 visual pass | Implemented and built (1,835,120 B) | Flash, on-screen pass, animation feel |
 | M11 24-hour soak | **Waived/deferred** | Owner's successful real-world >24-hour run |
 
 ## M5 launcher shell
@@ -272,6 +276,70 @@ OSCILLOGRAM/SPECTROGRAM/3D SPECTROGRAM/VECTORSCOPE/CYMATICS.
 - Shortened 1/2-minute hardware test: screensaver at 61.4 s, display off at
   121.4 s, zero errors/stalls. Final 10/20 image boots with the expected NVS
   values. Detail: [`screen-power-validation.md`](screen-power-validation.md).
+
+## UI v2 visual pass
+
+Implements `docs/UI_V2_SPEC.md` (workspace repo) without changing service APIs
+or the HA/tuner call paths.
+
+- Shared `ui_theme` helpers: palette, pills, card accent bars, icon badges,
+  Kelvin-to-RGB, procedural weather icons (sun/moon/clouds/rain/bolt/wind),
+  Wi-Fi signal bars and per-panel fixture orbs. All animated icons are
+  preallocated child shapes; updates only move/show/hide them.
+- Dashboard: HA status pill + ALL ON/ALL OFF, clock seconds/NTP badge/progress,
+  weather card and detail with animated icons, network + audio status with
+  signal bars and meters, four light cards with dynamic accent bars, fixture
+  orbs, state/FX pills and percentage brightness, plus the full light detail
+  (preset brightness, Kelvin ramp, RGB swatches, highlighted SCENE/ANIMATE).
+- Launcher, Tuner, Organism, Settings and Diagnostics received the specified
+  status strip, gauges, preset chips, waveform preview, beveled HUD, accent
+  bars, scan-row Wi-Fi/RSSI coloring and touch crosshair.
+- `make ci-quick` 8/8; firmware 1,835,120 B (78% free) with zero warnings.
+  Build-only pass: the board was not flashed, so on-screen layout and
+  animation timing still need a device check.
+
+## UI v2.1 visual fidelity, free-choice color & forecasts
+
+Implements `docs/UI_V2_1_SPEC.md` (workspace repo). No service API or HA call
+path was renamed; `ha_client` gained weather forecast reads only.
+
+- `ui_theme_card()` now draws a vertical `0x161F2C → 0x0F151E` gradient, 16 px
+  radius and a soft 14 px drop shadow. Badges and lit fixture orbs get colored
+  halo shadows. Buttons stay flat and shadow-free (dozens of blur shadows were
+  measurable), and accent bars are inset 16 px so nothing pokes past the
+  rounded corners.
+- **`clip_corner` is deliberately not used**: on this LVGL 9.5 build/
+  configuration, `lv_obj_set_style_clip_corner(card, true, 0)` makes the draw
+  task list grow without bound on the dashboard's first frame (LVGL task never
+  returns, watchdog storm, audio starvation). Verified by bisection: with
+  `clip_corner` off and everything else identical the dashboard renders at
+  9 fps idle with zero watchdogs. The visual intent is met by the inset accent
+  bar and the inset ambient glow panel.
+- Global chrome: `s_root` uses `UI_COLOR_BG`; HOME is now an 88×38
+  `UI_COLOR_ELEVATED` pill at `(H_RES-116, 16)` with `LV_SYMBOL_HOME " HOME"`.
+- Light cards: ambient top glow, card border, power button (solid active color,
+  dark glyph, colored glow) and brightness slider indicator all follow the
+  active light color; `UNSET` replaces the wide `NOT CONFIGURED` pill; pills
+  moved so they no longer overlap. `make_panel()` is non-clickable with
+  `LV_OBJ_FLAG_EVENT_BUBBLE`, so taps on sub-panels reach the card.
+- Free-choice color: 8 one-tap swatches on every compact light card; the light
+  detail's right column now has a 16-tile palette, a continuous 0..359° hue
+  slider over a 6-segment rainbow bar, a 0..100 % saturation slider, a live
+  `62×50` preview with `#RRGGBB`, and the 6 named presets. Hue/sat sync back
+  from HA colors; commands are only queued on release.
+- Weather: `ha_weather_t` grew humidity, wind, pressure and 6 hourly / 7 daily
+  forecast slots; `ha_client` parses the extra attributes, preserves forecast
+  arrays across WebSocket pushes, and pulls `weather.get_forecasts` for
+  `hourly` + `daily` (unsupported types are ignored, not treated as transport
+  failures). The compact card shows humidity/wind; the new 968×504 detail has
+  hero + telemetry, `TODAY'S FORECAST` with 6 hourly slots and `7-DAY OUTLOOK`
+  with 7 columns, each with a procedural mini weather icon keyed on condition.
+- Weather shapes share one static style so the 13 mini icons stay cheap;
+  forecast labels only rewrite on change (LVGL's `lv_label_set_text()` always
+  reallocates). Hardware: three minutes of automated detail open/close cycles
+  (light ↔ weather) with zero watchdogs/asserts, internal heap min 50.9 KB and
+  no drift, then the normal image reflashed. `make ci-quick` 8/8, firmware
+  1,845,344 B (78 % free) with zero warnings.
 
 ## Next
 
