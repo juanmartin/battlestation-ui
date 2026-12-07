@@ -147,6 +147,9 @@ static bool s_retry_requested;
 /* auth_required arrived while the token was paused, so auth was not sent;
  * the worker sends it when the pause ends. Guarded by s_lock. */
 static bool s_ws_auth_pending;
+/* The WebSocket is authenticated and subscribed: HA is reachable even when
+ * a REST request fails. Written only by the WS client task. */
+static volatile bool s_ws_authed;
 
 /* External-off latch (H11): the on/off state HA last reported (not the
  * optimistic value set after a POST) and when the panel last sent an off.
@@ -274,6 +277,12 @@ static int sublight_index_for_entity(const char *entity_id)
     return -1;
 }
 
+/* Panel that groups a member bulb: 0 = Quincho (bulbs 0..3), 1 = Living. */
+static int sublight_parent(int sub_index)
+{
+    return sub_index < HA_SUBLIGHT_LIVING_FIRST ? 0 : 1;
+}
+
 static void set_state(ha_state_t state)
 {
     portENTER_CRITICAL(&s_lock);
@@ -351,11 +360,11 @@ static void stamp_off_sent(bool is_sublight, int index)
     portENTER_CRITICAL(&s_lock);
     if (is_sublight) {
         s_sublight_off[index].off_sent_us = now;
-        s_light_off[index < HA_SUBLIGHT_LIVING_FIRST ? 0 : 1].off_sent_us = now;
+        s_light_off[sublight_parent(index)].off_sent_us = now;
     } else {
         s_light_off[index].off_sent_us = now;
         for (int i = 0; i < HA_SUBLIGHT_COUNT; i++) {
-            if ((i < HA_SUBLIGHT_LIVING_FIRST ? 0 : 1) == index) {
+            if (sublight_parent(i) == index) {
                 s_sublight_off[i].off_sent_us = now;
             }
         }
@@ -726,6 +735,42 @@ bool ha_client_script_entity(int index, char *out, size_t out_size)
     return true;
 }
 
+/* Light key -> true when it targets this light (and, for a panel, its member
+ * bulbs). */
+static bool slot_key_targets(int key, bool is_sublight, int index)
+{
+    if (key >= HA_SLOT_SCRIPT_BASE) {
+        return false;
+    }
+    if (key >= HA_SLOT_SUB_BASE) {
+        const int sub = (key - HA_SLOT_SUB_BASE) / HA_LIGHT_CMD_KINDS;
+        return is_sublight ? sub == index : sublight_parent(sub) == index;
+    }
+    return !is_sublight && key / HA_LIGHT_CMD_KINDS == index;
+}
+
+/* Caller holds s_lock. After an external off, drop queued commands that
+ * would turn the light back on (RGB/TEMP/EFFECT, ONOFF with on) so a pending
+ * FX send cannot undo it before the UI stops the FX. A panel's member bulbs
+ * go too; a bulb's external off only clears that bulb. Offs and script
+ * commands stay. */
+static void cmd_slots_drop_turn_on_locked(bool is_sublight, int index)
+{
+    int kept = 0;
+    for (int i = 0; i < s_slot_fifo_len; i++) {
+        const int key = s_slot_fifo[i];
+        const ha_cmd_t *cmd = &s_slots[key];
+        const bool turn_on =
+            cmd->light_cmd != HA_LIGHT_CMD_ONOFF || cmd->on;
+        if (slot_key_targets(key, is_sublight, index) && turn_on) {
+            s_slot_busy[key] = false;
+            continue;
+        }
+        s_slot_fifo[kept++] = (uint8_t)key;
+    }
+    s_slot_fifo_len = kept;
+}
+
 static void apply_light_json_to(ha_light_state_t *dst, light_off_track_t *track,
                                 int index, bool is_sublight,
                                 const cJSON *state_obj)
@@ -805,6 +850,7 @@ static void apply_light_json_to(ha_light_state_t *dst, light_off_track_t *track,
              now - track->off_sent_us > HA_OFF_ECHO_WINDOW_US)) {
             dst->external_off_seq++;
             external_off = true;
+            cmd_slots_drop_turn_on_locked(is_sublight, index);
         }
         track->reported_on = on;
     }
@@ -1666,7 +1712,11 @@ static bool sync_run(unsigned parts)
     if (result == REST_AUTH) {
         auth_mark_failed();
     } else if (result == REST_TRANSPORT) {
-        set_state(HA_CONNECTING);
+        /* An authenticated WebSocket proves HA is reachable; a failed REST
+         * request alone must not show the offline/connecting state. */
+        if (!s_ws_authed) {
+            set_state(HA_CONNECTING);
+        }
     } else if (requested) {
         /* A pass with nothing to fetch (no weather entity) proves nothing. */
         set_state(HA_CONNECTED);
@@ -1866,11 +1916,6 @@ static void rest_post_command(const ha_cmd_t *cmd)
 /* ------------------------------------------------------------------------- */
 /* Command slots                                                             */
 /* ------------------------------------------------------------------------- */
-
-static int sublight_parent(int sub_index)
-{
-    return sub_index < HA_SUBLIGHT_LIVING_FIRST ? 0 : 1;
-}
 
 static int cmd_slot_key(const ha_cmd_t *cmd)
 {
@@ -2229,13 +2274,19 @@ static void ws_handle_text(const char *text)
                 ws_send_auth();
             }
         } else if (strcmp(value, "auth_ok") == 0) {
-            if (!s_auth_failed) {
-                auth_mark_ok();
-                set_state(HA_CONNECTED);
-                ws_send_subscribe();
-                request_rest_sync();
-                ESP_LOGI(TAG, "WebSocket authenticated");
-            }
+            /* HA just accepted the token, so end any pause (a REST 401 may
+             * have raced this attempt) and always subscribe; otherwise the
+             * socket would stay authenticated but deaf. */
+            portENTER_CRITICAL(&s_lock);
+            s_auth_failed = false;
+            s_auth_backoff_us = HA_AUTH_BACKOFF_MIN_US;
+            s_ws_auth_pending = false;
+            portEXIT_CRITICAL(&s_lock);
+            s_ws_authed = true;
+            set_state(HA_CONNECTED);
+            ws_send_subscribe();
+            request_rest_sync();
+            ESP_LOGI(TAG, "WebSocket authenticated");
         } else if (strcmp(value, "auth_invalid") == 0) {
             auth_mark_failed();
         } else if (strcmp(value, "event") == 0) {
@@ -2290,11 +2341,24 @@ static void ws_kick(void)
 static void ws_connection_event(void)
 {
     ws_reasm_reset(&s_ws_reasm);
+    s_ws_authed = false;
+
+    const int64_t now = esp_timer_get_time();
     portENTER_CRITICAL(&s_lock);
     s_ws_auth_pending = false;
+    const bool paused = s_auth_failed;
+    const int64_t pause_left_us = s_auth_retry_us - now;
     portEXIT_CRITICAL(&s_lock);
-    /* Undo a ws_kick(); harmless when there was none. */
-    (void)esp_websocket_client_set_reconnect_timeout(s_ws, HA_WS_TIMEOUT_MS);
+
+    /* Normally reconnect after 5 s; this also undoes a ws_kick(). While the
+     * token is paused, auth is held back and HA drops the socket after 10 s,
+     * so wait out the pause instead of cycling every ~15 s. ws_kick() cuts
+     * the wait when the pause ends or on ha_client_retry_now(). */
+    int delay_ms = HA_WS_TIMEOUT_MS;
+    if (paused && pause_left_us / 1000 > HA_WS_TIMEOUT_MS) {
+        delay_ms = (int)(pause_left_us / 1000);
+    }
+    (void)esp_websocket_client_set_reconnect_timeout(s_ws, delay_ms);
 }
 
 static void ws_event_handler(void *arg, esp_event_base_t base, int32_t event_id,
@@ -2613,6 +2677,23 @@ esp_err_t ha_client_set_light_temp(int index, int kelvin)
         .index = index,
         .on = true,
         .brightness_auto = true,
+        .color_temp_k = kelvin,
+    };
+    return queue_light_cmd(&cmd);
+}
+
+esp_err_t ha_client_set_light_temp_brightness(int index, int kelvin,
+                                              int brightness)
+{
+    if (kelvin < 1000 || kelvin > 10000 || brightness < 0 || brightness > 255) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    ha_cmd_t cmd = {
+        .kind = HA_CMD_LIGHT,
+        .light_cmd = HA_LIGHT_CMD_TEMP,
+        .index = index,
+        .on = true,
+        .brightness = brightness,
         .color_temp_k = kelvin,
     };
     return queue_light_cmd(&cmd);

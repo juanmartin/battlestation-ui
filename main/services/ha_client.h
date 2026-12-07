@@ -123,6 +123,11 @@ esp_err_t ha_client_set_light_rgb_brightness(int index, uint8_t red,
                                              uint8_t green, uint8_t blue,
                                              int brightness);
 esp_err_t ha_client_set_light_temp(int index, int kelvin);
+/* Colour temperature and brightness in one light.turn_on (same queue slot as
+ * ha_client_set_light_temp()), so a light that is off does not come on at its
+ * old brightness first. brightness is 1..255; 0 leaves brightness out. */
+esp_err_t ha_client_set_light_temp_brightness(int index, int kelvin,
+                                              int brightness);
 esp_err_t ha_client_set_light_effect(int index, const char *effect);
 /* Same as ha_client_set_light_rgb_brightness(), but asks the bulb to fade to
  * the new color over transition_sec seconds (0 = instant, 1..10 = smooth
