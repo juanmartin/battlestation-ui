@@ -28,7 +28,12 @@ static const char *TAG = "ha_client";
 /* REST response buffer, allocated once in PSRAM. The hourly forecast answer
  * carries every hour met.no returns and outgrew the old 16 KB. */
 #define HA_REST_RX_CAP (32 * 1024)
-#define HA_REST_HTTP_BUF_SIZE 4096
+/* esp_http_client's own buffers (internal RAM, held by the persistent
+ * handle). Bodies stream straight into s_rest_rx through the event callback
+ * and headers are parsed incrementally, so 2 KB rx is enough; tx must fit
+ * the request line plus the Authorization header. */
+#define HA_REST_HTTP_RX_BUF_SIZE 2048
+#define HA_REST_HTTP_TX_BUF_SIZE 2048
 
 /* REST sync parts and their cadence. The WebSocket pushes state changes, so
  * polling is only a safety net. A full sync runs on every WebSocket auth_ok. */
@@ -1235,8 +1240,8 @@ static esp_http_client_handle_t http_client_get(const char *url)
     esp_http_client_config_t config = {
         .url = url,
         .timeout_ms = HA_HTTP_TIMEOUT_MS,
-        .buffer_size = HA_REST_HTTP_BUF_SIZE,
-        .buffer_size_tx = 2048,
+        .buffer_size = HA_REST_HTTP_RX_BUF_SIZE,
+        .buffer_size_tx = HA_REST_HTTP_TX_BUF_SIZE,
         .disable_auto_redirect = true,
         .event_handler = http_event_cb,
         .user_data = &s_http_rx,
@@ -1295,8 +1300,15 @@ static esp_err_t rest_attempt(const char *url, bool post, const char *body,
             }
         } else {
             esp_http_client_set_method(client, HTTP_METHOD_GET);
-            /* Drops the previous POST body pointer and its Content-Type. */
+            /* Drops the previous POST body pointer and its Content-Type.
+             * Deleting the header returns ESP_ERR_NOT_FOUND when there is
+             * none (fresh handle, GET after GET) after the body is already
+             * cleared, so that is success here; failing on it would abort
+             * every GET before it is sent. */
             err = esp_http_client_set_post_field(client, NULL, 0);
+            if (err == ESP_ERR_NOT_FOUND) {
+                err = ESP_OK;
+            }
         }
     }
     if (err == ESP_OK) {
@@ -1315,6 +1327,18 @@ static esp_err_t rest_attempt(const char *url, bool post, const char *body,
     return ESP_OK;
 }
 
+/* Errors esp_http_client_perform() (IDF 5.5) returns when a kept-alive
+ * connection was closed by the server: the header write fails (RST), or the
+ * response read sees FIN/RST (ENOTCONN -> CONNECTION_CLOSED, else
+ * FETCH_HEADER). A read timeout is ESP_ERR_HTTP_EAGAIN and is not retried:
+ * the request may have been executed. */
+static bool rest_stale_connection_error(esp_err_t err)
+{
+    return err == ESP_ERR_HTTP_WRITE_DATA ||
+           err == ESP_ERR_HTTP_FETCH_HEADER ||
+           err == ESP_ERR_HTTP_CONNECTION_CLOSED;
+}
+
 static rest_result_t rest_request(const char *method, const char *path,
                                   const char *body, char *rx, size_t rx_cap)
 {
@@ -1329,7 +1353,7 @@ static rest_result_t rest_request(const char *method, const char *path,
     const bool reused = s_http != NULL && s_http_used;
     int status = 0;
     esp_err_t err = rest_attempt(url, post, body, rx, rx_cap, &status);
-    if (err != ESP_OK && reused) {
+    if (reused && rest_stale_connection_error(err)) {
         /* A kept-alive connection the server closed while idle fails on its
          * next use. Retry once on a fresh connection. */
         ESP_LOGD(TAG, "REST %s %s on reused connection failed: %s; retrying",
