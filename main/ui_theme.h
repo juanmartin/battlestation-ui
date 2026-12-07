@@ -80,6 +80,8 @@ void ui_theme_fixture_icon_set(lv_obj_t *orb, bool on, const uint8_t rgb[3]);
 #define UI3_ERR_BG 0x1C1416     /* offline card                  */
 #define UI3_ERR_BORDER 0x5B2A2E
 #define UI3_WARN_BG 0x2A2416    /* running timer chip            */
+#define UI3_ERR_ICON 0x2E1A1D   /* offline card icon disc        */
+#define UI3_SCRIM 0x050608      /* modal scrim (Apps sheet)      */
 
 /* Shared v3 styles. Initialised once by ui_theme_v3_init() and never freed;
  * attach them with lv_obj_add_style() instead of per-object local styles. */

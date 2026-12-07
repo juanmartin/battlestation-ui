@@ -19,7 +19,7 @@
 #include "ha_client.h"
 #include "lvgl.h"
 
-/* Quick palette slots: the FX cycle colors and the v2.3 bulb swatches. */
+/* Quick palette slots: the eight Color cycle colors. */
 #define CARD_QUICK_COLORS 8
 
 /* Local FX settings ranges (effects panel sliders). */
@@ -43,11 +43,7 @@ typedef enum {
     SCREEN_ROOM_0,
     SCREEN_ROOM_1,
     SCREEN_ROOM_2,
-    SCREEN_ROOM_3,
-    /* Until M3: the v2.3 individual-bulb screens behind the room's Bulbs
-     * segment (Quincho, Living). M3 turns them into the room's Bulbs view. */
-    SCREEN_BULBS_0,
-    SCREEN_BULBS_1,
+    SCREEN_ROOM_3, /* the Bulbs view is a mode of the room screen */
 } screen_id_t;
 
 typedef struct {
@@ -104,6 +100,27 @@ typedef struct {
     uint8_t cycle_to_rgb[3];      /* fade target color */
     uint32_t cycle_fade_start_ms; /* when the current fade began */
 } light_ui_t;
+
+/* Logic state of one member bulb (Quincho bondis 0..3, Living veladores
+ * 4..5); widget handles live in the room screen (section 8.2). */
+typedef struct {
+    int sub_index;
+    bool available;
+    bool on;
+    int brightness; /* 0..255 */
+    uint32_t color_modes;
+    uint16_t min_color_temp_k;
+    uint16_t max_color_temp_k;
+    int color_temp_k;
+    int hue; /* 0..359, derived from rgb when HA state is adopted */
+    int sat;
+    uint8_t rgb[3];
+    bool pending;
+    uint32_t pending_until_ms;
+    uint32_t last_send_ms;
+    /* A finger is on a slider of this bulb; HA echoes are not adopted. */
+    bool dragging;
+} sublight_t;
 
 /* ---- Scenes (table in dashboard.c, section 7) ---------------------------- */
 
@@ -180,6 +197,22 @@ void light_set_mic_sensitivity(light_ui_t *light, int pct);
 int cycle_mask_count(uint8_t mask);
 /* RGB of quick palette slot i (the eight cycle colors). */
 const uint8_t *dash_cycle_rgb(int i);
+/* Member bulbs (spec 6.3). Rooms 0 (Quincho) and 1 (Living) have them. */
+sublight_t *dash_sublight(int sub_index);
+int dash_room_bulb_first(int room);
+int dash_room_bulb_count(int room); /* 0 for single-bulb rooms */
+const char *dash_sublight_name(int sub_index);
+bool sublight_supports_rgb(const sublight_t *sub);
+bool sublight_supports_temp(const sublight_t *sub);
+/* Same command rules as the room light: realtime sends at most every
+ * REALTIME_SLIDER_INTERVAL_MS while commit is false, a queued command plus
+ * the pending window on commit, 0 % = off. Each stops the group's firmware
+ * FX first (it would overwrite the bulb on its next send). */
+void sublight_toggle_power(sublight_t *sub);
+void sublight_set_brightness_pct(sublight_t *sub, int pct, bool commit);
+void sublight_set_kelvin(sublight_t *sub, int kelvin, bool commit);
+void sublight_set_hue(sublight_t *sub, int hue, bool commit);
+
 /* Top-bar All off (same behaviour as the v2.3 ALL OFF button). */
 void dash_all_off(void);
 
@@ -226,3 +259,6 @@ void room_build(lv_obj_t *root, int index);
 void room_reset(void);
 /* Redraw the open room screen when its view of light `index` changed. */
 void room_render(int index);
+/* Redraw a member bulb's tile (and the Light panel when it is selected)
+ * when the room's Bulbs view shows it and its view changed. */
+void room_render_bulb(int sub_index);

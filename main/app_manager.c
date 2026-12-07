@@ -127,7 +127,7 @@ static esp_err_t switch_locked(const app_desc_t *app)
         lv_obj_clean(s_content);
         lv_obj_t *label = lv_label_create(s_content);
         lv_label_set_text(label, "App failed to start");
-        lv_obj_set_style_text_color(label, lv_color_hex(0xF87171), 0);
+        lv_obj_set_style_text_color(label, lv_color_hex(UI3_ERR), 0);
         lv_obj_center(label);
         return err;
     }

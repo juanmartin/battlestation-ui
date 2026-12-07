@@ -206,7 +206,7 @@ static void sheet_build(lv_obj_t *dash_root)
     /* The scrim absorbs every touch; tapping it outside the panel closes. */
     lv_obj_t *scrim = ui3_plain(dash_root, 0, 0, lv_pct(100), lv_pct(100));
     lv_obj_add_flag(scrim, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_set_style_bg_color(scrim, lv_color_hex(0x050608), 0);
+    lv_obj_set_style_bg_color(scrim, lv_color_hex(UI3_SCRIM), 0);
     lv_obj_set_style_bg_opa(scrim, LV_OPA_80, 0);
     lv_obj_add_event_cb(scrim, sheet_close_cb, LV_EVENT_CLICKED, NULL);
     lv_obj_add_flag(scrim, LV_OBJ_FLAG_HIDDEN);
@@ -937,7 +937,7 @@ static void offline_build(lv_obj_t *root)
     lv_obj_add_flag(card, LV_OBJ_FLAG_HIDDEN);
     s_home.offline_card = card;
 
-    lv_obj_t *icon = ui3_dot(card, 0, 0, 52, 0x2E1A1D);
+    lv_obj_t *icon = ui3_dot(card, 0, 0, 52, UI3_ERR_ICON);
     lv_obj_t *warn = ui3_label(icon, LV_SYMBOL_WARNING, &lv_font_montserrat_20,
                                UI3_ERR, 0, 0);
     lv_obj_center(warn);
