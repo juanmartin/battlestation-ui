@@ -798,7 +798,7 @@ static void tile_tween_cb(void *var, int32_t v)
 void home_tile_render(int index)
 {
     if (index < 0 || index >= HA_LIGHT_COUNT ||
-        s_home.tile[index].tile == NULL) {
+        s_home.tile[index].tile == NULL || dash_ui_paused()) {
         return;
     }
     scenes_ring_sync();
@@ -848,12 +848,12 @@ void home_tile_render(int index)
     }
 
     /* 14.3: level and colour changes from HA, power, scenes or the room
-     * tween from the shown value. A drag (R5), a firmware FX driving the
-     * colour, an online change, the first paint and motion off are
-     * instant. */
+     * tween from the shown value. A drag (R5), any effect driving the
+     * colour (firmware FX, HA script, bulb effect: R7), an online change,
+     * the first paint and motion off are instant. */
     const int to_lvl = v.on ? v.pct * 10 : 0;
     const bool tween = !first && !v.dragging && old.online == v.online &&
-                       light->local_fx == LOCAL_FX_NONE && home_motion_on();
+                       !light_fx_drives(light) && home_motion_on();
     if (!tween) {
         ui3_tween_jump(&t->tw, t->tile, tile_tween_cb, to_lvl, v.rgb);
         tile_paint(t);

@@ -677,6 +677,7 @@ static void lp_changed(lp_ui_t *lp, bool commit)
 /* ------------------------------------------------------------------------- */
 
 static void room_loops(void);
+static void room_tweens_settle(bool all);
 
 static void mode_apply(void)
 {
@@ -690,6 +691,7 @@ static void mode_apply(void)
         seg_select(s_room.seg_group, !bulbs);
         seg_select(s_room.seg_bulbs, bulbs);
     }
+    room_tweens_settle(false); /* the hidden view lands now (R7) */
     room_loops(); /* the live dot sits in the (hidden) Effects panel */
 }
 
@@ -1756,6 +1758,12 @@ static bool room_motion_on(void)
     return ui3_motion_on() && s_room.root != NULL;
 }
 
+/* Any effect drives the room's colour (R7): no colour/level tweens. */
+static bool room_fx_drives(const room_view_t *v)
+{
+    return v->local_fx || v->script_running || v->bulb_active;
+}
+
 /* Pending orb pulse and the running effect's live dot (14.3). The room
  * header has no effect name, so the dot is the selected Effects row's
  * radio dot. At most 2 loops on this screen. */
@@ -1845,7 +1853,7 @@ static void render_header(const room_view_t *v, const room_view_t *old,
          * colour, a drag and motion off are instant); on/off restyles the
          * orb at once while the pill fades and its knob slides in. */
         const bool motion = !first && room_motion_on() && !v->dragging &&
-                            !v->local_fx;
+                            !room_fx_drives(v);
         const bool power_change = !first && old->on != v->on;
         if (motion && !power_change) {
             ui3_tween_to(&s_room.orb_tw, s_room.orb, orb_tween_cb, 0, v->rgb,
@@ -1917,11 +1925,12 @@ static void render_brightness(const room_view_t *v, const room_view_t *old,
         ui3_set_text_color(s_room.bri_pct, v->on ? UI3_TEXT : UI3_DIM);
     }
 
-    /* 14.3 as the home tile: tween unless dragging (R5), a firmware FX
-     * drives the colour, first paint or motion off. */
+    /* 14.3 as the home tile: tween unless dragging (R5), an effect drives
+     * the colour (R7), first paint, motion off or the Bulbs view is up (the
+     * column is hidden then). */
     const int to_lvl = v->on ? v->pct * 10 : 0;
-    const bool tween = !first && !v->dragging && !v->local_fx &&
-                       room_motion_on();
+    const bool tween = !first && !v->dragging && !room_fx_drives(v) &&
+                       s_room.mode == MODE_GROUP && room_motion_on();
     if (!tween) {
         ui3_tween_jump(&s_room.col_tw, s_room.col, col_tween_cb, to_lvl,
                        v->rgb);
@@ -2062,7 +2071,7 @@ static void render_effects(const room_view_t *v, const room_view_t *old,
 
 void room_render(int index)
 {
-    if (s_room.root == NULL || index != s_room.index) {
+    if (s_room.root == NULL || index != s_room.index || dash_ui_paused()) {
         return;
     }
     const light_ui_t *light = dash_light(index);
@@ -2118,6 +2127,7 @@ void room_motion_refresh(void)
         ui3_tween_jump(&s_room.pill_tw, s_room.power, pill_tween_cb, 0,
                        s_room.pill_tw.to_rgb);
         pill_paint();
+        room_tweens_settle(true);
     }
     room_loops();
 }
@@ -2202,6 +2212,31 @@ static void bulb_tween_cb(void *var, int32_t v)
     bulb_paint(t);
 }
 
+/* R7: only the visible Group/Bulbs view tweens. Land the hidden view's
+ * tweens (every one when `all`, for motion off) on their targets now. */
+static void room_tweens_settle(bool all)
+{
+    const bool group = s_room.mode == MODE_GROUP;
+    if ((all || !group) && s_room.view_valid && s_room.col != NULL &&
+        lv_anim_get(s_room.col, col_tween_cb) != NULL) {
+        ui3_tween_jump(&s_room.col_tw, s_room.col, col_tween_cb,
+                       s_room.col_tw.to_lvl, s_room.col_tw.to_rgb);
+        col_paint();
+    }
+    if (!all && !group) {
+        return;
+    }
+    for (int i = 0; i < s_room.bulb_count && i < BULB_MAX; i++) {
+        bulb_tile_t *t = &s_room.bulb[i];
+        if (t->tile != NULL && t->view_valid &&
+            lv_anim_get(t->tile, bulb_tween_cb) != NULL) {
+            ui3_tween_jump(&t->tw, t->tile, bulb_tween_cb, t->tw.to_lvl,
+                           t->tw.to_rgb);
+            bulb_paint(t);
+        }
+    }
+}
+
 static void bulb_tile_render(int i)
 {
     bulb_tile_t *t = &s_room.bulb[i];
@@ -2249,13 +2284,15 @@ static void bulb_tile_render(int i)
         ui3_set_text_color(t->percent, v.on ? UI3_TEXT : UI3_DIM);
     }
 
-    /* 14.3 as the home tile: a firmware FX on the room drives every member
-     * bulb's colour, so their tiles stay instant while it runs. */
+    /* 14.3 as the home tile: an effect on the room (firmware FX, HA script,
+     * bulb effect) drives every member bulb's colour, so their tiles stay
+     * instant while it runs (R7); hidden in the Group view, they land
+     * instantly too. */
     const light_ui_t *group = room_light();
     const int to_lvl = v.on ? v.pct * 10 : 0;
     const bool tween = !first && !v.dragging && old.online == v.online &&
-                       group != NULL && group->local_fx == LOCAL_FX_NONE &&
-                       room_motion_on();
+                       group != NULL && !light_fx_drives(group) &&
+                       s_room.mode == MODE_BULBS && room_motion_on();
     if (!tween) {
         ui3_tween_jump(&t->tw, t->tile, bulb_tween_cb, to_lvl, v.rgb);
         bulb_paint(t);
@@ -2291,7 +2328,7 @@ static void bulb_tile_render(int i)
 
 void room_render_bulb(int sub_index)
 {
-    if (s_room.root == NULL || s_room.bulb_count == 0) {
+    if (s_room.root == NULL || s_room.bulb_count == 0 || dash_ui_paused()) {
         return;
     }
     const int i = sub_index - s_room.bulb_first;

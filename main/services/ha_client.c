@@ -890,6 +890,20 @@ static void apply_light_json_to(ha_light_state_t *dst, light_off_track_t *track,
     char old_effect[HA_EFFECT_NAME_MAX] = {0};
 
     portENTER_CRITICAL(&s_lock);
+    /* A report from HA (never the optimistic update after a POST). */
+    dst->report_seq++;
+    if (available) {
+        ha_light_report_t *r = &dst->reported;
+        r->on = on;
+        r->brightness = have_brightness ? brightness : -1;
+        r->color_temp_k = have_color_temp ? color_temp_k : 0;
+        if (have_rgb) {
+            memcpy(r->rgb, rgb, sizeof(r->rgb));
+        } else {
+            memset(r->rgb, 0, sizeof(r->rgb));
+        }
+        strlcpy(r->effect, have_effect ? effect : "", sizeof(r->effect));
+    }
     if (available) {
         /* Count an on -> off edge in what HA reports, unless it is the echo
          * of an off the panel sent recently. */
@@ -1553,6 +1567,8 @@ static void apply_script_json(int index, const cJSON *state_obj)
 
     portENTER_CRITICAL(&s_lock);
     ha_light_state_t *dst = &s_lights[index];
+    dst->script_report_seq++;
+    dst->reported.script_running = available && running;
     const bool changed =
         dst->script_available != available || dst->script_running != running;
     dst->script_available = available;

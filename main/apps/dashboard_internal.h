@@ -54,15 +54,21 @@ typedef struct {
 } kitchen_timer_view_t;
 
 /* Commands HA has not confirmed yet (F5). Each command sets its bits and
- * keeps the values it sent; the pull adopts a field only while its bit is
- * clear. A bit clears when HA reports the sent value (RGB within 8 per
- * channel, Kelvin within 100) or when the window runs out. */
+ * keeps the values it sent, with ha_client's report counter at that time
+ * per bit; the pull adopts a field only while its bit is clear. A bit
+ * clears when a report from HA after its send carries the sent value (RGB
+ * within 8 per channel, Kelvin within 100, brightness within 3), never on
+ * ha_client's own optimistic update; or when the window runs out. A report
+ * that does not match is a stale echo and is not adopted while the bit is
+ * set. A command that changes nothing gets no report from HA: those bits
+ * (`noop`) clear on the last report once the sends settle. */
 #define PEND_POWER (1u << 0)
 #define PEND_BRI (1u << 1)
 #define PEND_TEMP (1u << 2)
 #define PEND_RGB (1u << 3)
 #define PEND_EFFECT (1u << 4)
 #define PEND_SCRIPT (1u << 5)
+#define PEND_BIT_COUNT 6
 
 typedef struct {
     uint8_t mask;
@@ -74,6 +80,10 @@ typedef struct {
     int kelvin;
     uint32_t sent_ms;  /* last command that set a bit */
     uint32_t until_ms; /* every bit clears at this time */
+    /* Per bit: ha_light_state_t.report_seq (script_report_seq for
+     * PEND_SCRIPT) at the bit's last send. */
+    uint32_t seq[PEND_BIT_COUNT];
+    uint8_t noop; /* bits whose every send carried HA's last report */
     char effect[HA_EFFECT_NAME_MAX];
 } pend_t;
 
@@ -119,6 +129,11 @@ typedef struct {
 
     /* Firmware-driven animations (independent of the HA scripts). */
     local_fx_mode_t local_fx;
+    /* A local FX stopped and left the bulb at its last level (Mic rhythm
+     * pulses it): the next command carries `brightness` explicitly with
+     * PEND_BRI, which clears this. Until then the pull keeps `brightness`
+     * while the light is off. */
+    bool bri_restore;
     uint32_t last_fx_send_ms;
     uint32_t last_beat_ms;
     float mic_env;
@@ -188,6 +203,12 @@ bool light_supports_rgb(const light_ui_t *light);
 bool light_supports_temp(const light_ui_t *light);
 /* The bulb runs one of its built-in effects (not none/off/solid). */
 bool light_bulb_effect_active(const light_ui_t *light);
+/* Any effect drives the light's colour: firmware FX, HA script or a bulb
+ * effect. Views paint instantly then (no tweens, spec 14.3 / R7). */
+bool light_fx_drives(const light_ui_t *light);
+/* The display is off with the dashboard mounted (a light FX keeps the
+ * screensaver away): renders are skipped, the FX engine keeps sending. */
+bool dash_ui_paused(void);
 /* Re-render every view of this light (home tile, room screen if open). */
 void light_refresh(light_ui_t *light);
 /* Power toggle; turning off stops local FX and the HA script, turning on

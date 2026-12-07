@@ -44,6 +44,18 @@ typedef enum {
     HA_SCRIPT_ANIMATE = 1,
 } ha_script_mode_t;
 
+/* The values of HA's last state report for a light, untouched by the
+ * optimistic update ha_client makes after a successful POST. A pending UI
+ * change is confirmed only against these. */
+typedef struct {
+    bool on;
+    int brightness;   /* 0..255, or -1 when HA did not report one (off) */
+    int color_temp_k; /* 0 when not reported (e.g. in an RGB mode) */
+    uint8_t rgb[3];   /* all 0 when not reported */
+    char effect[HA_EFFECT_NAME_MAX]; /* "" for none or null */
+    bool script_running; /* the panel's fx script, from its own entity */
+} ha_light_report_t;
+
 typedef struct {
     bool on;
     int brightness;   /* 0..255, matching HA's brightness attribute */
@@ -72,6 +84,13 @@ typedef struct {
      * off elsewhere (wall switch, HA, another app). The UI stops local FX
      * when it changes. */
     uint16_t external_off_seq;
+
+    /* Incremented by every state report from HA for the light (REST sync or
+     * WebSocket) and, separately, for its fx script; never by the optimistic
+     * update after a POST. `reported` holds the values of those reports. */
+    uint32_t report_seq;
+    uint32_t script_report_seq;
+    ha_light_report_t reported;
 } ha_light_state_t;
 
 /* One forecast slot: an hour ("15:00") for hourly data or a weekday
