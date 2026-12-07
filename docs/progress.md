@@ -329,6 +329,59 @@ the detailed document instead of duplicating it.
   detail open/close soak with zero watchdogs/asserts and no heap drift.
   Physical touch pass of the new palette/forecast screens is still pending.
 
+## 2026-11-28 — UI v2.2 realtime color, smart FX and quick timer
+
+- `docs/UI_V2_2_SPEC.md` implemented in `ha_client.c` and `dashboard.c`.
+- Realtime slider drag: 130 ms throttled live commands plus a final release
+  send for brightness, color temperature and hue/sat; `HA_CMD_QUEUE_DEPTH`
+  raised to 24 and the HA worker drains the queue, coalescing duplicate
+  `(kind, light_cmd, index)` commands so a drag becomes one POST. The pull path
+  no longer overwrites on/brightness/color/effect while a color slider is
+  pressed or a command is pending.
+- Layout: removed the six named color presets, enlarged the detail palette
+  tiles (48×42) and hue/sat sliders, moved the card swatches to 2 rows × 4
+  columns at 43×22, and replaced `BACK` with `LV_SYMBOL_LEFT` everywhere.
+- Weather: hourly forecast steps by 3 h (18 h span) and the 7th daily slot is
+  extrapolated from the last entry with an advanced weekday label.
+- Smart FX: firmware mic-rhythm (16-band bass/mid/treble + beat transients),
+  rainbow cycle and warm candle pulse drive color/brightness locally and send
+  coalesced HA updates every 300/600 ms; the Tuya effects and HA scene script
+  moved into a compact bulb-mode row.
+- Quick timer: background task and persistent state in the CLOCK card (live
+  pill, progress bar, alarm pulse) with a two-column Clock + Timer detail
+  (`+1..+15`, `1..10 MIN`, `±30s`, `CLEAR`, `START/PAUSE/STOP ALARM`, `RESET`)
+  and an 880/1320 Hz chime on the notification lane.
+- Verified: `make ci-quick` 8/8, zero build warnings, firmware 1,854,208 B
+  (78 % free). Booted with the dashboard as boot app (9 fps, HA 6 hourly /
+  7 daily) and exercised a temporary 10 s timer that rang and auto-stopped the
+  ES8311 lane without asserts; then rebuilt and reflashed the normal launcher
+  image and re-checked the boot log.
+
+## 2026-11-28 — UI v2.3 weather-crash fix, individual bulbs, color-cycle picker
+
+- `docs/UI_V2_3_SPEC.md` §1–§6 implemented in `main.c`, `ui_theme.c`,
+  `ha_client.[ch]`, `settings.c`, `tuner.c` and `dashboard.c`.
+- Weather detail crash: LVGL task stack 8 KB → 24 KB and the procedural weather
+  icon reduced from 21 to 7 children; the Weather view now builds ~190 instead
+  of ~390 objects. Only the visible hero icon animates.
+- `make_button()` builds a flat `lv_obj_create()` container (dashboard) and
+  Settings/Tuner buttons/tabs disable the card gradient and shadow, so selected
+  tabs are a flat accent fill with dark text.
+- `HA CONNECTED` pill moved to `x=284, y=20`.
+- Timer alarm: amplitude 24000, +6 dB lane gain, 880/1760 Hz bell with soft
+  clipping, alarm-volume slider (20–100 %, default 90 %) in the Clock detail
+  with live speaker volume and restore, plus `TEST BELL`.
+- Individual bulbs: `HA_SUBLIGHT_COUNT 6`, sub-light sync over REST and
+  WebSocket, sublight command path in `ha_cmd_t`, and a `BULBS (4)/(2)` view for
+  Quincho/Living with per-bulb power, brightness, temperature, swatches and hue.
+- Smart FX: `CANDLE` removed; COLOR CYCLE uses eight toggleable color chips and
+  2.2 s `transition: 2` crossfades; MIC RHYTHM gained a 10–100 % sensitivity
+  slider, −46 dBFS noise gate and 900 ms beat hold.
+- Verified: `make ci-quick` 8/8, zero build warnings, firmware 1,860,304 B
+  (78 % free), flashed with verified hashes. Temporary dashboard-boot image
+  walked every detail screen at 9 fps without asserts, heap returned to
+  baseline; launcher image rebuilt, reflashed and re-checked.
+
 ## Next
 
 - Boot final 10/20 image and test physical wake brightness/return/consumption.

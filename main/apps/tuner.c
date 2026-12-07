@@ -47,6 +47,11 @@ static const char *TAG = "tuner";
 #define TONE_PREVIEW_W 340
 #define TONE_PREVIEW_H 110
 
+#define TAP_MAX_SAMPLES 8
+#define TAP_TIMEOUT_MS 5000u
+#define TAP_MIN_INTERVAL_MS 250u
+#define TAP_MAX_INTERVAL_MS 2000u
+
 typedef enum {
     TAB_TUNER = 0,
     TAB_TONE,
@@ -105,6 +110,12 @@ typedef struct {
     lv_obj_t *metro_circle[6];
     lv_obj_t *metro_circle_text[6];
     tuner_button_t metro_click[2];
+    tuner_button_t metro_tap;
+    tuner_button_t metro_tap_reset;
+    lv_obj_t *metro_tap_value;
+    uint32_t tap_intervals[TAP_MAX_SAMPLES];
+    int tap_interval_count;
+    uint32_t tap_last_ms;
 
     /* Local mirror of the service settings. */
     int tone_hz;
@@ -172,6 +183,10 @@ static void button_style(tuner_button_t *button, bool selected, uint32_t accent)
     lv_obj_set_style_bg_color(button->btn,
                               lv_color_hex(selected ? accent : COLOR_BUTTON), 0);
     lv_obj_set_style_bg_opa(button->btn, LV_OPA_COVER, 0);
+    /* Flat fill: the card's vertical near-black gradient must not tint a
+     * selected tab (black text on a cyan-to-black fade is unreadable). */
+    lv_obj_set_style_bg_grad_dir(button->btn, LV_GRAD_DIR_NONE, 0);
+    lv_obj_set_style_border_width(button->btn, selected ? 2 : 1, 0);
     lv_obj_set_style_border_color(button->btn,
                                   lv_color_hex(selected ? accent : COLOR_BORDER), 0);
     lv_obj_set_style_text_color(button->label,
@@ -186,6 +201,9 @@ static lv_obj_t *make_button(lv_obj_t *parent, const char *text, int x, int y,
     lv_obj_t *btn = ui_theme_card(parent, x, y, w, h);
     lv_obj_add_flag(btn, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_set_style_bg_color(btn, lv_color_hex(COLOR_BUTTON), 0);
+    /* Flat buttons: no card gradient and no blur shadow. */
+    lv_obj_set_style_bg_grad_dir(btn, LV_GRAD_DIR_NONE, 0);
+    lv_obj_set_style_shadow_width(btn, 0, 0);
     lv_obj_set_style_bg_color(btn, lv_color_hex(COLOR_BUTTON_PRESSED),
                               LV_STATE_PRESSED);
     lv_obj_set_style_radius(btn, 10, 0);
@@ -1101,6 +1119,95 @@ static void metro_click_cb(lv_event_t *e)
     metro_refresh();
 }
 
+/* ------------------------------------------------------------------------- */
+/* Tap tempo                                                                 */
+/* ------------------------------------------------------------------------- */
+
+static void tap_tempo_reset(void)
+{
+    s_ui.tap_interval_count = 0;
+    s_ui.tap_last_ms = 0;
+    label_set(s_ui.metro_tap_value, "TAP --");
+}
+
+static void tap_tempo_show(int bpm)
+{
+    char buf[40];
+    snprintf(buf, sizeof(buf), "TAP %d BPM", bpm);
+    label_set(s_ui.metro_tap_value, buf);
+}
+
+static void metro_tap_cb(lv_event_t *e)
+{
+    (void)e;
+    const uint32_t now = lv_tick_get();
+
+    if (s_ui.tap_last_ms == 0) {
+        /* First tap just arms the clock; there is no interval yet. */
+        s_ui.tap_last_ms = now;
+        label_set(s_ui.metro_tap_value, "TAP ...");
+        return;
+    }
+
+    const uint32_t elapsed = now - s_ui.tap_last_ms;
+    s_ui.tap_last_ms = now;
+
+    /* A gap longer than the timeout starts a fresh run; this tap re-arms it. */
+    if (elapsed > TAP_TIMEOUT_MS) {
+        s_ui.tap_interval_count = 0;
+        label_set(s_ui.metro_tap_value, "TAP ...");
+        return;
+    }
+
+    /* Reject double-taps and intervals outside a musical 30..240 BPM range. */
+    if (elapsed < TAP_MIN_INTERVAL_MS || elapsed > TAP_MAX_INTERVAL_MS) {
+        return;
+    }
+
+    if (s_ui.tap_interval_count < TAP_MAX_SAMPLES) {
+        s_ui.tap_intervals[s_ui.tap_interval_count++] = elapsed;
+    } else {
+        memmove(&s_ui.tap_intervals[0], &s_ui.tap_intervals[1],
+                (TAP_MAX_SAMPLES - 1) * sizeof(s_ui.tap_intervals[0]));
+        s_ui.tap_intervals[TAP_MAX_SAMPLES - 1] = elapsed;
+    }
+
+    uint64_t sum = 0;
+    for (int i = 0; i < s_ui.tap_interval_count; i++) {
+        sum += s_ui.tap_intervals[i];
+    }
+    const float avg_ms = (float)sum / (float)s_ui.tap_interval_count;
+    int bpm = (int)lroundf(60000.0f / avg_ms);
+    if (bpm < 30) {
+        bpm = 30;
+    } else if (bpm > 240) {
+        bpm = 240;
+    }
+
+    tap_tempo_show(bpm);
+
+    /* A normal tap tempo also drives the metronome, so START plays the tapped
+     * tempo immediately. */
+    metro_bpm_apply(bpm);
+    s_ui.applying = true;
+    lv_slider_set_value(s_ui.metro_bpm_slider, bpm, LV_ANIM_OFF);
+    s_ui.applying = false;
+}
+
+static void metro_tap_reset_cb(lv_event_t *e)
+{
+    (void)e;
+    tap_tempo_reset();
+}
+
+static void update_tap_tempo(void)
+{
+    if (s_ui.tap_last_ms != 0 &&
+        (int32_t)(lv_tick_get() - s_ui.tap_last_ms) >= (int32_t)TAP_TIMEOUT_MS) {
+        tap_tempo_reset();
+    }
+}
+
 static void metro_style_circle(int index, int beat, bool accent)
 {
     const bool active = (index + 1) == beat;
@@ -1161,9 +1268,18 @@ static void build_metronome_page(lv_obj_t *page)
     s_ui.metro_state = ui_theme_label(card, "STOPPED",
                                       &lv_font_montserrat_14, COLOR_MUTED,
                                       24, 46);
+    s_ui.metro_tap_value = ui_theme_label(card, "TAP --",
+                                          &lv_font_montserrat_20, COLOR_AMBER,
+                                          300, 44);
+    lv_obj_set_width(s_ui.metro_tap_value, 236);
+    lv_obj_set_style_text_align(s_ui.metro_tap_value, LV_TEXT_ALIGN_RIGHT, 0);
 
     make_button(card, "START", 24, 76, 200, 64, &lv_font_montserrat_28,
                 metro_play_cb, NULL, &s_ui.metro_play);
+    make_button(card, "TAP", 240, 76, 140, 64, &lv_font_montserrat_28,
+                metro_tap_cb, NULL, &s_ui.metro_tap);
+    make_button(card, "RESET", 392, 76, 144, 64, &lv_font_montserrat_20,
+                metro_tap_reset_cb, NULL, &s_ui.metro_tap_reset);
 
     ui_theme_label(card, "TEMPO", &lv_font_montserrat_14, COLOR_MUTED,
                    24, 158);
@@ -1271,6 +1387,8 @@ static void tuner_timer_cb(lv_timer_t *timer)
 {
     (void)timer;
 
+    update_tap_tempo();
+
     /* One-shot sweep: when the ramp finishes, go silent instead of leaving
      * the tone parked at the final frequency. */
     if (s_ui.sweep_on &&
@@ -1336,7 +1454,7 @@ esp_err_t tuner_mount(lv_obj_t *parent)
     lv_obj_set_style_radius(s_ui.root, 0, 0);
     lv_obj_set_style_pad_all(s_ui.root, 0, 0);
 
-    ui_theme_label(s_ui.root, "TUNER LAB", &lv_font_montserrat_28,
+    ui_theme_label(s_ui.root, "MUSIK TOOLZ", &lv_font_montserrat_28,
                    COLOR_TEXT, 32, 20);
     ui_theme_label(s_ui.root, "Pitch / tone / metronome  -  ES7210 in, ES8311 out",
                    &lv_font_montserrat_14, COLOR_MUTED, 34, 58);
@@ -1407,7 +1525,7 @@ void tuner_unmount(void)
 
 const app_desc_t tuner_app = {
     .id = "tuner",
-    .title = "Tuner",
+    .title = "Musik TooLZ",
     .description = "Pitch, tone generator and metronome.",
     .mount = tuner_mount,
     .unmount = tuner_unmount,

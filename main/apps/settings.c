@@ -216,6 +216,10 @@ static void button_style(settings_button_t *button, bool selected,
     lv_obj_set_style_bg_color(button->btn,
                               lv_color_hex(selected ? accent : COLOR_BUTTON), 0);
     lv_obj_set_style_bg_opa(button->btn, LV_OPA_COVER, 0);
+    /* ui_theme_card() sets a vertical near-black gradient; a flat fill keeps
+     * the selected tab readable instead of a cyan-to-black fade. */
+    lv_obj_set_style_bg_grad_dir(button->btn, LV_GRAD_DIR_NONE, 0);
+    lv_obj_set_style_border_width(button->btn, selected ? 2 : 1, 0);
     lv_obj_set_style_border_color(button->btn,
                                   lv_color_hex(selected ? accent : COLOR_BORDER),
                                   0);
@@ -234,6 +238,9 @@ static lv_obj_t *make_button(lv_obj_t *parent, const char *text, int x, int y,
     lv_obj_t *btn = ui_theme_card(parent, x, y, w, h);
     lv_obj_add_flag(btn, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_set_style_bg_color(btn, lv_color_hex(COLOR_BUTTON), 0);
+    /* Buttons stay flat: no card gradient and no blur shadow. */
+    lv_obj_set_style_bg_grad_dir(btn, LV_GRAD_DIR_NONE, 0);
+    lv_obj_set_style_shadow_width(btn, 0, 0);
     lv_obj_set_style_bg_color(btn, lv_color_hex(COLOR_BUTTON_PRESSED),
                               LV_STATE_PRESSED);
     lv_obj_set_style_radius(btn, 10, 0);
@@ -846,7 +853,7 @@ static void a4_cb(lv_event_t *e)
     label_set(s_ui.a4_value, buf);
 
     if (lv_event_get_code(e) == LV_EVENT_RELEASED) {
-        persist_with_message("A4 reference saved; used next time Tuner opens.");
+        persist_with_message("A4 reference saved; used next time Musik TooLZ opens.");
     }
 }
 
@@ -909,7 +916,7 @@ static void build_display_page(lv_obj_t *page)
     s_ui.a4_slider = make_slider(card, 24, 284, 432, 16, 860, 900, a4_half,
                                  a4_cb);
 
-    ui_theme_label(card, "A4 is used next time the Tuner app opens.",
+    ui_theme_label(card, "A4 is used next time the Musik TooLZ app opens.",
                    &lv_font_montserrat_14, COLOR_DIM, 24, 310);
 
     make_button(card, "SAVE DISPLAY / AUDIO", 24, 336, 300, 52,

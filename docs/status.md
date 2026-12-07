@@ -1,9 +1,15 @@
 # Status
 
-**As of:** 2026-11-27  
+**As of:** 2026-11-28
+
 **Milestone:** M10 merged/tagged; M7b real Home Assistant four-panel dashboard
 verified; Organism 11-scene visual refinement and screen-power idle stages
-implemented. Organism now
+implemented; UI v2.2 (realtime coalesced color drag, bigger swatches, 3-hour /
+7-day forecast fix, ESP32-P4 mic-rhythm smart FX and the quick cooking timer)
+implemented, built and flashed; UI v2.3 (weather-detail crash fix, compact
+7-shape weather icons, individual bulb screens for the grouped panels, the
+multi-color cycle picker with mic sensitivity and the louder adjustable timer
+alarm) implemented, built and flashed. Organism now
 has 11 scenes, including five audio-data visualizations and a persisted control
 panel. Screen power adds a random screensaver and backlight-off stage, both
 configurable in Settings. A build-only UI v2 visual pass (shared theme,
@@ -340,6 +346,96 @@ path was renamed; `ha_client` gained weather forecast reads only.
   (light ↔ weather) with zero watchdogs/asserts, internal heap min 50.9 KB and
   no drift, then the normal image reflashed. `make ci-quick` 8/8, firmware
   1,845,344 B (78 % free) with zero warnings.
+
+## UI v2.2 realtime color, smart FX & quick timer
+
+Implements `docs/UI_V2_2_SPEC.md` (workspace repo). Hardware-verified by
+booting the dashboard directly, then reflashed with the normal launcher image.
+
+- **Realtime sliders**: brightness, color temperature and hue/saturation now
+  send a throttled live command every 130 ms while the finger moves and always
+  commit the final value on release. `ha_worker_task()` drains the queue
+  (`HA_CMD_QUEUE_DEPTH` 8 → 24) and coalesces duplicate
+  `(kind, light_cmd, index)` commands, so only the freshest position is POSTed
+  while non-matching commands keep their order. `light_pull()` no longer
+  overwrites `on`/`brightness`/`color_temp_k`/`rgb` while the hue/sat sliders
+  are pressed or a command is pending.
+- Light detail: the six named `WARM/WHITE/COOL/RED/GREEN/BLUE` text presets are
+  gone; the 16-tile palette is now 48×42 (radius 10), the hue slider is 22 px
+  tall over an 18 px rainbow bar and the live preview is 62×64.
+- Compact light cards: eight quick swatches in 2 rows × 4 columns, 43×22 each
+  (about 3× the old touch area).
+- Every detail view uses a `LV_SYMBOL_LEFT` arrow button instead of `BACK`.
+- Weather: hourly slots step through the JSON by 3 hours (+0h…+15h, 18 h span,
+  stride 1 for short arrays) and the subtitle reads `Every 3 hours (18h span)`.
+  When met.no returns 6 daily entries, the 7th is extrapolated with the next
+  weekday label so the outlook never shows `--`.
+- Smart FX (new, firmware-driven): `MIC RHYTHM` maps 16-band FFT bass/mid/
+  treble and beat transients (`> 3.5 dB` over a rolling average) to hue and
+  brightness, `COLOR CYCLE` cycles 360° hue and `CANDLE` breathes warm amber.
+  10 Hz local preview, HA writes every 300 ms (mic) / 600 ms (cycle, candle),
+  `FX: MIC/CYCLE/CANDLE` pill on the card, and any manual color/power action
+  stops the animation. The Tuya effect buttons and the HA `SCENE` script share
+  one compact `TUYA BULB MODE` row.
+- Quick timer: `kitchen_timer` state plus a background FreeRTOS task survive app
+  switches; the CLOCK card shows an idle/running/ringing pill (with the clock bar
+  as progress and a pulsing red border alarm), and the Clock detail is now a
+  two-column Clock + Timer view with `+1/+5/+10/+15 MIN`, `1/3/5/10 MIN`,
+  `-30s/+30s/CLEAR`, `START/PAUSE/STOP ALARM` and `RESET`. At zero it rings a
+  880/1320 Hz dual-tone chime for up to 20 s on the `AUDIO_PRIO_NOTIFICATION`
+  lane, unmuting and restoring the previous mute state.
+- `ha_client_set_light_rgb_brightness()` was added so animations move color and
+  level in one POST; `ha_client_set_light_rgb()` delegates to it.
+- Verified: `make ci-quick` 8/8, zero build warnings, firmware 1,854,208 B
+  (78 % free), flashed with verified hashes. Booted with
+  `CONFIG_APP_BOOT_APP="dashboard"`: rendered at 9 fps, HA connected (6 hourly /
+  7 daily slots), a temporary 10 s timer rang and auto-stopped the ES8311 lane
+  with no asserts, then the launcher image was rebuilt, reflashed and re-checked.
+
+## UI v2.3 weather-crash fix, individual bulbs, color-cycle picker
+
+Implements `docs/UI_V2_3_SPEC.md` §1–§6 (workspace repo). Flashed and verified
+on the board.
+
+- **Weather detail crash**: LVGL adapter stack raised to 24 KB
+  (`cfg.lv_adapter_cfg.task_stack_size`) and the procedural weather glyph
+  compacted from 21 to 7 children (`WX_SUN_OR_MOON`, `WX_MOON_CUT`,
+  `WX_CLOUD_BACK/MAIN/PUFF`, `WX_PRECIP_A/B`). The Weather Detail view drops
+  from ~390 to ~190 LVGL objects. Only the on-screen hero icon animates (grid
+  icon when no detail is open, detail icon when `detail_kind == CARD_WEATHER`).
+  Dashboard `make_button()` now uses a plain container instead of
+  `ui_theme_card()` (no gradient/shadow style nodes).
+- **Header**: `HA CONNECTED` pill moved from `x=246` to `x=284, y=20`, clearing
+  the 192 px `DASHBOARD` title.
+- **Settings/Tuner**: buttons and selected tabs are flat
+  (`LV_GRAD_DIR_NONE`, zero shadow); selected tabs use a 2 px accent border with
+  `UI_COLOR_BG` text, so no cyan→black gradient and no unreadable black text.
+- **Timer alarm**: `KITCHEN_ALARM_AMPLITUDE` 3600 → 24000, lane `gain_db = 6`,
+  880 Hz + 1760 Hz bell with soft clipping, and the speaker volume is set to the
+  new `ALARM VOLUME` slider value (20–100 %, default 90 %) while ringing and
+  restored afterwards. The Clock detail right column was compacted and gained
+  the volume slider and a `TEST BELL` button.
+- **Individual bulbs** (`HA_SUBLIGHT_COUNT = 6`): `ha_client` syncs the four
+  Quincho bondis and two Living veladores in `sync_all()`, follows them over
+  WebSocket, and exposes `ha_client_get_sublight*()` /
+  `ha_client_set_sublight*()`. `ha_cmd_t` carries `is_sublight`, so commands
+  keep the same latest-wins coalescing. Light 0/1 detail headers gained a
+  `BULBS (4)/(2)` toggle to the new Individual Bulbs screen (2 or 4 columns),
+  each with power, brightness, color temperature, 8 quick swatches and a 360°
+  hue slider.
+- **Smart FX**: `CANDLE` removed. `COLOR CYCLE` now steps only through the eight
+  toggleable palette chips (`cycle_mask`, default `0b10110101`, at least two)
+  and sends `transition: 2` every 2.2 s so the bulb crossfades in its own PWM
+  stage. `MIC RHYTHM` gained a `MIC SENSITIVITY` slider (10–100 %, default 55 %)
+  that moves a −46 dBFS noise gate and the beat margin, plus a 900 ms beat hold,
+  so silence sends no packets.
+- `ha_client_set_light_rgb_transition()` added (RGB + brightness + optional
+  bulb-side fade).
+- Verified: `make ci-quick` 8/8, zero build warnings, firmware 1,860,304 B
+  (78 % free), flashed with verified hashes. A temporary dashboard-boot image
+  walked Weather → Quincho → Bulbs (4) → Bulbs (2) → Clock → close at 9 fps with
+  no panic and heap returning to baseline; the launcher image was then rebuilt,
+  reflashed and re-checked (all six sublights synced from HA).
 
 ## Next
 

@@ -7,11 +7,21 @@
 #include "esp_err.h"
 
 #define HA_LIGHT_COUNT 4
+/* Individual member bulbs behind the grouped panels: 4 Quincho bondis and the
+ * 2 Living veladores. Panel 2 (Cuarto) and panel 3 (DJ) are single bulbs. */
+#define HA_SUBLIGHT_COUNT 6
+#define HA_SUBLIGHT_QUINCHO_COUNT 4
+#define HA_SUBLIGHT_LIVING_FIRST 4
+#define HA_SUBLIGHT_LIVING_COUNT 2
 #define HA_EFFECT_COUNT 4
 #define HA_EFFECT_NAME_MAX 24
 #define HA_LIGHT_NAME_MAX 32
 #define HA_FORECAST_HOURLY_COUNT 6
 #define HA_FORECAST_DAILY_COUNT 7
+
+/* Color-temperature bounds for the Tuya bulbs (Kelvin). */
+#define HA_TEMP_MIN_K 2700
+#define HA_TEMP_MAX_K 6500
 
 /* Bitmask built from the light's supported_color_modes attribute. */
 #define HA_COLOR_MODE_BRIGHTNESS (1u << 0)
@@ -93,8 +103,30 @@ bool ha_client_get_weather(ha_weather_t *out);
 esp_err_t ha_client_set_light(int index, bool on, int brightness);
 esp_err_t ha_client_set_light_rgb(int index, uint8_t red, uint8_t green,
                                   uint8_t blue);
+/* Same command as ha_client_set_light_rgb(), but with an explicit brightness so
+ * firmware-driven animations can move color and level in one POST. */
+esp_err_t ha_client_set_light_rgb_brightness(int index, uint8_t red,
+                                             uint8_t green, uint8_t blue,
+                                             int brightness);
 esp_err_t ha_client_set_light_temp(int index, int kelvin);
 esp_err_t ha_client_set_light_effect(int index, const char *effect);
+/* Same as ha_client_set_light_rgb_brightness(), but asks the bulb to fade to
+ * the new color over transition_sec seconds (0 = instant, 1..10 = smooth
+ * hardware-side crossfade). Used by COLOR CYCLE. */
+esp_err_t ha_client_set_light_rgb_transition(int index, uint8_t red,
+                                             uint8_t green, uint8_t blue,
+                                             int brightness,
+                                             int transition_sec);
+
+/* Individual bulbs inside the grouped panels (indices 0..3 = Quincho Bondi
+ * 1..4, indices 4..5 = Living Velador 1..2). */
+bool ha_client_get_sublight(int sub_index, ha_light_state_t *out);
+const char *ha_client_sublight_entity(int sub_index);
+const char *ha_client_sublight_default_name(int sub_index);
+esp_err_t ha_client_set_sublight(int sub_index, bool on, int brightness);
+esp_err_t ha_client_set_sublight_rgb(int sub_index, uint8_t red, uint8_t green,
+                                     uint8_t blue);
+esp_err_t ha_client_set_sublight_temp(int sub_index, int kelvin);
 
 /* Each panel owns one HA script, named script.<light-base>_fx. It accepts the
  * fx_mode variable ("scene" or "animate"). Stopping uses script.turn_off. */

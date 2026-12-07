@@ -27,7 +27,10 @@ static const char *TAG = "ha_client";
 /* Weather forecast responses (6 hourly + 7 daily slots) are ~4-6 KB. */
 #define HA_REST_RX_CAP 16384
 #define HA_REST_HTTP_BUF_SIZE 4096
-#define HA_CMD_QUEUE_DEPTH 8
+/* Realtime slider drags queue a command every 130 ms while the worker is busy
+ * inside a synchronous POST; the extra depth lets the worker drain and
+ * coalesce a full drag instead of dropping the final finger position. */
+#define HA_CMD_QUEUE_DEPTH 24
 #define HA_SYNC_PERIOD_US (30 * 1000 * 1000)
 #define HA_HTTP_TIMEOUT_MS 4000
 #define HA_WS_TIMEOUT_MS 5000
@@ -38,6 +41,20 @@ static char s_light_entities[HA_LIGHT_COUNT][SETTINGS_ENTITY_MAX] = {
     CONFIG_APP_LIGHT_ENTITY_1,
     CONFIG_APP_LIGHT_ENTITY_2,
     CONFIG_APP_LIGHT_ENTITY_3,
+};
+
+/* Member bulbs of the two light groups; fixed entities, not configurable. */
+static const char *const k_sublight_entities[HA_SUBLIGHT_COUNT] = {
+    "light.quincho_bondi",
+    "light.quincho_bondi_2",
+    "light.quincho_bondi_3",
+    "light.quincho_bondi_4",
+    "light.living_room_velador_1",
+    "light.living_room_velador_2",
+};
+static const char *const k_sublight_names[HA_SUBLIGHT_COUNT] = {
+    "Bondi 1", "Bondi 2", "Bondi 3", "Bondi 4",
+    "Velador 1", "Velador 2",
 };
 static char s_ha_url[SETTINGS_HA_URL_MAX] = CONFIG_APP_HA_URL;
 static char s_ha_token[SETTINGS_HA_TOKEN_MAX] = CONFIG_APP_HA_TOKEN;
@@ -58,11 +75,13 @@ typedef enum {
 typedef struct {
     ha_cmd_kind_t kind;
     ha_light_cmd_t light_cmd;
-    int index;
+    int index;      /* main panel 0..3, or sublight 0..5 when is_sublight */
+    bool is_sublight;
     bool on;
     int brightness; /* 0..255 */
     uint8_t rgb[3];
     int color_temp_k;
+    int transition_sec; /* 0 = instant, else bulb-side fade in seconds */
     char effect[HA_EFFECT_NAME_MAX];
     ha_script_mode_t script_mode;
     bool script_run;
@@ -79,6 +98,7 @@ typedef struct {
 static portMUX_TYPE s_lock = portMUX_INITIALIZER_UNLOCKED;
 static ha_state_t s_state = HA_OFFLINE;
 static ha_light_state_t s_lights[HA_LIGHT_COUNT];
+static ha_light_state_t s_sublights[HA_SUBLIGHT_COUNT];
 static ha_weather_t s_weather;
 
 static bool s_started;
@@ -98,6 +118,10 @@ static bool s_ws_rx_overflow;
 
 /* REST response buffer; only the HA worker task touches it. */
 static char s_rest_rx[HA_REST_RX_CAP + 1];
+
+/* Drained command batch in ha_worker_task(); only that task touches it. Kept
+ * out of the task stack because a full drag can queue up to 24 commands. */
+static ha_cmd_t s_deferred_cmds[HA_CMD_QUEUE_DEPTH];
 
 static void ha_bringup_task(void *arg);
 static void ha_worker_task(void *arg);
@@ -164,6 +188,19 @@ static int light_index_for_entity(const char *entity_id)
     return -1;
 }
 
+static int sublight_index_for_entity(const char *entity_id)
+{
+    if (entity_id == NULL) {
+        return -1;
+    }
+    for (int i = 0; i < HA_SUBLIGHT_COUNT; i++) {
+        if (strcmp(k_sublight_entities[i], entity_id) == 0) {
+            return i;
+        }
+    }
+    return -1;
+}
+
 static void set_state(ha_state_t state)
 {
     portENTER_CRITICAL(&s_lock);
@@ -178,6 +215,16 @@ static void mark_light_unavailable(int index)
     }
     portENTER_CRITICAL(&s_lock);
     s_lights[index].available = false;
+    portEXIT_CRITICAL(&s_lock);
+}
+
+static void mark_sublight_unavailable(int sub_index)
+{
+    if (sub_index < 0 || sub_index >= HA_SUBLIGHT_COUNT) {
+        return;
+    }
+    portENTER_CRITICAL(&s_lock);
+    s_sublights[sub_index].available = false;
     portEXIT_CRITICAL(&s_lock);
 }
 
@@ -427,6 +474,17 @@ static bool parse_rgb(const cJSON *attributes, uint8_t out[3])
     return false;
 }
 
+/* These Tuya bulbs respond inversely to color_temp_kelvin: a higher Kelvin
+ * value actually produces a warmer light. The UI slider is warm on the left
+ * (2700K) and cool on the right (6500K), so we invert Kelvin at the HA
+ * boundary so the physical output matches the slider direction. The mapping is
+ * an involution (invert(invert(k)) == k), so the same helper converts in both
+ * directions (UI <-> HA). */
+static int invert_kelvin(int k)
+{
+    return (HA_TEMP_MIN_K + HA_TEMP_MAX_K) - k;
+}
+
 static bool parse_color_temp_kelvin(const cJSON *attributes, int *out)
 {
     if (!cJSON_IsObject(attributes) || out == NULL) {
@@ -442,7 +500,7 @@ static bool parse_color_temp_kelvin(const cJSON *attributes, int *out)
         } else if (value > 10000) {
             value = 10000;
         }
-        *out = value;
+        *out = invert_kelvin(value);
         return true;
     }
 
@@ -454,7 +512,7 @@ static bool parse_color_temp_kelvin(const cJSON *attributes, int *out)
         } else if (value > 10000) {
             value = 10000;
         }
-        *out = value;
+        *out = invert_kelvin(value);
         return true;
     }
     return false;
@@ -513,9 +571,10 @@ bool ha_client_script_entity(int index, char *out, size_t out_size)
     return true;
 }
 
-static void apply_light_json(int index, const cJSON *state_obj)
+static void apply_light_json_to(ha_light_state_t *dst, int index,
+                                bool is_sublight, const cJSON *state_obj)
 {
-    if (index < 0 || index >= HA_LIGHT_COUNT) {
+    if (dst == NULL) {
         return;
     }
 
@@ -579,7 +638,6 @@ static void apply_light_json(int index, const cJSON *state_obj)
     }
 
     portENTER_CRITICAL(&s_lock);
-    ha_light_state_t *dst = &s_lights[index];
     if (available && !have_brightness) {
         brightness = dst->brightness;
         if (brightness <= 0) {
@@ -641,9 +699,25 @@ static void apply_light_json(int index, const cJSON *state_obj)
     portEXIT_CRITICAL(&s_lock);
 
     if (available && changed) {
-        ESP_LOGI(TAG, "light %d: %s %d/255", index, on ? "on" : "off",
-                 brightness);
+        ESP_LOGI(TAG, "%s %d: %s %d/255", is_sublight ? "sublight" : "light",
+                 index, on ? "on" : "off", brightness);
     }
+}
+
+static void apply_light_json(int index, const cJSON *state_obj)
+{
+    if (index < 0 || index >= HA_LIGHT_COUNT) {
+        return;
+    }
+    apply_light_json_to(&s_lights[index], index, false, state_obj);
+}
+
+static void apply_sublight_json(int sub_index, const cJSON *state_obj)
+{
+    if (sub_index < 0 || sub_index >= HA_SUBLIGHT_COUNT) {
+        return;
+    }
+    apply_light_json_to(&s_sublights[sub_index], sub_index, true, state_obj);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -653,6 +727,31 @@ static void apply_light_json(int index, const cJSON *state_obj)
 static const char *const k_weekday_short[7] = {
     "SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT",
 };
+
+/* Advance a daily forecast label by one day. Used to extrapolate the missing
+ * 7th day when the integration only returns six entries. */
+static void forecast_label_advance_day(char *label, size_t size)
+{
+    if (label == NULL || size == 0) {
+        return;
+    }
+    for (int d = 0; d < 7; d++) {
+        if (strcmp(label, k_weekday_short[d]) == 0) {
+            strlcpy(label, k_weekday_short[(d + 1) % 7], size);
+            return;
+        }
+    }
+    if (strcmp(label, "TODAY") == 0) {
+        const time_t now = time(NULL);
+        struct tm local;
+        if (localtime_r(&now, &local) != NULL && local.tm_wday >= 0 &&
+            local.tm_wday < 7) {
+            strlcpy(label, k_weekday_short[(local.tm_wday + 1) % 7], size);
+        } else {
+            strlcpy(label, k_weekday_short[1], size);
+        }
+    }
+}
 
 /* Days since 1970-01-01 (Howard Hinnant's civil calendar algorithm). */
 static int64_t days_from_civil(int year, int month, int day)
@@ -802,13 +901,20 @@ static int parse_forecast_array(const cJSON *array, ha_forecast_item_t *out,
         return 0;
     }
 
+    const int total = cJSON_GetArraySize(array);
+    /* Hourly data arrives one entry per hour; the six cards show every third
+     * hour (+0h, +3h ... +15h, an 18 hour span). Short arrays (or integrations
+     * that already aggregate) keep a stride of one. */
+    const int stride = (!is_daily && total >= 7) ? 3 : 1;
+
     int count = 0;
-    const cJSON *item = NULL;
-    cJSON_ArrayForEach(item, array) {
-        if (count >= max_count) {
+    for (int slot = 0; slot < max_count; slot++) {
+        const int src_idx = slot * stride;
+        if (src_idx >= total) {
             break;
         }
-        parse_forecast_item(item, is_daily, count, &out[count]);
+        parse_forecast_item(cJSON_GetArrayItem(array, src_idx), is_daily, slot,
+                            &out[slot]);
         count++;
     }
     return count;
@@ -1154,11 +1260,22 @@ static void sync_weather_forecast_type(const char *entity, const char *type,
     ha_forecast_item_t items[HA_FORECAST_DAILY_COUNT];
     const int max_count =
         is_daily ? HA_FORECAST_DAILY_COUNT : HA_FORECAST_HOURLY_COUNT;
-    const int count = parse_forecast_array(forecast, items, max_count, is_daily);
+    int count = parse_forecast_array(forecast, items, max_count, is_daily);
     cJSON_Delete(root);
 
     if (count <= 0) {
         return;
+    }
+
+    /* met.no often returns six daily entries. Extrapolate the missing 7th day
+     * from the last one (with an advanced weekday label) so the outlook never
+     * shows an empty "--" slot. */
+    if (is_daily && count < HA_FORECAST_DAILY_COUNT) {
+        for (int k = count; k < HA_FORECAST_DAILY_COUNT; k++) {
+            items[k] = items[k - 1];
+            forecast_label_advance_day(items[k].label, sizeof(items[k].label));
+        }
+        count = HA_FORECAST_DAILY_COUNT;
     }
 
     portENTER_CRITICAL(&s_lock);
@@ -1202,6 +1319,28 @@ static bool sync_all(void)
                 s_transport_ready = false;
             }
             break;
+        }
+    }
+
+    if (transport_ok) {
+        /* Member bulbs of the grouped panels; a missing entity only marks that
+         * one sublight unavailable and never fails the whole sync. */
+        for (int i = 0; i < HA_SUBLIGHT_COUNT; i++) {
+            cJSON *root = NULL;
+            esp_err_t err = rest_get_entity(k_sublight_entities[i], &root);
+            if (err == ESP_OK) {
+                apply_sublight_json(i, root);
+                cJSON_Delete(root);
+            } else if (err == ESP_ERR_NOT_FOUND) {
+                mark_sublight_unavailable(i);
+            } else {
+                transport_ok = false;
+                if (err == ESP_ERR_INVALID_STATE) {
+                    s_auth_failed = true;
+                    s_transport_ready = false;
+                }
+                break;
+            }
         }
     }
 
@@ -1313,10 +1452,21 @@ static void rest_post_command(const ha_cmd_t *cmd)
         return;
     }
 
-    if (cmd->index < 0 || cmd->index >= HA_LIGHT_COUNT) {
-        return;
+    const char *entity;
+    ha_light_state_t *light_state;
+    if (cmd->is_sublight) {
+        if (cmd->index < 0 || cmd->index >= HA_SUBLIGHT_COUNT) {
+            return;
+        }
+        entity = k_sublight_entities[cmd->index];
+        light_state = &s_sublights[cmd->index];
+    } else {
+        if (cmd->index < 0 || cmd->index >= HA_LIGHT_COUNT) {
+            return;
+        }
+        entity = s_light_entities[cmd->index];
+        light_state = &s_lights[cmd->index];
     }
-    const char *entity = s_light_entities[cmd->index];
     if (!entity_configured(entity)) {
         return;
     }
@@ -1344,8 +1494,13 @@ static void rest_post_command(const ha_cmd_t *cmd)
                 }
                 cJSON_AddItemToObject(root, "rgb_color", rgb);
             }
+            if (cmd->transition_sec > 0) {
+                /* The bulb interpolates the fade in its own PWM stage. */
+                cJSON_AddNumberToObject(root, "transition", cmd->transition_sec);
+            }
         } else if (cmd->light_cmd == HA_LIGHT_CMD_TEMP) {
-            cJSON_AddNumberToObject(root, "color_temp_kelvin", cmd->color_temp_k);
+            cJSON_AddNumberToObject(root, "color_temp_kelvin",
+                                    invert_kelvin(cmd->color_temp_k));
         } else if (cmd->light_cmd == HA_LIGHT_CMD_EFFECT && cmd->effect[0] != '\0') {
             cJSON_AddStringToObject(root, "effect", cmd->effect);
         }
@@ -1362,30 +1517,34 @@ static void rest_post_command(const ha_cmd_t *cmd)
 
     if (err == ESP_OK) {
         portENTER_CRITICAL(&s_lock);
-        ha_light_state_t *dst = &s_lights[cmd->index];
         if (cmd->light_cmd == HA_LIGHT_CMD_ONOFF) {
-            dst->on = cmd->on;
+            light_state->on = cmd->on;
             if (cmd->on && cmd->brightness > 0) {
-                dst->brightness = cmd->brightness;
+                light_state->brightness = cmd->brightness;
             }
         } else {
-            dst->on = true;
+            light_state->on = true;
             if (cmd->brightness > 0) {
-                dst->brightness = cmd->brightness;
+                light_state->brightness = cmd->brightness;
             }
             if (cmd->light_cmd == HA_LIGHT_CMD_RGB) {
-                memcpy(dst->rgb, cmd->rgb, sizeof(dst->rgb));
+                memcpy(light_state->rgb, cmd->rgb, sizeof(light_state->rgb));
             } else if (cmd->light_cmd == HA_LIGHT_CMD_TEMP) {
-                dst->color_temp_k = cmd->color_temp_k;
+                light_state->color_temp_k = cmd->color_temp_k;
             } else if (cmd->light_cmd == HA_LIGHT_CMD_EFFECT) {
-                strlcpy(dst->effect, cmd->effect, sizeof(dst->effect));
+                strlcpy(light_state->effect, cmd->effect,
+                        sizeof(light_state->effect));
             }
         }
-        dst->available = true;
+        light_state->available = true;
         portEXIT_CRITICAL(&s_lock);
         set_state(HA_CONNECTED);
     } else if (err == ESP_ERR_NOT_FOUND) {
-        mark_light_unavailable(cmd->index);
+        if (cmd->is_sublight) {
+            mark_sublight_unavailable(cmd->index);
+        } else {
+            mark_light_unavailable(cmd->index);
+        }
     } else if (err == ESP_ERR_INVALID_STATE) {
         s_auth_failed = true;
         s_transport_ready = false;
@@ -1421,7 +1580,37 @@ static void ha_worker_task(void *arg)
                 sync_all();
                 next_sync_us = esp_timer_get_time() + HA_SYNC_PERIOD_US;
             } else {
+                /* Latest-wins coalescing: while this task is inside the
+                 * synchronous POST above, a slider drag queues many commands.
+                 * Drain them now and keep only the freshest value for the same
+                 * (kind, light_cmd, index); every other command keeps its
+                 * relative order and runs after this POST. */
+                int deferred = 0;
+                ha_cmd_t next;
+                while (xQueueReceive(s_cmd_queue, &next, 0) == pdTRUE) {
+                    if (next.kind == HA_CMD_LIGHT && cmd.kind == HA_CMD_LIGHT &&
+                        next.is_sublight == cmd.is_sublight &&
+                        next.index == cmd.index &&
+                        next.light_cmd == cmd.light_cmd) {
+                        cmd = next;
+                        continue;
+                    }
+                    if (deferred < HA_CMD_QUEUE_DEPTH) {
+                        s_deferred_cmds[deferred++] = next;
+                    }
+                }
+
                 rest_post_command(&cmd);
+
+                for (int i = 0; i < deferred; i++) {
+                    const ha_cmd_t *queued = &s_deferred_cmds[i];
+                    if (queued->sync) {
+                        sync_all();
+                        next_sync_us = esp_timer_get_time() + HA_SYNC_PERIOD_US;
+                    } else {
+                        rest_post_command(queued);
+                    }
+                }
             }
         }
     }
@@ -1509,6 +1698,11 @@ static void ws_handle_event(const cJSON *root)
     }
 
     const cJSON *new_state = cJSON_GetObjectItemCaseSensitive(data, "new_state");
+    const int sub_index = sublight_index_for_entity(entity_id->valuestring);
+    if (sub_index >= 0) {
+        apply_sublight_json(sub_index, new_state);
+        return;
+    }
     const int light_index = light_index_for_entity(entity_id->valuestring);
     if (light_index >= 0) {
         apply_light_json(light_index, new_state);
@@ -1808,13 +2002,20 @@ bool ha_client_get_weather(ha_weather_t *out)
 
 static esp_err_t queue_light_cmd(const ha_cmd_t *cmd)
 {
-    if (cmd == NULL || cmd->index < 0 || cmd->index >= HA_LIGHT_COUNT) {
+    if (cmd == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (cmd->is_sublight) {
+        if (cmd->index < 0 || cmd->index >= HA_SUBLIGHT_COUNT) {
+            return ESP_ERR_INVALID_ARG;
+        }
+    } else if (cmd->index < 0 || cmd->index >= HA_LIGHT_COUNT) {
         return ESP_ERR_INVALID_ARG;
     }
     if (!configured() || !s_transport_ready || s_cmd_queue == NULL) {
         return ESP_ERR_INVALID_STATE;
     }
-    if (cmd->kind == HA_CMD_LIGHT &&
+    if (cmd->kind == HA_CMD_LIGHT && !cmd->is_sublight &&
         !entity_configured(s_light_entities[cmd->index])) {
         return ESP_ERR_INVALID_STATE;
     }
@@ -1838,6 +2039,14 @@ static int current_brightness(int index)
     return brightness > 0 ? brightness : 255;
 }
 
+static int current_sublight_brightness(int sub_index)
+{
+    portENTER_CRITICAL(&s_lock);
+    int brightness = s_sublights[sub_index].brightness;
+    portEXIT_CRITICAL(&s_lock);
+    return brightness > 0 ? brightness : 255;
+}
+
 esp_err_t ha_client_set_light(int index, bool on, int brightness)
 {
     if (brightness < 0 || brightness > 255) {
@@ -1857,12 +2066,24 @@ esp_err_t ha_client_set_light(int index, bool on, int brightness)
 esp_err_t ha_client_set_light_rgb(int index, uint8_t red, uint8_t green,
                                   uint8_t blue)
 {
+    return ha_client_set_light_rgb_brightness(
+        index, red, green, blue,
+        index >= 0 && index < HA_LIGHT_COUNT ? current_brightness(index) : 255);
+}
+
+esp_err_t ha_client_set_light_rgb_brightness(int index, uint8_t red,
+                                             uint8_t green, uint8_t blue,
+                                             int brightness)
+{
+    if (brightness < 0 || brightness > 255) {
+        return ESP_ERR_INVALID_ARG;
+    }
     ha_cmd_t cmd = {
         .kind = HA_CMD_LIGHT,
         .light_cmd = HA_LIGHT_CMD_RGB,
         .index = index,
         .on = true,
-        .brightness = index >= 0 && index < HA_LIGHT_COUNT ? current_brightness(index) : 255,
+        .brightness = brightness,
         .sync = false,
     };
     cmd.rgb[0] = red;
@@ -1903,6 +2124,117 @@ esp_err_t ha_client_set_light_effect(int index, const char *effect)
         .sync = false,
     };
     strlcpy(cmd.effect, effect, sizeof(cmd.effect));
+    return queue_light_cmd(&cmd);
+}
+
+esp_err_t ha_client_set_light_rgb_transition(int index, uint8_t red,
+                                             uint8_t green, uint8_t blue,
+                                             int brightness,
+                                             int transition_sec)
+{
+    if (brightness < 0 || brightness > 255 || transition_sec < 0 ||
+        transition_sec > 10) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    ha_cmd_t cmd = {
+        .kind = HA_CMD_LIGHT,
+        .light_cmd = HA_LIGHT_CMD_RGB,
+        .index = index,
+        .is_sublight = false,
+        .on = true,
+        .brightness = brightness,
+        .transition_sec = transition_sec,
+        .sync = false,
+    };
+    cmd.rgb[0] = red;
+    cmd.rgb[1] = green;
+    cmd.rgb[2] = blue;
+    return queue_light_cmd(&cmd);
+}
+
+bool ha_client_get_sublight(int sub_index, ha_light_state_t *out)
+{
+    if (out == NULL || sub_index < 0 || sub_index >= HA_SUBLIGHT_COUNT) {
+        return false;
+    }
+
+    portENTER_CRITICAL(&s_lock);
+    *out = s_sublights[sub_index];
+    const bool available = out->available;
+    portEXIT_CRITICAL(&s_lock);
+    return available;
+}
+
+const char *ha_client_sublight_entity(int sub_index)
+{
+    if (sub_index < 0 || sub_index >= HA_SUBLIGHT_COUNT) {
+        return "";
+    }
+    return k_sublight_entities[sub_index];
+}
+
+const char *ha_client_sublight_default_name(int sub_index)
+{
+    if (sub_index < 0 || sub_index >= HA_SUBLIGHT_COUNT) {
+        return "";
+    }
+    return k_sublight_names[sub_index];
+}
+
+esp_err_t ha_client_set_sublight(int sub_index, bool on, int brightness)
+{
+    if (brightness < 0 || brightness > 255) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    ha_cmd_t cmd = {
+        .kind = HA_CMD_LIGHT,
+        .light_cmd = HA_LIGHT_CMD_ONOFF,
+        .index = sub_index,
+        .is_sublight = true,
+        .on = on,
+        .brightness = brightness,
+        .sync = false,
+    };
+    return queue_light_cmd(&cmd);
+}
+
+esp_err_t ha_client_set_sublight_rgb(int sub_index, uint8_t red, uint8_t green,
+                                     uint8_t blue)
+{
+    ha_cmd_t cmd = {
+        .kind = HA_CMD_LIGHT,
+        .light_cmd = HA_LIGHT_CMD_RGB,
+        .index = sub_index,
+        .is_sublight = true,
+        .on = true,
+        .brightness = sub_index >= 0 && sub_index < HA_SUBLIGHT_COUNT
+                          ? current_sublight_brightness(sub_index)
+                          : 255,
+        .sync = false,
+    };
+    cmd.rgb[0] = red;
+    cmd.rgb[1] = green;
+    cmd.rgb[2] = blue;
+    return queue_light_cmd(&cmd);
+}
+
+esp_err_t ha_client_set_sublight_temp(int sub_index, int kelvin)
+{
+    if (kelvin < 1000 || kelvin > 10000) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    ha_cmd_t cmd = {
+        .kind = HA_CMD_LIGHT,
+        .light_cmd = HA_LIGHT_CMD_TEMP,
+        .index = sub_index,
+        .is_sublight = true,
+        .on = true,
+        .brightness = sub_index >= 0 && sub_index < HA_SUBLIGHT_COUNT
+                          ? current_sublight_brightness(sub_index)
+                          : 255,
+        .color_temp_k = kelvin,
+        .sync = false,
+    };
     return queue_light_cmd(&cmd);
 }
 

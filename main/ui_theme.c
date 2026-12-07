@@ -197,29 +197,17 @@ void ui_theme_kelvin_to_rgb(int kelvin, uint8_t out_rgb[3])
 /* Procedural weather icon                                                   */
 /* ------------------------------------------------------------------------- */
 
+/* Seven shapes cover every condition: a weather view full of icons (1 hero +
+ * 6 hourly + 7 daily) used to allocate 308 objects just for the glyphs. */
 enum {
-    WX_SUN = 0,
-    WX_RAY_TOP,
-    WX_RAY_BOTTOM,
-    WX_RAY_LEFT,
-    WX_RAY_RIGHT,
-    WX_MOON,
-    WX_MOON_CUT,
-    WX_STAR_A,
-    WX_STAR_B,
-    WX_CLOUD_BACK,
-    WX_CLOUD_BACK_PUFF,
-    WX_CLOUD_MAIN,
-    WX_CLOUD_PUFF_A,
-    WX_CLOUD_PUFF_B,
-    WX_DROP_A,
-    WX_DROP_B,
-    WX_DROP_C,
-    WX_BOLT,
-    WX_BOLT_CORE,
-    WX_WIND_A,
-    WX_WIND_B,
-    WX_CHILD_COUNT,
+    WX_SUN_OR_MOON = 0, /* Sun disc (amber) or Moon disc (sky blue) */
+    WX_MOON_CUT,        /* Crescent cutout or sun halo ring */
+    WX_CLOUD_BACK,      /* Back cloud pill */
+    WX_CLOUD_MAIN,      /* Main white cloud pill */
+    WX_CLOUD_PUFF,      /* Top cloud dome circle */
+    WX_PRECIP_A,        /* Raindrop 1 / Lightning bolt / Wind bar 1 */
+    WX_PRECIP_B,        /* Raindrop 2 / Lightning core / Wind bar 2 */
+    WX_CHILD_COUNT,     /* 7 children total instead of 21! */
 };
 
 static lv_obj_t *wx_shape(lv_obj_t *parent, int x, int y, int w, int h,
@@ -281,65 +269,29 @@ lv_obj_t *ui_theme_weather_icon_create(lv_obj_t *parent, int x, int y, int size)
     lv_obj_set_style_pad_all(icon, 0, 0);
 
     const int s = size;
-    const int sun_d = s * 34 / 100;
-    const int dot = s * 9 / 100;
     const int cloud_radius = s * 11 / 100;
 
-    /* Sun and rays. */
-    wx_shape(icon, s * 23 / 100, s * 17 / 100, sun_d, sun_d,
+    /* Sun disc / moon disc. */
+    wx_shape(icon, s * 24 / 100, s * 16 / 100, s * 38 / 100, s * 38 / 100,
              LV_RADIUS_CIRCLE, 0xFBBF24);
-    wx_shape(icon, s * 36 / 100, s * 4 / 100, dot, dot, LV_RADIUS_CIRCLE,
-             0xFBBF24);
-    wx_shape(icon, s * 36 / 100, s * 58 / 100, dot, dot, LV_RADIUS_CIRCLE,
-             0xFBBF24);
-    wx_shape(icon, s * 10 / 100, s * 30 / 100, dot, dot, LV_RADIUS_CIRCLE,
-             0xFBBF24);
-    wx_shape(icon, s * 66 / 100, s * 30 / 100, dot, dot, LV_RADIUS_CIRCLE,
-             0xFBBF24);
-
-    /* Moon crescent and stars. */
-    wx_shape(icon, s * 22 / 100, s * 14 / 100, s * 38 / 100, s * 38 / 100,
-             LV_RADIUS_CIRCLE, 0x38BDF8);
-    wx_shape(icon, s * 31 / 100, s * 8 / 100, s * 38 / 100, s * 38 / 100,
+    /* Crescent cutout (moon) or halo ring (sun); recolored per condition. */
+    wx_shape(icon, s * 32 / 100, s * 10 / 100, s * 38 / 100, s * 38 / 100,
              LV_RADIUS_CIRCLE, UI_COLOR_CARD);
-    wx_shape(icon, s * 70 / 100, s * 12 / 100, s * 7 / 100, s * 7 / 100,
-             LV_RADIUS_CIRCLE, 0xE2E8F0);
-    wx_shape(icon, s * 80 / 100, s * 28 / 100, s * 6 / 100, s * 6 / 100,
-             LV_RADIUS_CIRCLE, 0xE2E8F0);
 
-    /* Clouds: back slate cloud + white main cloud. */
-    wx_shape(icon, s * 8 / 100, s * 46 / 100, s * 46 / 100, s * 22 / 100,
+    /* Cloud: a back slate pill, the white main pill and one dome. */
+    wx_shape(icon, s * 8 / 100, s * 44 / 100, s * 46 / 100, s * 22 / 100,
              cloud_radius, 0x64748B);
-    wx_shape(icon, s * 14 / 100, s * 38 / 100, s * 24 / 100, s * 24 / 100,
-             LV_RADIUS_CIRCLE, 0x64748B);
-    wx_shape(icon, s * 30 / 100, s * 48 / 100, s * 56 / 100, s * 26 / 100,
+    wx_shape(icon, s * 30 / 100, s * 46 / 100, s * 56 / 100, s * 24 / 100,
              cloud_radius, 0xE2E8F0);
-    wx_shape(icon, s * 36 / 100, s * 34 / 100, s * 28 / 100, s * 28 / 100,
-             LV_RADIUS_CIRCLE, 0xE2E8F0);
-    wx_shape(icon, s * 58 / 100, s * 40 / 100, s * 22 / 100, s * 22 / 100,
+    wx_shape(icon, s * 36 / 100, s * 32 / 100, s * 28 / 100, s * 28 / 100,
              LV_RADIUS_CIRCLE, 0xE2E8F0);
 
-    /* Rain drops. */
-    const int drop_w = s * 3 / 100 > 2 ? s * 3 / 100 : 2;
-    const int drop_h = s * 11 / 100 > 4 ? s * 11 / 100 : 4;
-    wx_shape(icon, s * 34 / 100, s * 74 / 100, drop_w, drop_h,
-             drop_w / 2, 0x38BDF8);
-    wx_shape(icon, s * 48 / 100, s * 74 / 100, drop_w, drop_h,
-             drop_w / 2, 0x38BDF8);
-    wx_shape(icon, s * 62 / 100, s * 74 / 100, drop_w, drop_h,
-             drop_w / 2, 0x38BDF8);
-
-    /* Lightning badge with a bright core. */
-    wx_shape(icon, s * 44 / 100, s * 62 / 100, s * 20 / 100, s * 24 / 100,
-             s * 5 / 100, 0xFBBF24);
-    wx_shape(icon, s * 50 / 100, s * 68 / 100, s * 5 / 100, s * 12 / 100,
-             2, 0xFFF7D6);
-
-    /* Wind / fog bars. */
-    wx_shape(icon, s * 12 / 100, s * 74 / 100, s * 52 / 100, s * 6 / 100, 3,
-             0x22D3EE);
-    wx_shape(icon, s * 36 / 100, s * 84 / 100, s * 50 / 100, s * 6 / 100, 3,
-             0x22D3EE);
+    /* Precipitation / wind placeholders; ui_theme_weather_icon_set() resizes
+     * and recolors them for rain, lightning, wind and fog. */
+    wx_shape(icon, s * 36 / 100, s * 74 / 100, s * 4 / 100, s * 11 / 100,
+             s * 2 / 100, 0x38BDF8);
+    wx_shape(icon, s * 54 / 100, s * 74 / 100, s * 4 / 100, s * 11 / 100,
+             s * 2 / 100, 0x38BDF8);
 
     ui_theme_weather_icon_set(icon, "sunny", 0);
     return icon;
@@ -400,73 +352,123 @@ void ui_theme_weather_icon_set(lv_obj_t *icon, const char *condition,
         clouds = true;
     }
 
-    lv_obj_t *child;
-    wx_show(lv_obj_get_child(icon, WX_SUN), sun);
-    wx_show(lv_obj_get_child(icon, WX_RAY_TOP), sun);
-    wx_show(lv_obj_get_child(icon, WX_RAY_BOTTOM), sun);
-    wx_show(lv_obj_get_child(icon, WX_RAY_LEFT), sun);
-    wx_show(lv_obj_get_child(icon, WX_RAY_RIGHT), sun);
-    wx_show(lv_obj_get_child(icon, WX_MOON), moon);
-    wx_show(lv_obj_get_child(icon, WX_MOON_CUT), moon);
-    wx_show(lv_obj_get_child(icon, WX_STAR_A), moon);
-    wx_show(lv_obj_get_child(icon, WX_STAR_B), moon);
-    wx_show(lv_obj_get_child(icon, WX_CLOUD_BACK), clouds);
-    wx_show(lv_obj_get_child(icon, WX_CLOUD_BACK_PUFF), clouds);
-    wx_show(lv_obj_get_child(icon, WX_CLOUD_MAIN), clouds);
-    wx_show(lv_obj_get_child(icon, WX_CLOUD_PUFF_A), clouds);
-    wx_show(lv_obj_get_child(icon, WX_CLOUD_PUFF_B), clouds);
-    wx_show(lv_obj_get_child(icon, WX_DROP_A), rain);
-    wx_show(lv_obj_get_child(icon, WX_DROP_B), rain);
-    wx_show(lv_obj_get_child(icon, WX_DROP_C), clouds && rain);
-    wx_show(lv_obj_get_child(icon, WX_BOLT), bolt);
-    wx_show(lv_obj_get_child(icon, WX_BOLT_CORE), bolt);
-    wx_show(lv_obj_get_child(icon, WX_WIND_A), wind || fog);
-    wx_show(lv_obj_get_child(icon, WX_WIND_B), wind || fog);
-
     int s = lv_obj_get_width(icon);
     if (s < 24) {
         s = 24;
     }
+    const int moon_d = s * 38 / 100;
+    const int cut_d = s * 38 / 100;
+    const int halo_d = s * 46 / 100;
+
+    lv_obj_t *sun_moon = lv_obj_get_child(icon, WX_SUN_OR_MOON);
+    lv_obj_t *cut = lv_obj_get_child(icon, WX_MOON_CUT);
+
+    /* Sun disc or moon disc. The cut shape doubles as the sun's halo ring. */
+    wx_show(sun_moon, sun || moon);
+    if (sun) {
+        lv_obj_set_pos(sun_moon, s * 24 / 100, s * 16 / 100);
+        lv_obj_set_size(sun_moon, s * 38 / 100, s * 38 / 100);
+        lv_obj_set_style_bg_color(sun_moon, lv_color_hex(0xFBBF24), 0);
+    } else if (moon) {
+        lv_obj_set_pos(sun_moon, s * 22 / 100, s * 14 / 100);
+        lv_obj_set_size(sun_moon, moon_d, moon_d);
+        lv_obj_set_style_bg_color(sun_moon, lv_color_hex(0x38BDF8), 0);
+    }
+
+    wx_show(cut, sun || moon);
+    if (sun) {
+        lv_obj_set_pos(cut, s * 20 / 100, s * 12 / 100);
+        lv_obj_set_size(cut, halo_d, halo_d);
+        lv_obj_set_style_bg_opa(cut, LV_OPA_TRANSP, 0);
+        lv_obj_set_style_border_width(cut, s / 28 > 1 ? s / 28 : 1, 0);
+        lv_obj_set_style_border_color(cut, lv_color_hex(0xFBBF24), 0);
+    } else if (moon) {
+        /* Opaque cutout painted in the parent's own background color. */
+        const lv_color_t parent_bg =
+            lv_obj_get_style_bg_color(lv_obj_get_parent(icon), LV_PART_MAIN);
+        const uint32_t cut_hex = ((uint32_t)parent_bg.red << 16) |
+                                 ((uint32_t)parent_bg.green << 8) |
+                                 (uint32_t)parent_bg.blue;
+        lv_obj_set_pos(cut, s * 32 / 100, s * 10 / 100);
+        lv_obj_set_size(cut, cut_d, cut_d);
+        lv_obj_set_style_bg_opa(cut, LV_OPA_COVER, 0);
+        lv_obj_set_style_bg_color(cut, lv_color_hex(cut_hex), 0);
+        lv_obj_set_style_border_width(cut, 0, 0);
+    }
+
+    /* Clouds. */
+    for (int i = WX_CLOUD_BACK; i <= WX_CLOUD_PUFF; i++) {
+        wx_show(lv_obj_get_child(icon, i), clouds);
+    }
+
+    /* Two shared shapes cover rain, lightning, wind and fog. */
+    lv_obj_t *precip_a = lv_obj_get_child(icon, WX_PRECIP_A);
+    lv_obj_t *precip_b = lv_obj_get_child(icon, WX_PRECIP_B);
+    const bool precip_visible = rain || bolt || wind || fog;
+    wx_show(precip_a, precip_visible);
+    wx_show(precip_b, precip_visible);
+
+    const int drop_w = s * 4 / 100 > 2 ? s * 4 / 100 : 2;
+    const int drop_h = s * 11 / 100 > 4 ? s * 11 / 100 : 4;
+    const int bar_h = s * 6 / 100 > 2 ? s * 6 / 100 : 2;
+    if (rain) {
+        lv_obj_set_size(precip_a, drop_w, drop_h);
+        lv_obj_set_size(precip_b, drop_w, drop_h);
+        lv_obj_set_style_radius(precip_a, drop_w / 2, 0);
+        lv_obj_set_style_radius(precip_b, drop_w / 2, 0);
+        lv_obj_set_style_bg_color(precip_a, lv_color_hex(0x38BDF8), 0);
+        lv_obj_set_style_bg_color(precip_b, lv_color_hex(0x38BDF8), 0);
+    } else if (bolt) {
+        lv_obj_set_size(precip_a, s * 20 / 100, s * 24 / 100);
+        lv_obj_set_size(precip_b, s * 5 / 100 > 2 ? s * 5 / 100 : 2,
+                        s * 12 / 100);
+        lv_obj_set_style_radius(precip_a, s * 5 / 100, 0);
+        lv_obj_set_style_radius(precip_b, 2, 0);
+        lv_obj_set_style_bg_color(precip_a, lv_color_hex(0xFBBF24), 0);
+        lv_obj_set_style_bg_color(precip_b, lv_color_hex(0xFFF7D6), 0);
+    } else {
+        lv_obj_set_size(precip_a, s * 52 / 100, bar_h);
+        lv_obj_set_size(precip_b, s * 50 / 100, bar_h);
+        lv_obj_set_style_radius(precip_a, 3, 0);
+        lv_obj_set_style_radius(precip_b, 3, 0);
+        const uint32_t wind_hex = fog ? 0x94A3B8 : 0x22D3EE;
+        lv_obj_set_style_bg_color(precip_a, lv_color_hex(wind_hex), 0);
+        lv_obj_set_style_bg_color(precip_b, lv_color_hex(wind_hex), 0);
+    }
+
     int bob = s / 100 + 1;
     if (bob > 2) {
         bob = 2;
     }
     const int dx = ((tick / 8u) & 1u) != 0u ? bob : -bob;
 
-    child = lv_obj_get_child(icon, WX_CLOUD_BACK);
-    lv_obj_set_pos(child, s * 8 / 100 + dx, s * 46 / 100);
-    child = lv_obj_get_child(icon, WX_CLOUD_BACK_PUFF);
-    lv_obj_set_pos(child, s * 14 / 100 + dx, s * 38 / 100);
+    lv_obj_t *child = lv_obj_get_child(icon, WX_CLOUD_BACK);
+    lv_obj_set_pos(child, s * 8 / 100 + dx, s * 44 / 100);
     child = lv_obj_get_child(icon, WX_CLOUD_MAIN);
-    lv_obj_set_pos(child, s * 30 / 100 - dx, s * 48 / 100);
-    child = lv_obj_get_child(icon, WX_CLOUD_PUFF_A);
-    lv_obj_set_pos(child, s * 36 / 100 - dx, s * 34 / 100);
-    child = lv_obj_get_child(icon, WX_CLOUD_PUFF_B);
-    lv_obj_set_pos(child, s * 58 / 100 - dx, s * 40 / 100);
+    lv_obj_set_pos(child, s * 30 / 100 - dx, s * 46 / 100);
+    child = lv_obj_get_child(icon, WX_CLOUD_PUFF);
+    lv_obj_set_pos(child, s * 36 / 100 - dx, s * 32 / 100);
 
-    const int drop_x[3] = { 34, 48, 62 };
-    for (int i = 0; i < 3; i++) {
-        child = lv_obj_get_child(icon, WX_DROP_A + i);
-        int step = (int)((tick / 3u + (uint32_t)i * 2u) % 4u);
-        lv_obj_set_pos(child, s * drop_x[i] / 100,
-                       s * 74 / 100 + step * (s / 40 > 0 ? s / 40 : 1));
+    if (rain) {
+        const int drop_x[2] = { 36, 56 };
+        for (int i = 0; i < 2; i++) {
+            const int step = (int)((tick / 3u + (uint32_t)i * 2u) % 4u);
+            child = lv_obj_get_child(icon, WX_PRECIP_A + i);
+            lv_obj_set_pos(child, s * drop_x[i] / 100,
+                           s * 72 / 100 + step * (s / 40 > 0 ? s / 40 : 1));
+        }
+    } else if (bolt) {
+        child = lv_obj_get_child(icon, WX_PRECIP_A);
+        lv_obj_set_pos(child, s * 44 / 100, s * 60 / 100);
+        child = lv_obj_get_child(icon, WX_PRECIP_B);
+        lv_obj_set_pos(child, s * 50 / 100, s * 66 / 100);
+    } else {
+        const int wave = (int)((tick / 6u) % 3u) * bob;
+        child = lv_obj_get_child(icon, WX_PRECIP_A);
+        lv_obj_set_pos(child, s * 12 / 100 + wave, s * 72 / 100);
+        child = lv_obj_get_child(icon, WX_PRECIP_B);
+        lv_obj_set_pos(child, s * 36 / 100 - wave, s * 82 / 100);
     }
-
-    child = lv_obj_get_child(icon, WX_BOLT);
-    lv_obj_set_pos(child, s * 44 / 100, s * 62 / 100);
-    child = lv_obj_get_child(icon, WX_BOLT_CORE);
-    lv_obj_set_pos(child, s * 50 / 100, s * 68 / 100);
-
-    const int wave = ((tick / 6u) % 3u) * bob;
-    child = lv_obj_get_child(icon, WX_WIND_A);
-    lv_obj_set_pos(child, s * 12 / 100 + wave, s * 74 / 100);
-    child = lv_obj_get_child(icon, WX_WIND_B);
-    lv_obj_set_pos(child, s * 36 / 100 - wave, s * 84 / 100);
-    lv_obj_set_style_bg_color(child, lv_color_hex(fog ? 0x94A3B8 : 0x22D3EE),
-                              0);
-    child = lv_obj_get_child(icon, WX_WIND_A);
-    lv_obj_set_style_bg_color(child, lv_color_hex(fog ? 0x94A3B8 : 0x22D3EE),
-                              0);
 }
 
 /* ------------------------------------------------------------------------- */

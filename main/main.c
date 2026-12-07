@@ -72,6 +72,10 @@ void app_main(void)
 #endif
     };
 
+    /* The weather detail view builds ~390 LVGL objects in one async frame;
+     * the adapter default (8 KB) is not enough for that layout pass. */
+    cfg.lv_adapter_cfg.task_stack_size = 24 * 1024;
+
     lv_display_t *disp = bsp_display_start_with_config(&cfg);
     if (disp == NULL) {
         ESP_LOGE(TAG, "display start failed");

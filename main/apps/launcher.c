@@ -79,8 +79,10 @@ static void make_tile(lv_obj_t *parent, const app_desc_t *app, int x,
         add_grid_dots(badge, accent);
     }
 
-    ui_theme_label(tile, app->title, &lv_font_montserrat_28, UI_COLOR_TEXT, 20,
-                   110);
+    lv_obj_t *title = ui_theme_label(tile, app->title, &lv_font_montserrat_28,
+                                     UI_COLOR_TEXT, 20, 110);
+    lv_obj_set_width(title, 188);
+    lv_label_set_long_mode(title, LV_LABEL_LONG_DOT);
 
     lv_obj_t *desc = ui_theme_label(tile, app->description,
                                     &lv_font_montserrat_14, UI_COLOR_MUTED, 20,
