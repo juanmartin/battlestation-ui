@@ -36,6 +36,8 @@ typedef enum {
 static idle_state_t s_idle_state;
 static const char *s_idle_return_id;
 static bool s_idle_touch_pressed;
+/* U2: the screensaver failed to mount; no retry before a real touch. */
+static bool s_saver_failed;
 
 static const app_desc_t *const s_apps[] = {
     &launcher_app,
@@ -129,6 +131,8 @@ static esp_err_t switch_locked(const app_desc_t *app)
         lv_label_set_text(label, "App failed to start");
         lv_obj_set_style_text_color(label, lv_color_hex(UI3_ERR), 0);
         lv_obj_center(label);
+        /* U1: never stuck here; HOME requests the dashboard. */
+        add_home_button();
         return err;
     }
 
@@ -153,12 +157,20 @@ static bool begin_screensaver(void)
         s_idle_state = IDLE_SCREENSAVER;
         return true;
     }
+    if (s_saver_failed) {
+        return false;
+    }
     s_idle_return_id = s_current != NULL ? s_current->id : HOME_APP_ID;
     s_idle_state = IDLE_SCREENSAVER;
     esp_err_t err = switch_locked(&screensaver_app);
     if (err != ESP_OK) {
+        /* U2: keep the return id, go back to that app and latch: retrying
+         * every 50 ms would remount it over and over. */
+        ESP_LOGW(TAG, "screensaver failed; back to '%s' until a touch",
+                 s_idle_return_id);
+        s_saver_failed = true;
         s_idle_state = IDLE_ACTIVE;
-        s_idle_return_id = NULL;
+        s_pending_id = s_idle_return_id;
         restore_backlight();
         return false;
     }
@@ -175,6 +187,19 @@ static void update_idle_state(void)
     uint32_t idle_ms = lv_display_get_inactive_time(s_disp);
     uint32_t saver_ms = (uint32_t)settings->screen_saver_minutes * 60000u;
     uint32_t off_ms = (uint32_t)settings->screen_off_minutes * 60000u;
+
+    /* U2: a real touch re-arms the screensaver after a failed mount. */
+    if (s_saver_failed && idle_ms < 1000u) {
+        s_saver_failed = false;
+    }
+    /* Without a screensaver the display still goes off on time. */
+    if (s_saver_failed && s_idle_state == IDLE_ACTIVE && off_ms > 0 &&
+        idle_ms >= off_ms) {
+        s_idle_state = IDLE_DISPLAY_OFF;
+        (void)bsp_display_brightness_set(0);
+        ESP_LOGI(TAG, "display off after %u min idle (no screensaver)",
+                 (unsigned)settings->screen_off_minutes);
+    }
 
     if (s_idle_state == IDLE_ACTIVE && saver_ms > 0 && idle_ms >= saver_ms) {
         (void)begin_screensaver();

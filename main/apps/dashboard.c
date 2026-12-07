@@ -123,6 +123,7 @@ typedef struct {
     lv_obj_t *timer_reset_btn;
     lv_obj_t *timer_vol_slider;
     lv_obj_t *timer_vol_label;
+    lv_obj_t *timer_test_btn;
 } clock_detail_ui_t;
 
 typedef struct {
@@ -341,6 +342,15 @@ static lv_obj_t *make_slider(lv_obj_t *parent, int x, int y, int w, int h,
     return slider;
 }
 
+/* ui_theme_card() without its shadow (U6): the shadow cache is off, so
+ * every shadow costs a 2-3 KB blur buffer on each redraw. */
+static lv_obj_t *dash_card(lv_obj_t *parent, int x, int y, int w, int h)
+{
+    lv_obj_t *card = ui_theme_card(parent, x, y, w, h);
+    lv_obj_set_style_shadow_width(card, 0, 0);
+    return card;
+}
+
 static lv_obj_t *make_panel(lv_obj_t *parent, int x, int y, int w, int h,
                             uint32_t bg)
 {
@@ -357,6 +367,7 @@ static lv_obj_t *make_panel(lv_obj_t *parent, int x, int y, int w, int h,
     lv_obj_set_style_border_width(panel, 1, 0);
     lv_obj_set_style_border_color(panel, lv_color_hex(UI_COLOR_BORDER), 0);
     lv_obj_set_style_radius(panel, 10, 0);
+    lv_obj_set_style_shadow_width(panel, 0, 0); /* U6 */
     lv_obj_set_style_pad_all(panel, 0, 0);
     return panel;
 }
@@ -589,6 +600,12 @@ static void update_kitchen_timer_ui(void)
                     lv_color_hex(UI_COLOR_BG), 0);
             }
         }
+        /* F11: TEST BELL only while the timer is idle. */
+        if (s_ui.clock_detail.timer_test_btn != NULL) {
+            ui3_set_clickable(s_ui.clock_detail.timer_test_btn, action == 0);
+            ui3_set_opa(s_ui.clock_detail.timer_test_btn,
+                        action == 0 ? LV_OPA_COVER : LV_OPA_50);
+        }
     }
 }
 
@@ -596,8 +613,9 @@ static void update_kitchen_timer_ui(void)
 #define KITCHEN_ALARM_TWO_PI 6.2831853f
 #define KITCHEN_ALARM_PERIOD_MS 1800u
 #define KITCHEN_ALARM_BEEP_MS 140u
-/* -2.7 dBFS peak; ~6.7x louder than the old 3600.0f (-19 dBFS) bell. */
-#define KITCHEN_ALARM_AMPLITUDE 24000.0f
+/* About -6 dBFS peak (the soft-clipped tone peaks near 0.92) at the lane's
+ * unity gain. 24000 with the old +6 dB lane gain hard-clipped (U4). */
+#define KITCHEN_ALARM_AMPLITUDE 16000.0f
 
 static void kitchen_timer_alarm(void)
 {
@@ -627,7 +645,7 @@ static void kitchen_timer_alarm(void)
         .priority = AUDIO_PRIO_NOTIFICATION,
         .ring_ms = 80,
         .channels = 1,
-        .gain_db = 6.0f,
+        .gain_db = 0.0f,
     };
     audio_playback_source_t src = NULL;
     if (audio_service_playback_open(&cfg, &src) != ESP_OK) {
@@ -777,8 +795,10 @@ static void kitchen_timer_ensure_task(void)
     if (s_kitchen_task_started) {
         return;
     }
-    if (xTaskCreatePinnedToCore(kitchen_timer_task, "kitchen_timer", 4096, NULL,
-                                2, NULL, 1) == pdPASS) {
+    /* U3: 8 KB for the alarm synth's frame buffer and logging; priority 5
+     * is above the Organism task and still below audio. */
+    if (xTaskCreatePinnedToCore(kitchen_timer_task, "kitchen_timer", 8192, NULL,
+                                5, NULL, 1) == pdPASS) {
         s_kitchen_task_started = true;
     } else {
         ESP_LOGE(TAG, "kitchen timer task creation failed");
@@ -850,13 +870,19 @@ static void timer_vol_slider_cb(lv_event_t *e)
     if (s_ui.clock_detail.timer_vol_label != NULL) {
         lv_label_set_text_fmt(s_ui.clock_detail.timer_vol_label, "%d%%", value);
     }
-    /* Audible immediately, so the level can be set without waiting a timer. */
-    (void)audio_service_set_output_volume(value);
+    /* F10: only the alarm level is stored; the speaker volume stays. TEST
+     * BELL is how to hear it. */
 }
 
+/* F11: disabled while the timer runs or rings (it would end the countdown). */
 static void timer_test_bell_cb(lv_event_t *e)
 {
     (void)e;
+    kitchen_timer_view_t view;
+    kitchen_timer_snapshot(&view);
+    if (view.running || view.ringing) {
+        return;
+    }
     kitchen_timer_ensure_task();
     portENTER_CRITICAL(&s_kitchen_lock);
     s_kitchen_timer.running = false;
@@ -1266,6 +1292,13 @@ bool light_supports_temp(const light_ui_t *light)
 
 void light_active_rgb(const light_ui_t *light, uint8_t out_rgb[3])
 {
+    /* A light in color_temp mode shows its Kelvin, as the White tab does
+     * (HA's rgb_color for it, or a stale colour, would not). */
+    if (light->color_mode == HA_COLOR_MODE_COLOR_TEMP &&
+        light_supports_temp(light)) {
+        ui_theme_kelvin_to_rgb(light->color_temp_k, out_rgb);
+        return;
+    }
     const bool rgb_set =
         light_supports_rgb(light) &&
         (light->rgb[0] > 8 || light->rgb[1] > 8 || light->rgb[2] > 8);
@@ -1360,12 +1393,170 @@ void light_refresh(light_ui_t *light)
     room_render(light->index);
 }
 
+/* ---- Pending fields (F5) -------------------------------------------------- */
+
+#define PEND_WINDOW_MS 5000u
+/* A realtime drag send keeps its window (F4). */
+#define PEND_REALTIME_MS 2500u
+/* A match counts only this long after the last send: WebSocket echoes of
+ * earlier drag positions can still arrive after ha_client's own optimistic
+ * update already shows the final value. */
+#define PEND_SETTLE_MS 600u
+
+static int iabs(int v)
+{
+    return v < 0 ? -v : v;
+}
+
+/* HA reports rgb_color at full value, so colours compare at full value. */
+static bool rgb_close(const uint8_t a[3], const uint8_t b[3])
+{
+    const int ma = a[0] > a[1] ? (a[0] > a[2] ? a[0] : a[2])
+                               : (a[1] > a[2] ? a[1] : a[2]);
+    const int mb = b[0] > b[1] ? (b[0] > b[2] ? b[0] : b[2])
+                               : (b[1] > b[2] ? b[1] : b[2]);
+    for (int c = 0; c < 3; c++) {
+        const int fa = ma > 0 ? a[c] * 255 / ma : 0;
+        const int fb = mb > 0 ? b[c] * 255 / mb : 0;
+        if (iabs(fa - fb) > 8) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static void pend_arm(pend_t *p, uint8_t bits, uint32_t window_ms)
+{
+    const uint32_t now = lv_tick_get();
+    const uint32_t until = now + window_ms;
+    if (p->mask == 0 || (int32_t)(until - p->until_ms) > 0) {
+        p->until_ms = until;
+    }
+    p->mask |= bits;
+    p->sent_ms = now;
+}
+
+/* Clear the bits HA now confirms, or all of them once the window ran out. */
+static void pend_settle(pend_t *p, const ha_light_state_t *s, uint32_t now)
+{
+    if (p->mask == 0) {
+        return;
+    }
+    if ((int32_t)(now - p->until_ms) >= 0) {
+        p->mask = 0;
+        return;
+    }
+    if ((uint32_t)(now - p->sent_ms) < PEND_SETTLE_MS) {
+        return;
+    }
+    uint8_t ok = 0;
+    if (s->on == p->on) {
+        ok |= PEND_POWER;
+    }
+    if (s->on && iabs(s->brightness - p->brightness) <= 3) {
+        ok |= PEND_BRI;
+    }
+    if (s->color_temp_k > 0 && iabs(s->color_temp_k - p->kelvin) <= 100) {
+        ok |= PEND_TEMP;
+    }
+    if (rgb_close(s->rgb, p->rgb)) {
+        ok |= PEND_RGB;
+    }
+    if (strcasecmp(s->effect, p->effect) == 0) {
+        ok |= PEND_EFFECT;
+    }
+    if (s->script_running == p->script &&
+        (!p->script || (uint8_t)s->script_mode == p->script_mode)) {
+        ok |= PEND_SCRIPT;
+    }
+    p->mask &= (uint8_t)~ok;
+}
+
+/* Record what a command sent (the caller already set the optimistic state). */
+static void light_pend(light_ui_t *light, uint8_t bits, uint32_t window_ms)
+{
+    pend_t *p = &light->pend;
+    if ((bits & PEND_POWER) != 0) {
+        p->on = light->on;
+    }
+    if ((bits & PEND_BRI) != 0) {
+        p->brightness = light->brightness;
+    }
+    if ((bits & PEND_TEMP) != 0) {
+        p->kelvin = light->color_temp_k;
+    }
+    if ((bits & PEND_RGB) != 0) {
+        memcpy(p->rgb, light->rgb, sizeof(p->rgb));
+    }
+    if ((bits & PEND_EFFECT) != 0) {
+        strlcpy(p->effect, light->effect, sizeof(p->effect));
+    }
+    if ((bits & PEND_SCRIPT) != 0) {
+        p->script = light->script_running;
+        p->script_mode = (uint8_t)light->script_mode;
+    }
+    pend_arm(p, bits, window_ms);
+    light->pending = true;
+}
+
+/* Any manual color action leaves the firmware animation. */
+static void light_stop_local_fx(light_ui_t *light)
+{
+    if (light->local_fx == LOCAL_FX_NONE) {
+        return;
+    }
+    light->local_fx = LOCAL_FX_NONE;
+    light->mic_env = 0.0f;
+    light->mic_ref_db = 0.0f;
+}
+
+/* Switch a running HA fx script off (optimistic, PEND_SCRIPT). */
+static void light_script_off(light_ui_t *light)
+{
+    if (light->script_running &&
+        ha_client_stop_script(light->index) == ESP_OK) {
+        light->script_running = false;
+        light_pend(light, PEND_SCRIPT, PEND_WINDOW_MS);
+    }
+}
+
+/* F6: a manual White/Color change or a bulb effect leaves every running
+ * animation, the firmware FX and the HA script. */
+static void light_leave_fx(light_ui_t *light)
+{
+    light_stop_local_fx(light);
+    light_script_off(light);
+}
+
+/* F3: HA saw the light go off from outside (wall switch, HA, another app).
+ * The FX engine re-sends on=true every 120-300 ms, faster than the pull, so
+ * only this counter can tell; the off is adopted even over a pending on. */
+static void light_external_off(light_ui_t *light)
+{
+    light_stop_local_fx(light);
+    light->on = false;
+    light->pend.mask &= (uint8_t)~(PEND_POWER | PEND_BRI);
+}
+
 static void light_pull(light_ui_t *light)
 {
     ha_light_state_t state;
     const uint32_t now = lv_tick_get();
+    const bool got = ha_client_get_light(light->index, &state);
 
-    if (ha_client_get_light(light->index, &state) && state.available) {
+    if (got) {
+        if (light->off_seq_valid && state.external_off_seq != light->off_seq) {
+            light_external_off(light);
+        }
+        light->off_seq = state.external_off_seq;
+        light->off_seq_valid = true;
+        if (!state.available) {
+            /* F3: an unavailable light cannot follow the animation. */
+            light_stop_local_fx(light);
+        }
+    }
+
+    if (got && state.available) {
         light->remote_valid = true;
         light->remote_on = state.on;
 
@@ -1384,60 +1575,59 @@ static void light_pull(light_ui_t *light)
         light->effect_count = state.effect_count;
         memcpy(light->effects, state.effects, sizeof(light->effects));
         light->script_available = state.script_available;
-        light->script_running = state.script_running;
-        light->script_mode = state.script_mode;
 
-        if (light->pending) {
-            const bool matches = (state.on == light->on) &&
-                                 (!state.on || state.brightness == light->brightness);
-            const bool expired = (int32_t)(now - light->pending_until_ms) >= 0;
-            if (matches || expired) {
-                light->pending = false;
-            }
+        pend_settle(&light->pend, &state, now);
+        const uint8_t mask = light->pend.mask;
+        if ((mask & PEND_SCRIPT) == 0) {
+            light->script_running = state.script_running;
+            light->script_mode = state.script_mode;
         }
 
-        if (!light->pending && !light->dragging &&
-            light->local_fx == LOCAL_FX_NONE) {
-            light->on = state.on;
-            light->brightness = state.brightness;
-            if (state.color_temp_k > 0) {
+        /* Per field (F5); nothing while a finger drags or the firmware FX
+         * owns the colour and level. */
+        if (!light->dragging && light->local_fx == LOCAL_FX_NONE) {
+            if ((mask & PEND_POWER) == 0) {
+                light->on = state.on;
+            }
+            if ((mask & PEND_BRI) == 0) {
+                light->brightness = state.brightness;
+            }
+            if ((mask & PEND_TEMP) == 0 && state.color_temp_k > 0) {
                 light->color_temp_k = state.color_temp_k;
             }
-            memcpy(light->rgb, state.rgb, sizeof(light->rgb));
-            /* hue/sat follow the adopted color (moved here from the v2.3
-             * detail styling, section 8.1). */
-            rgb_to_hsv(light->rgb, &light->hue, &light->sat);
-            strlcpy(light->effect, state.effect, sizeof(light->effect));
+            if ((mask & PEND_RGB) == 0) {
+                memcpy(light->rgb, state.rgb, sizeof(light->rgb));
+                /* hue/sat follow the adopted color (moved here from the
+                 * v2.3 detail styling, section 8.1). */
+                rgb_to_hsv(light->rgb, &light->hue, &light->sat);
+            }
+            if ((mask & (PEND_TEMP | PEND_RGB)) == 0 && state.color_mode != 0) {
+                light->color_mode = state.color_mode;
+            }
+            if ((mask & PEND_EFFECT) == 0) {
+                strlcpy(light->effect, state.effect, sizeof(light->effect));
+            }
         }
     } else {
         light->remote_valid = false;
-        if (light->pending && (int32_t)(now - light->pending_until_ms) >= 0) {
-            light->pending = false;
+        if ((int32_t)(now - light->pend.until_ms) >= 0) {
+            light->pend.mask = 0;
         }
     }
+    light->pending = light->pend.mask != 0;
 }
 
-static void light_command_queued(light_ui_t *light, esp_err_t err)
+/* A command went to the HA queue: its bits stay pending for the window. */
+static void light_command_queued(light_ui_t *light, esp_err_t err,
+                                 uint8_t bits)
 {
-    light->pending = (err == ESP_OK);
-    if (light->pending) {
-        light->pending_until_ms = lv_tick_get() + 5000;
+    if (err == ESP_OK) {
+        light_pend(light, bits, PEND_WINDOW_MS);
     }
     /* Any manual light change clears the scene selection ring (8.5). */
     if (!s_scene_applying) {
         s_active_scene = -1;
     }
-}
-
-/* Any manual color action leaves the firmware animation. */
-static void light_stop_local_fx(light_ui_t *light)
-{
-    if (light->local_fx == LOCAL_FX_NONE) {
-        return;
-    }
-    light->local_fx = LOCAL_FX_NONE;
-    light->mic_env = 0.0f;
-    light->mic_ref_db = 0.0f;
 }
 
 /* Throttled live slider update: at most one command every 130 ms while the
@@ -1450,26 +1640,35 @@ static bool light_realtime_due(light_ui_t *light)
         return false;
     }
     light->last_realtime_send_ms = now;
-    light->pending = false;
-    /* Stale WebSocket echoes from an earlier position must not jump the
-     * slider or color backwards while the drag lasts. */
-    light->pending_until_ms = now + 2500u;
     return true;
+}
+
+/* F4: a drag send stays pending for 2.5 s, so stale WebSocket echoes from
+ * an earlier position cannot jump the slider or color backwards. */
+static void light_realtime_sent(light_ui_t *light, esp_err_t err,
+                                uint8_t bits)
+{
+    if (err == ESP_OK) {
+        light_pend(light, bits, PEND_REALTIME_MS);
+    }
 }
 
 void light_toggle_power(light_ui_t *light)
 {
     light->on = !light->on;
     if (!light->on) {
-        light_stop_local_fx(light);
+        /* As All off (F1): an animation would only switch it back on. */
+        light_leave_fx(light);
     } else if (light->brightness * 100 < 5 * 255) {
         /* A tile dragged to the bottom keeps a near-zero level; power on
          * at a usable 60 % instead of an invisible glow. */
         light->brightness = 153;
     }
     /* Queued by the HA client; this call never performs HTTP on the LVGL task. */
-    light_command_queued(light, ha_client_set_light(light->index, light->on,
-                                                     light->brightness));
+    light_command_queued(light,
+                         ha_client_set_light(light->index, light->on,
+                                             light->brightness),
+                         light->on ? PEND_POWER | PEND_BRI : PEND_POWER);
 }
 
 void light_set_brightness_pct(light_ui_t *light, int pct, bool commit)
@@ -1487,22 +1686,24 @@ void light_set_brightness_pct(light_ui_t *light, int pct, bool commit)
     } else {
         /* 0 means off (F2). The last level is kept for the next power-on;
          * an animation would only switch the bulb back on. */
-        light_stop_local_fx(light);
+        light_leave_fx(light);
     }
     light->on = on;
 
+    /* Brightness never stops a running FX: the engine uses the new level. */
     const int bri = on ? light->brightness : 0;
+    const uint8_t bits = on ? PEND_POWER | PEND_BRI : PEND_POWER;
     if (commit) {
         light->last_realtime_send_ms = lv_tick_get();
-        light_command_queued(light,
-                             ha_client_set_light(light->index, on, bri));
+        light_command_queued(light, ha_client_set_light(light->index, on, bri),
+                             bits);
     } else if (light_realtime_due(light)) {
-        (void)ha_client_set_light(light->index, on, bri);
+        light_realtime_sent(light, ha_client_set_light(light->index, on, bri),
+                            bits);
     }
 }
 
-/* White at a Kelvin value (moved from the v2.3 temperature slider). Any
- * White/Color change also stops a local FX. */
+/* White at a Kelvin value (moved from the v2.3 temperature slider). */
 void light_set_kelvin(light_ui_t *light, int kelvin, bool commit)
 {
     const int min_k =
@@ -1515,16 +1716,24 @@ void light_set_kelvin(light_ui_t *light, int kelvin, bool commit)
         kelvin = max_k;
     }
 
+    light_leave_fx(light);
     light->color_temp_k = kelvin;
+    light->color_mode = HA_COLOR_MODE_COLOR_TEMP;
     ui_theme_kelvin_to_rgb(kelvin, light->rgb);
+    /* hue/sat follow, or the Color tab and pick_tab() read a stale hue. */
+    rgb_to_hsv(light->rgb, &light->hue, &light->sat);
+    light->effect[0] = '\0';
     light->on = true;
-    light_stop_local_fx(light);
+    const uint8_t bits = PEND_POWER | PEND_TEMP | PEND_EFFECT;
     if (commit) {
         light->last_realtime_send_ms = lv_tick_get();
         light_command_queued(light,
-                             ha_client_set_light_temp(light->index, kelvin));
+                             ha_client_set_light_temp(light->index, kelvin),
+                             bits);
     } else if (light_realtime_due(light)) {
-        (void)ha_client_set_light_temp(light->index, kelvin);
+        light_realtime_sent(light,
+                            ha_client_set_light_temp(light->index, kelvin),
+                            bits);
     }
 }
 
@@ -1537,57 +1746,75 @@ void light_set_hue(light_ui_t *light, int hue, bool commit)
         hue = 359;
     }
 
+    light_leave_fx(light);
     light->hue = hue;
     light->sat = 100;
     const lv_color_t c = lv_color_hsv_to_rgb((uint16_t)hue, 100, 100);
     light->rgb[0] = c.red;
     light->rgb[1] = c.green;
     light->rgb[2] = c.blue;
+    light->color_mode = HA_COLOR_MODE_RGB;
+    light->effect[0] = '\0';
     light->on = true;
-    light_stop_local_fx(light);
+    const uint8_t bits = PEND_POWER | PEND_RGB | PEND_EFFECT;
     if (commit) {
         light->last_realtime_send_ms = lv_tick_get();
         light_command_queued(light,
                              ha_client_set_light_rgb(light->index,
                                                      light->rgb[0],
                                                      light->rgb[1],
-                                                     light->rgb[2]));
+                                                     light->rgb[2]),
+                             bits);
     } else if (light_realtime_due(light)) {
-        (void)ha_client_set_light_rgb(light->index, light->rgb[0],
-                                      light->rgb[1], light->rgb[2]);
+        light_realtime_sent(light,
+                            ha_client_set_light_rgb(light->index,
+                                                    light->rgb[0],
+                                                    light->rgb[1],
+                                                    light->rgb[2]),
+                            bits);
     }
 }
 
 /* Built-in bulb effect (moved from the v2.3 EFFECT buttons). No "none"
- * effect name is portable, so ending one sends the steady state instead. */
+ * effect name is portable, so ending one sends the steady state instead.
+ * PEND_EFFECT keeps the old effect name from flashing back for a tick. */
 void light_bulb_effect(light_ui_t *light, const char *effect, bool white)
 {
-    light_stop_local_fx(light);
+    light_leave_fx(light);
     light->on = true;
     if (effect != NULL && effect[0] != '\0') {
         strlcpy(light->effect, effect, sizeof(light->effect));
         light_command_queued(
-            light, ha_client_set_light_effect(light->index, light->effect));
+            light, ha_client_set_light_effect(light->index, light->effect),
+            PEND_POWER | PEND_EFFECT);
         return;
     }
 
     light->effect[0] = '\0';
     if (white && light_supports_temp(light)) {
-        light_command_queued(light, ha_client_set_light_temp(
-                                        light->index, light->color_temp_k));
+        light->color_mode = HA_COLOR_MODE_COLOR_TEMP;
+        light_command_queued(light,
+                             ha_client_set_light_temp(light->index,
+                                                      light->color_temp_k),
+                             PEND_POWER | PEND_TEMP | PEND_EFFECT);
     } else if (light_supports_rgb(light)) {
+        light->color_mode = HA_COLOR_MODE_RGB;
         light_command_queued(light,
                              ha_client_set_light_rgb(light->index,
                                                      light->rgb[0],
                                                      light->rgb[1],
-                                                     light->rgb[2]));
+                                                     light->rgb[2]),
+                             PEND_POWER | PEND_RGB | PEND_EFFECT);
     } else {
-        light_command_queued(light, ha_client_set_light(light->index, true,
-                                                         light->brightness));
+        light_command_queued(light,
+                             ha_client_set_light(light->index, true,
+                                                 light->brightness),
+                             PEND_POWER | PEND_BRI);
     }
 }
 
-/* HA fx script (moved from the v2.3 SCENE button). */
+/* HA fx script (moved from the v2.3 SCENE button). PEND_SCRIPT keeps the
+ * optimistic state until HA reports it (F7). */
 void light_script_start(light_ui_t *light, ha_script_mode_t mode)
 {
     light_stop_local_fx(light);
@@ -1598,23 +1825,27 @@ void light_script_start(light_ui_t *light, ha_script_mode_t mode)
     if (ha_client_run_script(light->index, mode) == ESP_OK) {
         light->script_running = true;
         light->script_mode = mode;
+        light_pend(light, PEND_SCRIPT, PEND_WINDOW_MS);
     }
 }
 
 void light_script_stop(light_ui_t *light)
 {
     s_active_scene = -1;
-    if (light->script_running &&
-        ha_client_stop_script(light->index) == ESP_OK) {
-        light->script_running = false;
-    }
+    light_script_off(light);
 }
 
-/* Start a firmware animation (shared by the FX buttons and the scenes). */
+/* Start a firmware animation (shared by the FX buttons and the scenes). The
+ * user's brightness stays; only a light that is off or at 0 starts at 200. */
 static void light_start_local_fx(light_ui_t *light, local_fx_mode_t mode)
 {
+    if (!light->on || light->brightness <= 0) {
+        light->brightness = 200;
+    }
     light->local_fx = mode;
     light->on = true;
+    light->color_mode = HA_COLOR_MODE_RGB;
+    light->effect[0] = '\0';
     light->mic_env = 0.0f;
     light->mic_ref_db = 0.0f;
     light->last_fx_send_ms = 0;
@@ -1629,15 +1860,9 @@ static void light_start_local_fx(light_ui_t *light, local_fx_mode_t mode)
                sizeof(light->cycle_to_rgb));
         light->cycle_fade_start_ms = lv_tick_get();
     }
-    if (light->brightness < 60) {
-        light->brightness = 120;
-    }
     /* A running HA fx script would fight the local animation for the same
      * bulb, so switch it off first. */
-    if (light->script_running &&
-        ha_client_stop_script(light->index) == ESP_OK) {
-        light->script_running = false;
-    }
+    light_script_off(light);
 }
 
 fx_row_t light_fx_row(const light_ui_t *light)
@@ -1685,7 +1910,10 @@ void light_fx_select(light_ui_t *light, fx_row_t row, bool white)
     default:
         light_stop_local_fx(light);
         light_script_stop(light);
-        if (light_bulb_effect_active(light)) {
+        /* Off on a light that is on always sends the steady White/Color
+         * state: some integrations report effect null while an effect
+         * still runs, and the command is idempotent. */
+        if (light->on) {
             light_bulb_effect(light, NULL, white);
         }
         break;
@@ -1751,10 +1979,20 @@ static float dbfs_to_loudness(float dbfs)
     return level;
 }
 
+/* MIC RHYTHM pulses around the user's level (0.6x quiet .. 1.4x loud)
+ * instead of replacing it, so the brightness slider still sets how bright
+ * the room is. While a finger drags it, base already is the dragged value. */
+static int mic_level(int base, float loudness)
+{
+    const int level = (int)((float)base * (0.6f + 0.8f * loudness) + 0.5f);
+    return level < 1 ? 1 : level > 255 ? 255 : level;
+}
+
 /* 10 Hz preview, throttled HA writes. Runs from the dashboard LVGL timer. */
 static void update_local_light_fx(void)
 {
-    static audio_features_t features;
+    /* U5: only the levels snapshot, not the 2.2 KB feature struct. */
+    audio_levels_t levels;
 
     bool any_mic = false;
     for (int i = 0; i < HA_LIGHT_COUNT; i++) {
@@ -1763,9 +2001,9 @@ static void update_local_light_fx(void)
             break;
         }
     }
-    const bool have_audio =
-        any_mic && audio_analysis_get_features(&features) == ESP_OK &&
-        features.levels.running;
+    const bool have_audio = any_mic &&
+                            audio_analysis_get_levels(&levels) == ESP_OK &&
+                            levels.running;
 
     for (int i = 0; i < HA_LIGHT_COUNT; i++) {
         light_ui_t *light = &s_lights[i];
@@ -1777,7 +2015,7 @@ static void update_local_light_fx(void)
         bool sent = false;
 
         if (light->local_fx == LOCAL_FX_MIC_RHYTHM) {
-            const float avg = have_audio ? features.levels.dbfs_avg : -96.0f;
+            const float avg = have_audio ? levels.dbfs_avg : -96.0f;
             if (light->mic_ref_db == 0.0f) {
                 light->mic_ref_db = avg;
             }
@@ -1805,14 +2043,15 @@ static void update_local_light_fx(void)
                 memcpy(light->rgb, k_quick_palette[light->cycle_step],
                        sizeof(light->rgb));
                 rgb_to_hsv(light->rgb, &light->hue, &light->sat);
-                light->brightness =
-                    90 + (int)(dbfs_to_loudness(light->mic_env) * 165.0f);
                 if ((uint32_t)(now - light->last_fx_send_ms) >=
                     LOCAL_FX_MIC_SEND_MS) {
                     light->last_fx_send_ms = now;
                     (void)ha_client_set_light_rgb_transition(
                         light->index, light->rgb[0], light->rgb[1],
-                        light->rgb[2], light->brightness, 1);
+                        light->rgb[2],
+                        mic_level(light->brightness,
+                                  dbfs_to_loudness(light->mic_env)),
+                        1);
                     sent = true;
                 }
             }
@@ -1854,9 +2093,7 @@ static void update_local_light_fx(void)
             if ((uint32_t)(now - light->last_fx_send_ms) >=
                 LOCAL_FX_CYCLE_STEP_MS) {
                 light->last_fx_send_ms = now;
-                if (light->brightness < 120) {
-                    light->brightness = 200;
-                }
+                /* The user's level, unchanged (no floor). */
                 (void)ha_client_set_light_rgb_transition(
                     light->index, light->rgb[0], light->rgb[1], light->rgb[2],
                     light->brightness, 0);
@@ -1889,13 +2126,17 @@ static void update_lights(void)
     }
 }
 
+/* F1: everything that would switch a light back on stops first, the
+ * firmware FX and a running HA script. */
 void dash_all_off(void)
 {
     for (int i = 0; i < HA_LIGHT_COUNT; i++) {
         light_ui_t *light = &s_lights[i];
+        light_leave_fx(light);
         light->on = false;
         light_command_queued(light,
-                             ha_client_set_light(i, false, light->brightness));
+                             ha_client_set_light(i, false, light->brightness),
+                             PEND_POWER);
         light_refresh(light);
     }
 }
@@ -1954,13 +2195,17 @@ void dash_scene_apply(int k)
         light_ui_t *light = &s_lights[i];
         const dash_scene_room_t *room = &scene->room[i];
 
+        /* F1: a room the scene turns off, or gives another colour, leaves
+         * its HA script; the local FX stops unless the scene keeps it. */
         if (!room->on || light->local_fx != room->fx) {
             light_stop_local_fx(light);
         }
+        light_script_off(light);
         if (!room->on) {
             light->on = false;
             light_command_queued(
-                light, ha_client_set_light(i, false, light->brightness));
+                light, ha_client_set_light(i, false, light->brightness),
+                PEND_POWER);
             light_refresh(light);
             continue;
         }
@@ -1968,20 +2213,27 @@ void dash_scene_apply(int k)
         const int bri = room->pct * 255 / 100;
         light->brightness = bri < 1 ? 1 : bri;
         light->on = true;
+        light->effect[0] = '\0';
 
+        /* Colour and level go in one command, so a light that is off never
+         * comes on at its old state first. */
         esp_err_t err;
+        uint8_t bits = PEND_POWER | PEND_BRI;
         if (room->kelvin > 0) {
             light->color_temp_k = room->kelvin;
             ui_theme_kelvin_to_rgb(light->color_temp_k, light->rgb);
+            rgb_to_hsv(light->rgb, &light->hue, &light->sat);
             if (light_supports_temp(light)) {
-                /* Kelvin first, then the level (the temp command carries
-                 * the brightness HA reported last). */
-                (void)ha_client_set_light_temp(i, light->color_temp_k);
-                err = ha_client_set_light(i, true, light->brightness);
+                light->color_mode = HA_COLOR_MODE_COLOR_TEMP;
+                err = ha_client_set_light_temp_brightness(
+                    i, light->color_temp_k, light->brightness);
+                bits |= PEND_TEMP | PEND_EFFECT;
             } else if (light_supports_rgb(light)) {
+                light->color_mode = HA_COLOR_MODE_RGB;
                 err = ha_client_set_light_rgb_brightness(
                     i, light->rgb[0], light->rgb[1], light->rgb[2],
                     light->brightness);
+                bits |= PEND_RGB | PEND_EFFECT;
             } else {
                 err = ha_client_set_light(i, true, light->brightness);
             }
@@ -1994,14 +2246,16 @@ void dash_scene_apply(int k)
             light->hue = room->hue;
             light->sat = 100;
             if (light_supports_rgb(light)) {
+                light->color_mode = HA_COLOR_MODE_RGB;
                 err = ha_client_set_light_rgb_brightness(
                     i, light->rgb[0], light->rgb[1], light->rgb[2],
                     light->brightness);
+                bits |= PEND_RGB | PEND_EFFECT;
             } else {
                 err = ha_client_set_light(i, true, light->brightness);
             }
         }
-        light_command_queued(light, err);
+        light_command_queued(light, err, bits);
 
         if (room->fx != LOCAL_FX_NONE && light->local_fx != room->fx) {
             light_start_local_fx(light, room->fx);
@@ -2058,7 +2312,7 @@ static void add_detail_header(lv_obj_t *detail, const char *title)
 
 static void build_clock_detail(lv_obj_t *detail)
 {
-    lv_obj_t *card = ui_theme_card(detail, 28, 76, 968, 504);
+    lv_obj_t *card = dash_card(detail, 28, 76, 968, 504);
     ui_theme_accent_bar(card, UI_COLOR_CYAN);
 
     /* Left column: local time & NTP. */
@@ -2159,8 +2413,9 @@ static void build_clock_detail(lv_obj_t *detail)
         make_button(right, "RESET", 314, 316, 136, 58, &lv_font_montserrat_20,
                     timer_reset_cb, NULL, NULL);
 
-    make_button(right, LV_SYMBOL_BELL "  TEST BELL", 20, 386, 430, 56,
-                &lv_font_montserrat_14, timer_test_bell_cb, NULL, NULL);
+    s_ui.clock_detail.timer_test_btn =
+        make_button(right, LV_SYMBOL_BELL "  TEST BELL", 20, 386, 430, 56,
+                    &lv_font_montserrat_14, timer_test_bell_cb, NULL, NULL);
 }
 
 static lv_obj_t *make_centered_label(lv_obj_t *parent, const char *text,
@@ -2179,7 +2434,7 @@ static void build_weather_detail(lv_obj_t *detail)
     memset(s_hourly_cond, 0, sizeof(s_hourly_cond));
     memset(s_daily_cond, 0, sizeof(s_daily_cond));
 
-    lv_obj_t *card = ui_theme_card(detail, 28, 76, 968, 504);
+    lv_obj_t *card = dash_card(detail, 28, 76, 968, 504);
     ui_theme_accent_bar(card, UI_COLOR_CYAN);
 
     /* Top row: current conditions hero + telemetry. */
@@ -2268,7 +2523,7 @@ static void build_weather_detail(lv_obj_t *detail)
 
 static void build_status_detail(lv_obj_t *detail)
 {
-    lv_obj_t *net = ui_theme_card(detail, 38, 96, 460, 430);
+    lv_obj_t *net = dash_card(detail, 38, 96, 460, 430);
     ui_theme_accent_bar(net, UI_COLOR_CYAN);
     ui_theme_label(net, "NETWORK", &lv_font_montserrat_20, COLOR_ACCENT, 24, 18);
     s_ui.status_detail.wifi = ui_theme_label(net, "initializing...",
@@ -2297,7 +2552,7 @@ static void build_status_detail(lv_obj_t *detail)
                    "RSSI is sampled every 2 s by wifi_probe.",
                    &lv_font_montserrat_14, COLOR_DIM, 24, 288);
 
-    lv_obj_t *audio = ui_theme_card(detail, 526, 96, 460, 430);
+    lv_obj_t *audio = dash_card(detail, 526, 96, 460, 430);
     ui_theme_accent_bar(audio, UI_COLOR_PURPLE);
     ui_theme_label(audio, "AUDIO  /  ES7210", &lv_font_montserrat_20,
                    COLOR_ACCENT, 24, 18);
@@ -2393,8 +2648,8 @@ static void sublight_state_init(void)
     }
 }
 
-/* Adopt HA's state of one bulb (the v2.3 sublight_refresh logic part):
- * nothing is adopted while a command is pending or a finger drags. */
+/* Adopt HA's state of one bulb (the v2.3 sublight_refresh logic part), per
+ * field as light_pull() (F5); nothing while a finger drags. */
 static void sublight_pull(sublight_t *sub)
 {
     ha_light_state_t state;
@@ -2412,24 +2667,49 @@ static void sublight_pull(sublight_t *sub)
         if (state.max_color_temp_k > 0) {
             sub->max_color_temp_k = state.max_color_temp_k;
         }
-        if (sub->pending) {
-            const bool matches = state.on == sub->on;
-            if (matches || (int32_t)(now - sub->pending_until_ms) >= 0) {
-                sub->pending = false;
+        pend_settle(&sub->pend, &state, now);
+        const uint8_t mask = sub->pend.mask;
+        if (!sub->dragging) {
+            if ((mask & PEND_POWER) == 0) {
+                sub->on = state.on;
             }
-        }
-        if (!sub->pending && !sub->dragging) {
-            sub->on = state.on;
-            sub->brightness = state.brightness;
-            if (state.color_temp_k > 0) {
+            if ((mask & PEND_BRI) == 0) {
+                sub->brightness = state.brightness;
+            }
+            if ((mask & PEND_TEMP) == 0 && state.color_temp_k > 0) {
                 sub->color_temp_k = state.color_temp_k;
             }
-            memcpy(sub->rgb, state.rgb, sizeof(sub->rgb));
-            rgb_to_hsv(sub->rgb, &sub->hue, &sub->sat);
+            if ((mask & PEND_RGB) == 0) {
+                memcpy(sub->rgb, state.rgb, sizeof(sub->rgb));
+                rgb_to_hsv(sub->rgb, &sub->hue, &sub->sat);
+            }
+            if ((mask & (PEND_TEMP | PEND_RGB)) == 0 && state.color_mode != 0) {
+                sub->color_mode = state.color_mode;
+            }
         }
-    } else if (sub->pending && (int32_t)(now - sub->pending_until_ms) >= 0) {
-        sub->pending = false;
+    } else if ((int32_t)(now - sub->pend.until_ms) >= 0) {
+        sub->pend.mask = 0;
     }
+    sub->pending = sub->pend.mask != 0;
+}
+
+static void sublight_pend(sublight_t *sub, uint8_t bits, uint32_t window_ms)
+{
+    pend_t *p = &sub->pend;
+    if ((bits & PEND_POWER) != 0) {
+        p->on = sub->on;
+    }
+    if ((bits & PEND_BRI) != 0) {
+        p->brightness = sub->brightness;
+    }
+    if ((bits & PEND_TEMP) != 0) {
+        p->kelvin = sub->color_temp_k;
+    }
+    if ((bits & PEND_RGB) != 0) {
+        memcpy(p->rgb, sub->rgb, sizeof(p->rgb));
+    }
+    pend_arm(p, bits, window_ms);
+    sub->pending = true;
 }
 
 /* Throttled drag update: at most one command every 130 ms. */
@@ -2440,16 +2720,22 @@ static bool sublight_realtime_due(sublight_t *sub)
         return false;
     }
     sub->last_send_ms = now;
-    sub->pending = false;
-    sub->pending_until_ms = now + 2500u;
     return true;
 }
 
-static void sublight_mark_sent(sublight_t *sub, esp_err_t err)
+/* A drag send stays pending for 2.5 s (F4, as the group light). */
+static void sublight_realtime_sent(sublight_t *sub, esp_err_t err,
+                                   uint8_t bits)
 {
-    sub->pending = (err == ESP_OK);
-    if (sub->pending) {
-        sub->pending_until_ms = lv_tick_get() + 5000u;
+    if (err == ESP_OK) {
+        sublight_pend(sub, bits, PEND_REALTIME_MS);
+    }
+}
+
+static void sublight_mark_sent(sublight_t *sub, esp_err_t err, uint8_t bits)
+{
+    if (err == ESP_OK) {
+        sublight_pend(sub, bits, PEND_WINDOW_MS);
     }
     /* A manual change on any bulb clears the scene ring too (8.5). */
     if (!s_scene_applying) {
@@ -2457,11 +2743,11 @@ static void sublight_mark_sent(sublight_t *sub, esp_err_t err)
     }
 }
 
-/* A bulb edit would be overwritten by the group's firmware FX on its next
- * send (it drives the whole group), so the FX stops first. */
+/* A bulb edit would be overwritten by the group's firmware FX or HA script
+ * on its next step (both drive the whole group), so they stop first. */
 static void sublight_stop_group_fx(const sublight_t *sub)
 {
-    light_stop_local_fx(
+    light_leave_fx(
         &s_lights[sub->sub_index < HA_SUBLIGHT_LIVING_FIRST ? 0 : 1]);
 }
 
@@ -2474,7 +2760,8 @@ void sublight_toggle_power(sublight_t *sub)
     }
     sub->last_send_ms = lv_tick_get();
     sublight_mark_sent(
-        sub, ha_client_set_sublight(sub->sub_index, sub->on, sub->brightness));
+        sub, ha_client_set_sublight(sub->sub_index, sub->on, sub->brightness),
+        sub->on ? PEND_POWER | PEND_BRI : PEND_POWER);
 }
 
 void sublight_set_brightness_pct(sublight_t *sub, int pct, bool commit)
@@ -2493,11 +2780,14 @@ void sublight_set_brightness_pct(sublight_t *sub, int pct, bool commit)
     sub->on = on; /* 0 means off (F2); the last level stays for power-on */
 
     const int bri = on ? sub->brightness : 0;
+    const uint8_t bits = on ? PEND_POWER | PEND_BRI : PEND_POWER;
     if (commit) {
         sub->last_send_ms = lv_tick_get();
-        sublight_mark_sent(sub, ha_client_set_sublight(sub->sub_index, on, bri));
+        sublight_mark_sent(sub, ha_client_set_sublight(sub->sub_index, on, bri),
+                           bits);
     } else if (sublight_realtime_due(sub)) {
-        (void)ha_client_set_sublight(sub->sub_index, on, bri);
+        sublight_realtime_sent(
+            sub, ha_client_set_sublight(sub->sub_index, on, bri), bits);
     }
 }
 
@@ -2513,14 +2803,18 @@ void sublight_set_kelvin(sublight_t *sub, int kelvin, bool commit)
     }
     sublight_stop_group_fx(sub);
     sub->color_temp_k = kelvin;
+    sub->color_mode = HA_COLOR_MODE_COLOR_TEMP;
     ui_theme_kelvin_to_rgb(kelvin, sub->rgb);
+    rgb_to_hsv(sub->rgb, &sub->hue, &sub->sat);
     sub->on = true;
+    const uint8_t bits = PEND_POWER | PEND_TEMP;
     if (commit) {
         sub->last_send_ms = lv_tick_get();
-        sublight_mark_sent(sub,
-                           ha_client_set_sublight_temp(sub->sub_index, kelvin));
+        sublight_mark_sent(
+            sub, ha_client_set_sublight_temp(sub->sub_index, kelvin), bits);
     } else if (sublight_realtime_due(sub)) {
-        (void)ha_client_set_sublight_temp(sub->sub_index, kelvin);
+        sublight_realtime_sent(
+            sub, ha_client_set_sublight_temp(sub->sub_index, kelvin), bits);
     }
 }
 
@@ -2538,16 +2832,23 @@ void sublight_set_hue(sublight_t *sub, int hue, bool commit)
     sub->rgb[0] = c.red;
     sub->rgb[1] = c.green;
     sub->rgb[2] = c.blue;
+    sub->color_mode = HA_COLOR_MODE_RGB;
     sub->on = true;
+    const uint8_t bits = PEND_POWER | PEND_RGB;
     if (commit) {
         sub->last_send_ms = lv_tick_get();
-        sublight_mark_sent(sub, ha_client_set_sublight_rgb(sub->sub_index,
-                                                           sub->rgb[0],
-                                                           sub->rgb[1],
-                                                           sub->rgb[2]));
+        sublight_mark_sent(sub,
+                           ha_client_set_sublight_rgb(sub->sub_index,
+                                                      sub->rgb[0], sub->rgb[1],
+                                                      sub->rgb[2]),
+                           bits);
     } else if (sublight_realtime_due(sub)) {
-        (void)ha_client_set_sublight_rgb(sub->sub_index, sub->rgb[0],
-                                         sub->rgb[1], sub->rgb[2]);
+        sublight_realtime_sent(sub,
+                               ha_client_set_sublight_rgb(sub->sub_index,
+                                                          sub->rgb[0],
+                                                          sub->rgb[1],
+                                                          sub->rgb[2]),
+                               bits);
     }
 }
 
@@ -2721,6 +3022,69 @@ static void light_state_init(light_ui_t *light, int index)
     light->cycle_fade_ms = CYCLE_FADE_MS_DEFAULT;
 }
 
+/* F9: the FX mode and settings outlive the dashboard (screensaver, other
+ * apps), so an animation resumes when it mounts again. */
+typedef struct {
+    bool valid;
+    local_fx_mode_t mode;
+    uint8_t cycle_mask;
+    int cycle_fade_ms;
+    int mic_sensitivity;
+    int brightness; /* the level the FX ran at */
+    uint8_t rgb[3];
+    uint16_t off_seq;
+    bool off_seq_valid;
+} fx_keep_t;
+
+static fx_keep_t s_fx[HA_LIGHT_COUNT];
+
+static void fx_keep_save(const light_ui_t *light)
+{
+    fx_keep_t *k = &s_fx[light->index];
+    k->valid = true;
+    k->mode = light->local_fx;
+    k->cycle_mask = light->cycle_mask;
+    k->cycle_fade_ms = light->cycle_fade_ms;
+    k->mic_sensitivity = light->mic_sensitivity;
+    k->brightness = light->brightness;
+    memcpy(k->rgb, light->rgb, sizeof(k->rgb));
+    k->off_seq = light->off_seq;
+    k->off_seq_valid = light->off_seq_valid;
+}
+
+/* Re-seed after light_state_init(). An off from the wall while the
+ * dashboard was away still stops the FX: the first pull compares off_seq. */
+static void fx_keep_restore(light_ui_t *light)
+{
+    const fx_keep_t *k = &s_fx[light->index];
+    if (!k->valid) {
+        return;
+    }
+    light->cycle_mask = k->cycle_mask;
+    light->cycle_step = cycle_next_index(light->cycle_mask, -1);
+    light->cycle_fade_ms = k->cycle_fade_ms;
+    light->mic_sensitivity = k->mic_sensitivity;
+    light->off_seq = k->off_seq;
+    light->off_seq_valid = k->off_seq_valid;
+    if (k->mode != LOCAL_FX_NONE) {
+        light->brightness = k->brightness > 0 ? k->brightness : 200;
+        memcpy(light->rgb, k->rgb, sizeof(light->rgb));
+        rgb_to_hsv(light->rgb, &light->hue, &light->sat);
+        light->on = true;
+        light_start_local_fx(light, k->mode);
+    }
+}
+
+static bool any_local_fx(void)
+{
+    for (int i = 0; i < HA_LIGHT_COUNT; i++) {
+        if (s_lights[i].local_fx != LOCAL_FX_NONE) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static void dashboard_timer_cb(lv_timer_t *timer)
 {
     (void)timer;
@@ -2743,6 +3107,11 @@ static void dashboard_timer_cb(lv_timer_t *timer)
         update_header();
         update_clock();
         update_status_network();
+        /* F9: a running FX keeps the screensaver away (it would stop the
+         * engine with the dashboard). */
+        if (any_local_fx()) {
+            lv_display_trigger_activity(NULL);
+        }
     }
 }
 
@@ -2772,6 +3141,7 @@ esp_err_t dashboard_mount(lv_obj_t *parent)
 
     for (int i = 0; i < HA_LIGHT_COUNT; i++) {
         light_state_init(&s_lights[i], i);
+        fx_keep_restore(&s_lights[i]);
     }
     sublight_state_init();
 
@@ -2829,6 +3199,9 @@ void dashboard_unmount(void)
     s_ticks = 0;
     s_active_scene = -1;
     s_scene_applying = false;
+    for (int i = 0; i < HA_LIGHT_COUNT; i++) {
+        fx_keep_save(&s_lights[i]);
+    }
     memset(&s_ui, 0, sizeof(s_ui));
     memset(s_lights, 0, sizeof(s_lights));
     memset(s_sublights, 0, sizeof(s_sublights));

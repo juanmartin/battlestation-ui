@@ -51,6 +51,10 @@ typedef struct {
 
     char name[HA_LIGHT_NAME_MAX];
     uint32_t color_modes;
+    /* The mode the light is in now: one HA_COLOR_MODE_* bit from HA's
+     * color_mode attribute, or 0 while unknown. HA reports null while the
+     * light is off; the last known mode is kept then. */
+    uint32_t color_mode;
     uint16_t min_color_temp_k;
     uint16_t max_color_temp_k;
     int color_temp_k;

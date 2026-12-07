@@ -53,6 +53,30 @@ typedef struct {
     int remaining_sec;
 } kitchen_timer_view_t;
 
+/* Commands HA has not confirmed yet (F5). Each command sets its bits and
+ * keeps the values it sent; the pull adopts a field only while its bit is
+ * clear. A bit clears when HA reports the sent value (RGB within 8 per
+ * channel, Kelvin within 100) or when the window runs out. */
+#define PEND_POWER (1u << 0)
+#define PEND_BRI (1u << 1)
+#define PEND_TEMP (1u << 2)
+#define PEND_RGB (1u << 3)
+#define PEND_EFFECT (1u << 4)
+#define PEND_SCRIPT (1u << 5)
+
+typedef struct {
+    uint8_t mask;
+    bool on;
+    bool script;
+    uint8_t script_mode;
+    uint8_t rgb[3];
+    int brightness;
+    int kelvin;
+    uint32_t sent_ms;  /* last command that set a bit */
+    uint32_t until_ms; /* every bit clears at this time */
+    char effect[HA_EFFECT_NAME_MAX];
+} pend_t;
+
 /* Logic state of one room light. Widget handles live in the home tile and
  * room screen handle groups (section 8.2), never here. */
 typedef struct {
@@ -64,6 +88,9 @@ typedef struct {
     bool on;
     int brightness;
     uint32_t color_modes;
+    /* HA's color_mode now (one HA_COLOR_MODE_* bit, 0 unknown); set
+     * optimistically by White/Color commands. */
+    uint32_t color_mode;
     uint16_t min_color_temp_k;
     uint16_t max_color_temp_k;
     int color_temp_k;
@@ -77,10 +104,14 @@ typedef struct {
     ha_script_mode_t script_mode;
     bool remote_valid;
     bool remote_on;
+    /* pend.mask != 0: what the views show as "Sending...". */
     bool pending;
-    uint32_t pending_until_ms;
+    pend_t pend;
     uint32_t last_realtime_send_ms;
     bool applying;
+    /* Last ha_light_state_t.external_off_seq seen (F3). */
+    uint16_t off_seq;
+    bool off_seq_valid;
     /* A finger is on a v3 slider of this light (brightness, Kelvin or hue;
      * set on PRESSED, cleared on RELEASED/PRESS_LOST); light_pull() then
      * ignores HA echoes. */
@@ -109,14 +140,15 @@ typedef struct {
     bool on;
     int brightness; /* 0..255 */
     uint32_t color_modes;
+    uint32_t color_mode; /* as light_ui_t.color_mode */
     uint16_t min_color_temp_k;
     uint16_t max_color_temp_k;
     int color_temp_k;
     int hue; /* 0..359, derived from rgb when HA state is adopted */
     int sat;
     uint8_t rgb[3];
-    bool pending;
-    uint32_t pending_until_ms;
+    bool pending; /* pend.mask != 0 */
+    pend_t pend;  /* PEND_POWER/BRI/TEMP/RGB only */
     uint32_t last_send_ms;
     /* A finger is on a slider of this bulb; HA echoes are not adopted. */
     bool dragging;
@@ -158,15 +190,18 @@ bool light_supports_temp(const light_ui_t *light);
 bool light_bulb_effect_active(const light_ui_t *light);
 /* Re-render every view of this light (home tile, room screen if open). */
 void light_refresh(light_ui_t *light);
-/* Power toggle; turning off stops local FX, turning on from below 5 %
- * restores 60 %. Queues the HA command and opens the pending window. */
+/* Power toggle; turning off stops local FX and the HA script, turning on
+ * from below 5 % restores 60 %. Queues the HA command and opens the pending
+ * window (PEND_POWER, plus PEND_BRI when on). */
 void light_toggle_power(light_ui_t *light);
 /* v3 brightness slider: 0 = off, 1..100 = on at max(1, pct * 255 / 100).
- * commit = false sends at most every REALTIME_SLIDER_INTERVAL_MS; commit =
- * true (release) always sends and opens the pending window. */
+ * commit = false sends at most every REALTIME_SLIDER_INTERVAL_MS and keeps
+ * a 2.5 s pending window (F4); commit = true (release) always sends and
+ * opens the 5 s window. Brightness never stops a running FX. */
 void light_set_brightness_pct(light_ui_t *light, int pct, bool commit);
 /* White at this Kelvin / color at this hue (saturation 100). Same realtime
- * rule as brightness; both stop a local FX. */
+ * rule as brightness; both stop a local FX and a running HA script on the
+ * first event (F6). */
 void light_set_kelvin(light_ui_t *light, int kelvin, bool commit);
 void light_set_hue(light_ui_t *light, int hue, bool commit);
 

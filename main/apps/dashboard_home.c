@@ -545,7 +545,8 @@ static void tile_view_build(const light_ui_t *light, bool online,
     memset(v, 0, sizeof(*v));
     v->online = online;
     v->on = light->on;
-    v->pending = light->pending;
+    /* A drag send is pending too (F4); "Sending..." shows after release. */
+    v->pending = light->pending && !light->dragging;
     v->dragging = light->dragging;
     if (light->on) {
         int pct = (light->brightness * 100 + 127) / 255;
@@ -906,7 +907,7 @@ static void scenes_build(lv_obj_t *root)
 static void offline_retry(void)
 {
     toast_show("Reconnecting...");
-    /* MERGE: ha_client_retry_now(); */
+    ha_client_retry_now();
 }
 
 static void offline_retry_cb(lv_event_t *e)

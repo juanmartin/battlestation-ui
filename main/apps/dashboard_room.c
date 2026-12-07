@@ -3,7 +3,8 @@
  * group view (brightness column, Light panel, Effects panel; 6.2, 6.4, 6.5)
  * or, for Quincho and Living, the Bulbs view (member bulb tiles and a Light
  * panel for the selected bulb; 6.3). The Group/Bulbs segment switches the
- * two modes by showing and hiding widgets built once.
+ * two modes by showing and hiding widgets; the Bulbs view is built on the
+ * first Bulbs tap of each open, which keeps opening a room quick.
  *
  * The navigation code in dashboard.c creates the full-screen container and
  * calls room_build(); every handle lives in s_room and is cleared with one
@@ -22,7 +23,11 @@
 #include <string.h>
 
 #include "bsp/esp-bsp.h"
+#include "esp_log.h"
+#include "esp_timer.h"
 #include "ui_theme.h"
+
+static const char *TAG = "room";
 
 /* U+2022 and U+00B0, the only non-ASCII glyphs in the v3 fonts. */
 #define BULLET " \xE2\x80\xA2 "
@@ -106,6 +111,7 @@ typedef struct {
 
 /* What a Light panel shows for its target (group light or selected bulb). */
 typedef struct {
+    bool available;
     bool rgb_ok;
     bool temp_ok;
     bool dragging;
@@ -140,6 +146,7 @@ typedef struct {
     lv_obj_t *hue_value;
     lv_obj_t *hue_slider;
     lv_obj_t *note;
+    lv_obj_t *blocker; /* bulb panel: covers it while the bulb is unavailable */
     lp_view_t view;
     bool view_valid;
     uint32_t last_render_ms;
@@ -153,6 +160,7 @@ typedef struct {
     bool dragging;
     bool selected;
     bool white;
+    bool plain; /* brightness only: no Kelvin, no colour */
     uint8_t pct;
     uint16_t kelvin; /* rounded to 100 */
     uint16_t hue;
@@ -467,8 +475,8 @@ static const char *kelvin_name(int kelvin)
     return kelvin < 3300 ? "Warm" : kelvin < 5000 ? "Neutral" : "Daylight";
 }
 
-/* A colour that may be a white. ha_client does not expose HA's color_mode,
- * and HA's rgb_color for a very warm white is strongly saturated (Tanner
+/* A colour that may be a white, for when HA's color_mode is unknown. HA's
+ * rgb_color for a very warm white is strongly saturated (Tanner
  * Helland's curve, which HA uses: 2200 K -> sat ~85 %, 2000 K -> ~94 %), so
  * a plain saturation threshold opens those whites on the Color tab. In the
  * warm-white hue band (15..45 deg) only a near-full saturation (>= 97 %,
@@ -479,11 +487,23 @@ static bool looks_white(int hue, int sat)
     return sat < 80 || (hue >= 15 && hue <= 45 && sat < 97);
 }
 
-/* White whenever Kelvin is supported, unless the colour is clearly not a
- * white; Color for RGB-only lights. */
-static uint8_t pick_tab(bool rgb_ok, bool temp_ok, int hue, int sat)
+/* HA's color_mode decides: color_temp -> White; hs, rgb, rgbw, rgbww or xy
+ * -> Color. Unknown or other modes fall back to looks_white(). RGB-only
+ * lights always get Color, Kelvin-only lights White. */
+static uint8_t pick_tab(bool rgb_ok, bool temp_ok, uint32_t mode, int hue,
+                        int sat)
 {
-    if (rgb_ok && (!temp_ok || !looks_white(hue, sat))) {
+    bool color;
+    if (mode == HA_COLOR_MODE_COLOR_TEMP) {
+        color = false;
+    } else if ((mode & (HA_COLOR_MODE_HS | HA_COLOR_MODE_RGB |
+                        HA_COLOR_MODE_RGBW | HA_COLOR_MODE_RGBWW |
+                        HA_COLOR_MODE_XY)) != 0) {
+        color = true;
+    } else {
+        color = !looks_white(hue, sat);
+    }
+    if (rgb_ok && (!temp_ok || color)) {
         return TAB_COLOR;
     }
     return temp_ok ? TAB_WHITE : TAB_NONE;
@@ -506,10 +526,12 @@ static sublight_t *selected_bulb(void)
 /* ------------------------------------------------------------------------- */
 
 typedef struct {
+    bool available; /* false: the selected bulb is unavailable */
     bool rgb_ok;
     bool temp_ok;
     bool dragging;
     bool local_fx;
+    uint32_t color_mode;
     int kelvin;
     int kmin;
     int kmax;
@@ -531,9 +553,11 @@ static bool lp_target(const lp_ui_t *lp, lp_target_t *t)
         if (sub == NULL) {
             return false;
         }
+        t->available = sub->available;
         t->rgb_ok = sublight_supports_rgb(sub);
         t->temp_ok = sublight_supports_temp(sub);
         t->dragging = sub->dragging;
+        t->color_mode = sub->color_mode;
         kelvin_range(sub->min_color_temp_k, sub->max_color_temp_k, &t->kmin,
                      &t->kmax);
         t->kelvin = sub->color_temp_k;
@@ -545,10 +569,12 @@ static bool lp_target(const lp_ui_t *lp, lp_target_t *t)
     if (light == NULL) {
         return false;
     }
+    t->available = true; /* the room blocker covers an offline HA */
     t->rgb_ok = light_supports_rgb(light);
     t->temp_ok = light_supports_temp(light);
     t->dragging = light->dragging;
     t->local_fx = light->local_fx != LOCAL_FX_NONE;
+    t->color_mode = light->color_mode;
     kelvin_range(light->min_color_temp_k, light->max_color_temp_k, &t->kmin,
                  &t->kmax);
     t->kelvin = light->color_temp_k;
@@ -646,12 +672,17 @@ static void back_cb(lv_event_t *e)
     detail_request_close();
 }
 
+static void bulbs_view_ensure(void);
+
 static void mode_cb(lv_event_t *e)
 {
     const int mode = (int)(intptr_t)lv_event_get_user_data(e);
     if (s_room.root == NULL || mode == s_room.mode ||
         (mode == MODE_BULBS && s_room.bulb_count == 0)) {
         return;
+    }
+    if (mode == MODE_BULBS) {
+        bulbs_view_ensure();
     }
     s_room.mode = mode;
     mode_apply();
@@ -888,14 +919,17 @@ static void bulb_select_cb(lv_event_t *e)
 {
     const int sub_index = (int)(intptr_t)lv_event_get_user_data(e);
     sublight_t *sub = dash_sublight(sub_index);
-    if (s_room.root == NULL || sub == NULL || sub_index == s_room.bulb_sel) {
+    /* An unavailable bulb cannot be selected (its header is not clickable
+     * either; this covers a tap that raced the render). */
+    if (s_room.root == NULL || sub == NULL || sub_index == s_room.bulb_sel ||
+        !sub->available) {
         return;
     }
     const int old = s_room.bulb_sel;
     s_room.bulb_sel = sub_index;
-    s_room.lp_bulb.tab = pick_tab(sublight_supports_rgb(sub),
-                                  sublight_supports_temp(sub), sub->hue,
-                                  sub->sat);
+    s_room.lp_bulb.tab =
+        pick_tab(sublight_supports_rgb(sub), sublight_supports_temp(sub),
+                 sub->color_mode, sub->hue, sub->sat);
     room_render_bulb(old);
     room_render_bulb(sub_index);
 }
@@ -1178,6 +1212,19 @@ static void lp_build(lp_ui_t *lp, lv_obj_t *root, int x, int outer_w,
                          0, 0);
     wrap_label(lp->note, w);
     lv_obj_align(lp->note, LV_ALIGN_BOTTOM_LEFT, 0, 0);
+
+    if (bulb) {
+        /* Covers the whole panel (padding included) and swallows touches
+         * while the selected bulb is unavailable; a plain 50 % fill, no
+         * opacity layer. */
+        lp->blocker =
+            ui3_plain(lp->panel, -LP_PAD, -LP_PAD, outer_w - 2, BODY_H - 2);
+        lv_obj_add_flag(lp->blocker, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_set_style_radius(lp->blocker, 24, 0);
+        lv_obj_set_style_bg_color(lp->blocker, lv_color_hex(UI3_BG), 0);
+        lv_obj_set_style_bg_opa(lp->blocker, LV_OPA_50, 0);
+        lv_obj_add_flag(lp->blocker, LV_OBJ_FLAG_HIDDEN);
+    }
 }
 
 static lv_obj_t *option_box(lv_obj_t *panel)
@@ -1399,11 +1446,23 @@ static void bulbs_build(lv_obj_t *root)
     }
 }
 
+/* Objects in a tree, for the build-time log line. */
+static uint32_t obj_count(lv_obj_t *obj)
+{
+    uint32_t n = 1;
+    const uint32_t children = lv_obj_get_child_count(obj);
+    for (uint32_t i = 0; i < children; i++) {
+        n += obj_count(lv_obj_get_child(obj, (int32_t)i));
+    }
+    return n;
+}
+
 void room_build(lv_obj_t *root, int index)
 {
     if (root == NULL || index < 0 || index >= HA_LIGHT_COUNT) {
         return;
     }
+    const int64_t t0 = esp_timer_get_time();
     ui_theme_v3_init();
     styles_init();
     memset(&s_room, 0, sizeof(s_room));
@@ -1416,20 +1475,13 @@ void room_build(lv_obj_t *root, int index)
     const light_ui_t *light = dash_light(index);
     s_room.lp_group.tab =
         pick_tab(light_supports_rgb(light), light_supports_temp(light),
-                 light->hue, light->sat);
+                 light->color_mode, light->hue, light->sat);
 
     header_build(root, index);
     brightness_build(root);
     lp_build(&s_room.lp_group, root, LP_GROUP_X, LP_GROUP_W, false, index);
     effects_panel_build(root, index);
-    if (s_room.bulb_count > 0) {
-        const sublight_t *sub = dash_sublight(s_room.bulb_sel);
-        s_room.lp_bulb.tab =
-            pick_tab(sublight_supports_rgb(sub), sublight_supports_temp(sub),
-                     sub->hue, sub->sat);
-        bulbs_build(root);
-        lp_build(&s_room.lp_bulb, root, LP_BULB_X, LP_BULB_W, true, index);
-    }
+    /* The Bulbs view waits for the first Bulbs tap (bulbs_view_ensure). */
 
     /* Offline: dims the body and swallows its touches; Back still works. */
     s_room.blocker = ui3_plain(root, 0, 80, BSP_LCD_H_RES, 520);
@@ -1441,9 +1493,44 @@ void room_build(lv_obj_t *root, int index)
     s_room.root = root;
     mode_apply();
     room_render(index);
+    ESP_LOGI(TAG, "room %d built in %d ms (%u objects)", index,
+             (int)((esp_timer_get_time() - t0 + 500) / 1000),
+             (unsigned)obj_count(root));
+}
+
+/* The Bulbs view (6.3), built once per open on the first Bulbs tap; later
+ * taps only show it again. */
+static void bulbs_view_ensure(void)
+{
+    if (s_room.root == NULL || s_room.bulb_count == 0 ||
+        s_room.bulbs != NULL) {
+        return;
+    }
+    const int64_t t0 = esp_timer_get_time();
+
+    /* Start on the first bulb that can be edited. */
+    for (int i = 0; i < s_room.bulb_count; i++) {
+        const sublight_t *sub = dash_sublight(s_room.bulb_first + i);
+        if (sub != NULL && sub->available) {
+            s_room.bulb_sel = s_room.bulb_first + i;
+            break;
+        }
+    }
+    const sublight_t *sub = dash_sublight(s_room.bulb_sel);
+    s_room.lp_bulb.tab =
+        pick_tab(sublight_supports_rgb(sub), sublight_supports_temp(sub),
+                 sub->color_mode, sub->hue, sub->sat);
+    bulbs_build(s_room.root);
+    lp_build(&s_room.lp_bulb, s_room.root, LP_BULB_X, LP_BULB_W, true,
+             s_room.index);
+    /* The offline blocker stays above everything in the body. */
+    lv_obj_move_foreground(s_room.blocker);
     for (int i = 0; i < s_room.bulb_count; i++) {
         room_render_bulb(s_room.bulb_first + i);
     }
+    ESP_LOGI(TAG, "room %d bulbs view built in %d ms (%u objects)",
+             s_room.index, (int)((esp_timer_get_time() - t0 + 500) / 1000),
+             (unsigned)obj_count(s_room.root));
 }
 
 void room_reset(void)
@@ -1526,11 +1613,12 @@ static void lp_render(lp_ui_t *lp)
     /* Capabilities can arrive after the screen opened: keep a usable tab. */
     if ((lp->tab == TAB_WHITE && !t.temp_ok) ||
         (lp->tab == TAB_COLOR && !t.rgb_ok) || lp->tab == TAB_NONE) {
-        lp->tab = pick_tab(t.rgb_ok, t.temp_ok, t.hue, t.sat);
+        lp->tab = pick_tab(t.rgb_ok, t.temp_ok, t.color_mode, t.hue, t.sat);
     }
 
     lp_view_t v;
     memset(&v, 0, sizeof(v));
+    v.available = t.available;
     v.rgb_ok = t.rgb_ok;
     v.temp_ok = t.temp_ok;
     v.dragging = t.dragging;
@@ -1562,13 +1650,20 @@ static void lp_render(lp_ui_t *lp)
     lp->view_valid = true;
     lp->last_render_ms = now;
 
-    if (lp->bulb && (first || old.target != v.target)) {
+    if (lp->bulb && (first || old.target != v.target ||
+                     old.available != v.available)) {
         const char *name = dash_sublight_name(v.target);
         char note[64];
-        snprintf(note, sizeof(note), "Only %s. Effects run on the whole group.",
-                 name);
+        if (v.available) {
+            snprintf(note, sizeof(note),
+                     "Only %s. Effects run on the whole group.", name);
+        } else {
+            snprintf(note, sizeof(note), "%s is unavailable.", name);
+        }
         label_set_if_changed(lp->title, name);
         label_set_if_changed(lp->note, note);
+        /* (c) Like the bulb tile: no input while the bulb is unavailable. */
+        ui3_show(lp->blocker, !v.available);
     }
 
     if (first || old.rgb_ok != v.rgb_ok || old.temp_ok != v.temp_ok ||
@@ -1598,7 +1693,9 @@ static void view_build(const light_ui_t *light, room_view_t *v)
     memset(v, 0, sizeof(*v));
     v->online = ha_client_state() != HA_OFFLINE;
     v->on = light->on;
-    v->pending = light->pending;
+    /* A drag send is pending too (F4), but "Sending..." only shows once
+     * the finger is up. */
+    v->pending = light->pending && !light->dragging;
     v->dragging = light->dragging;
     v->rgb_ok = light_supports_rgb(light);
     v->script_ok = light->script_available;
@@ -1860,7 +1957,7 @@ static void bulb_view_build(const sublight_t *sub, bool selected,
     memset(v, 0, sizeof(*v));
     v->online = ha_client_state() != HA_OFFLINE && sub->available;
     v->on = sub->on;
-    v->pending = sub->pending;
+    v->pending = sub->pending && !sub->dragging;
     v->dragging = sub->dragging;
     v->selected = selected;
     if (sub->on) {
@@ -1868,13 +1965,16 @@ static void bulb_view_build(const sublight_t *sub, bool selected,
     }
     const bool rgb_ok = sublight_supports_rgb(sub);
     const bool temp_ok = sublight_supports_temp(sub);
-    v->white = temp_ok && (!rgb_ok || looks_white(sub->hue, sub->sat));
+    v->white = pick_tab(rgb_ok, temp_ok, sub->color_mode, sub->hue,
+                        sub->sat) == TAB_WHITE;
+    v->plain = !rgb_ok && !temp_ok;
     v->kelvin = (uint16_t)round100(sub->color_temp_k);
     v->hue = (uint16_t)clampi(sub->hue, 0, 359);
 
-    /* As light_active_rgb(): an unset RGB shows the Kelvin's colour. */
+    /* As light_active_rgb(): a white or an unset RGB shows the Kelvin's
+     * colour. */
     uint8_t rgb[3];
-    if (sub->rgb[0] > 8 || sub->rgb[1] > 8 || sub->rgb[2] > 8) {
+    if (!v->white && (sub->rgb[0] > 8 || sub->rgb[1] > 8 || sub->rgb[2] > 8)) {
         memcpy(rgb, sub->rgb, sizeof(rgb));
     } else {
         ui_theme_kelvin_to_rgb(sub->color_temp_k, rgb);
@@ -1916,6 +2016,7 @@ static void bulb_tile_render(int i)
         ui3_set_opa(t->percent, opa);
         ui3_set_clickable(t->slider, v.online);
         ui3_set_clickable(t->power, v.online);
+        ui3_set_clickable(t->header, v.online);
     }
 
     const int h = v.on ? v.pct * (BODY_H - 2) / 100 : 0;
@@ -1949,6 +2050,8 @@ static void bulb_tile_render(int i)
         snprintf(text, sizeof(text), "Sending...");
     } else if (!v.on) {
         snprintf(text, sizeof(text), "Off");
+    } else if (v.plain) {
+        snprintf(text, sizeof(text), "On");
     } else if (v.white) {
         snprintf(text, sizeof(text), "%s white", kelvin_name(v.kelvin));
     } else {
