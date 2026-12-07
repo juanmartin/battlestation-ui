@@ -7,6 +7,7 @@
 #include <time.h>
 
 #include "cJSON.h"
+#include "esp_heap_caps.h"
 #include "esp_http_client.h"
 #include "esp_log.h"
 #include "esp_timer.h"
@@ -14,16 +15,17 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
 #include "freertos/task.h"
+#include "ha_ws_reasm.h"
 #include "sdkconfig.h"
 #include "settings.h"
 #include "wifi_probe.h"
 
 static const char *TAG = "ha_client";
 
-/* HA frames are small (a state_changed event is typically < 1.5 KB). Keep one
- * static reassembly buffer for fragmented text frames; the WS client task is
- * the only writer. */
-#define HA_WS_RX_CAP 4096
+/* WebSocket messages are reassembled into one PSRAM buffer allocated at
+ * start; the WS client task is the only writer. A light-group state_changed
+ * event carries old and new state (~2 KB); larger messages are dropped. */
+#define HA_WS_RX_CAP 16384
 /* Weather forecast responses (6 hourly + 7 daily slots) are ~4-6 KB. */
 #define HA_REST_RX_CAP 16384
 #define HA_REST_HTTP_BUF_SIZE 4096
@@ -112,9 +114,15 @@ static esp_websocket_client_handle_t s_ws;
 static QueueHandle_t s_cmd_queue;
 
 /* WebSocket reassembly state; only the WS client task touches it. */
-static char s_ws_rx[HA_WS_RX_CAP + 1];
-static size_t s_ws_rx_len;
-static bool s_ws_rx_overflow;
+static char *s_ws_rx_buf;
+static ws_reasm_t s_ws_reasm;
+
+/* Entity ids a state_changed event must mention to be parsed: 4 lights,
+ * 6 sublights, weather and the 4 per-light scripts. Built once at start. */
+#define HA_WS_ENTITY_MAX (HA_LIGHT_COUNT + HA_SUBLIGHT_COUNT + 1 + HA_LIGHT_COUNT)
+static const char *s_ws_entities[HA_WS_ENTITY_MAX];
+static int s_ws_entity_count;
+static char s_script_entities[HA_LIGHT_COUNT][SETTINGS_ENTITY_MAX];
 
 /* REST response buffer; only the HA worker task touches it. */
 static char s_rest_rx[HA_REST_RX_CAP + 1];
@@ -1724,8 +1732,65 @@ static void ws_handle_event(const cJSON *root)
     }
 }
 
+/* True when text contains entity as a complete JSON string ("light.a" must
+ * not match inside "light.a_2"). */
+static bool text_has_entity(const char *text, const char *entity)
+{
+    const size_t n = strlen(entity);
+    if (n == 0) {
+        return false;
+    }
+    for (const char *p = strstr(text, entity); p != NULL;
+         p = strstr(p + 1, entity)) {
+        if (p > text && p[-1] == '"' && p[n] == '"') {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void build_ws_entity_filter(void)
+{
+    s_ws_entity_count = 0;
+    for (int i = 0; i < HA_LIGHT_COUNT; i++) {
+        if (entity_configured(s_light_entities[i])) {
+            s_ws_entities[s_ws_entity_count++] = s_light_entities[i];
+        }
+    }
+    for (int i = 0; i < HA_SUBLIGHT_COUNT; i++) {
+        s_ws_entities[s_ws_entity_count++] = k_sublight_entities[i];
+    }
+    if (entity_configured(s_weather_entity)) {
+        s_ws_entities[s_ws_entity_count++] = s_weather_entity;
+    }
+    for (int i = 0; i < HA_LIGHT_COUNT; i++) {
+        if (ha_client_script_entity(i, s_script_entities[i],
+                                    sizeof(s_script_entities[i]))) {
+            s_ws_entities[s_ws_entity_count++] = s_script_entities[i];
+        }
+    }
+}
+
+/* The subscription delivers state_changed for every HA entity. Skip the
+ * cJSON parse unless the raw text names one of ours. */
+static bool ws_event_is_ours(const char *text)
+{
+    for (int i = 0; i < s_ws_entity_count; i++) {
+        if (text_has_entity(text, s_ws_entities[i])) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static void ws_handle_text(const char *text)
 {
+    /* Only state_changed events are filtered; auth_*, result and pong
+     * messages never contain this token and are parsed as before. */
+    if (strstr(text, "\"state_changed\"") != NULL && !ws_event_is_ours(text)) {
+        return;
+    }
+
     cJSON *root = cJSON_Parse(text);
     if (root == NULL) {
         ESP_LOGW(TAG, "WebSocket JSON parse failed");
@@ -1764,32 +1829,16 @@ static void ws_handle_frame(const esp_websocket_event_data_t *data)
         return;
     }
 
-    if (data->op_code == 0x01 && data->payload_offset == 0) {
-        s_ws_rx_len = 0;
-        s_ws_rx_overflow = false;
-    } else if (data->op_code != 0x00 && data->op_code != 0x01) {
-        /* Control frames may interleave with a fragmented text message. */
-        return;
-    }
-
-    if (data->data_len > 0) {
-        if (s_ws_rx_len + (size_t)data->data_len > HA_WS_RX_CAP) {
-            s_ws_rx_overflow = true;
-        } else {
-            memcpy(s_ws_rx + s_ws_rx_len, data->data_ptr, (size_t)data->data_len);
-            s_ws_rx_len += (size_t)data->data_len;
+    const ws_reasm_result_t result =
+        ws_reasm_feed(&s_ws_reasm, data->op_code, data->fin, data->payload_len,
+                      data->payload_offset, data->data_ptr, data->data_len);
+    if (result == WS_REASM_COMPLETE) {
+        if (s_ws_reasm.len > 0) {
+            ws_handle_text(s_ws_reasm.buf);
         }
-    }
-
-    if (data->fin) {
-        if (s_ws_rx_overflow) {
-            ESP_LOGW(TAG, "WebSocket message exceeds %d bytes; dropped", HA_WS_RX_CAP);
-        } else if (s_ws_rx_len > 0) {
-            s_ws_rx[s_ws_rx_len] = '\0';
-            ws_handle_text(s_ws_rx);
-        }
-        s_ws_rx_len = 0;
-        s_ws_rx_overflow = false;
+    } else if (result == WS_REASM_DROPPED) {
+        ESP_LOGW(TAG, "WebSocket message of %u bytes exceeds %d; dropped",
+                 (unsigned)s_ws_reasm.total, HA_WS_RX_CAP);
     }
 }
 
@@ -1801,8 +1850,7 @@ static void ws_event_handler(void *arg, esp_event_base_t base, int32_t event_id,
 
     switch (event_id) {
     case WEBSOCKET_EVENT_CONNECTED:
-        s_ws_rx_len = 0;
-        s_ws_rx_overflow = false;
+        ws_reasm_reset(&s_ws_reasm);
         if (!s_auth_failed) {
             set_state(HA_CONNECTING);
         }
@@ -1810,16 +1858,14 @@ static void ws_event_handler(void *arg, esp_event_base_t base, int32_t event_id,
         break;
     case WEBSOCKET_EVENT_DISCONNECTED:
     case WEBSOCKET_EVENT_CLOSED:
-        s_ws_rx_len = 0;
-        s_ws_rx_overflow = false;
+        ws_reasm_reset(&s_ws_reasm);
         if (!s_auth_failed) {
             set_state(HA_CONNECTING);
             ESP_LOGW(TAG, "WebSocket disconnected");
         }
         break;
     case WEBSOCKET_EVENT_ERROR:
-        s_ws_rx_len = 0;
-        s_ws_rx_overflow = false;
+        ws_reasm_reset(&s_ws_reasm);
         if (!s_auth_failed) {
             set_state(HA_CONNECTING);
             ESP_LOGW(TAG, "WebSocket error");
@@ -1867,6 +1913,17 @@ static bool start_transport(void)
         .task_stack = 6144,
         .task_name = "ha_ws",
     };
+
+    /* PSRAM only: falling back to 16 KB of internal RAM would recreate the
+     * pressure this buffer moved out of .bss to relieve. */
+    s_ws_rx_buf = heap_caps_malloc(HA_WS_RX_CAP + 1,
+                                   MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (s_ws_rx_buf == NULL) {
+        ESP_LOGE(TAG, "WebSocket buffer allocation failed; REST polling only");
+        return true;
+    }
+    ws_reasm_init(&s_ws_reasm, s_ws_rx_buf, HA_WS_RX_CAP);
+    build_ws_entity_filter();
 
     s_ws = esp_websocket_client_init(&ws_config);
     if (s_ws == NULL) {

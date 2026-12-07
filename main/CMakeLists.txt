@@ -7,6 +7,7 @@ set(main_srcs
     "services/audio_analysis.c"
     "services/time_service.c"
     "services/ha_client.c"
+    "services/ha_ws_reasm.c"
     "services/tuner_service.c"
     "services/settings.c"
     "services/temperature_service.c"

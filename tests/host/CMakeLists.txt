@@ -9,6 +9,7 @@ set(CMAKE_C_EXTENSIONS OFF)
 add_compile_options(-Wall -Wextra -Werror)
 
 set(ENGINE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../main/engine")
+set(SERVICES_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../main/services")
 
 add_executable(test_fft
     test_fft.c
@@ -70,6 +71,12 @@ add_executable(test_settings
 target_include_directories(test_settings PRIVATE "${ENGINE_DIR}")
 target_link_libraries(test_settings PRIVATE m)
 
+add_executable(test_ws_reasm
+    test_ws_reasm.c
+    "${SERVICES_DIR}/ha_ws_reasm.c"
+)
+target_include_directories(test_ws_reasm PRIVATE "${SERVICES_DIR}")
+
 enable_testing()
 
 add_test(NAME fft_spectrum COMMAND test_fft)
@@ -80,3 +87,4 @@ add_test(NAME tuner COMMAND test_tuner)
 add_test(NAME tone COMMAND test_tone)
 add_test(NAME metronome COMMAND test_metronome)
 add_test(NAME settings COMMAND test_settings)
+add_test(NAME ws_reasm COMMAND test_ws_reasm)
