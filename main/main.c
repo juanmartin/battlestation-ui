@@ -25,6 +25,9 @@
 #if CONFIG_APP_HA_TEST
 #include "ha_client_selftest.h"
 #endif
+#ifdef ORGANISM_BENCH
+#include "bench.h"
+#endif
 
 static const char *TAG = "battlestation";
 
@@ -200,6 +203,10 @@ void app_main(void)
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "diagnostic task start failed: %s", esp_err_to_name(err));
     }
+
+#ifdef ORGANISM_BENCH
+    bench_start(disp);
+#endif
 
     ESP_LOGI(TAG, "bring-up ready: launcher + display + touch + LVGL + ES7210 + hosted Wi-Fi");
     ESP_LOGI(TAG, "internal heap=%u  PSRAM free=%u",

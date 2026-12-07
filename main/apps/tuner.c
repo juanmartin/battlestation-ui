@@ -12,6 +12,10 @@
 #include "tuner_service.h"
 #include "ui_theme.h"
 
+#ifdef ORGANISM_BENCH
+#include "bench.h"
+#endif
+
 static const char *TAG = "tuner";
 
 #define COLOR_BG 0x0B0F14
@@ -1522,6 +1526,29 @@ void tuner_unmount(void)
     memset(&s_ui, 0, sizeof(s_ui));
     ESP_LOGI(TAG, "unmounted");
 }
+
+#ifdef ORGANISM_BENCH
+/* Bench build only: widgets the bench drives with synthetic LVGL events
+ * (call with the display lock held; NULL when the app is not mounted). */
+lv_obj_t *tuner_bench_obj(tuner_bench_obj_t which)
+{
+    if (s_ui.root == NULL) {
+        return NULL;
+    }
+    switch (which) {
+    case TUNER_BENCH_TAB_TUNER:
+        return s_ui.tabs[TAB_TUNER].btn;
+    case TUNER_BENCH_TAB_TONE:
+        return s_ui.tabs[TAB_TONE].btn;
+    case TUNER_BENCH_TONE_PLAY:
+        return s_ui.tone_play.btn;
+    case TUNER_BENCH_TONE_FREQ:
+        return s_ui.tone_freq_slider;
+    default:
+        return NULL;
+    }
+}
+#endif
 
 const app_desc_t tuner_app = {
     .id = "tuner",

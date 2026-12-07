@@ -22,6 +22,11 @@
 #include "settings.h"
 #include "ui_theme.h"
 
+#ifdef ORGANISM_BENCH
+#include "bench.h"
+#include "organism_prof.h"
+#endif
+
 static const char *TAG = "organism";
 
 #define ORGANISM_WIDTH 1024
@@ -145,6 +150,124 @@ static const char *const s_visual_names[ORGANISM_VISUAL_COUNT] = {
     "DRIFT", "INK", "RIPPLE", "AURORA", "BLOOM", "SPECTRA",
     "OSCILLO", "SPECTRO", "3D SPEC", "VECTOR", "CYMATIC",
 };
+
+#ifdef ORGANISM_BENCH
+/* Bench build only: synthetic audio/touch input and per-phase timing. The
+ * stats are written by the engine task and taken by the bench task. */
+static portMUX_TYPE s_bench_lock = portMUX_INITIALIZER_UNLOCKED;
+static organism_bench_stats_t s_bench_stats;
+static volatile bool s_bench_audio;
+static volatile bool s_bench_touch;
+static int64_t s_prof_us[ORGANISM_PROF_PHASES];
+
+int64_t organism_prof_now_us(void)
+{
+    return esp_timer_get_time();
+}
+
+void organism_prof_add(int phase, int64_t elapsed_us)
+{
+    if (phase >= 0 && phase < ORGANISM_PROF_PHASES) {
+        s_prof_us[phase] += elapsed_us;
+    }
+}
+
+/* sin(t * rate + offset) with the phase wrapped in double precision, so the
+ * cost and the values do not drift as the bench runs for minutes. */
+static float bench_osc(double t, double rate, float offset)
+{
+    return sinf((float)fmod(t * rate, 6.283185307179586) + offset);
+}
+
+/* Deterministic loud stimulus driven by elapsed time (in 33.3 ms units), so
+ * every frame rate sees the same signal per second. */
+static void bench_synthetic_audio(organism_audio_t *audio)
+{
+    const double t = (double)esp_timer_get_time() / 33333.333;
+    audio->bass = 0.55f + 0.35f * bench_osc(t, 0.13, 0.0f);
+    audio->mid = 0.50f + 0.30f * bench_osc(t, 0.071, 1.3f);
+    audio->treble = 0.45f + 0.30f * bench_osc(t, 0.17, 2.1f);
+    audio->level = 0.65f + 0.30f * bench_osc(t, 0.043, 0.0f);
+    for (int i = 0; i < ORGANISM_AUDIO_BANDS; i++) {
+        float wave = 0.55f + 0.40f * bench_osc(t, 0.031 + (double)i * 0.002, (float)i);
+        audio->bands[i] = (uint8_t)(wave * 255.0f);
+    }
+    const float peak = 20.0f + 50.0f * (0.5f + 0.5f * bench_osc(t, 0.02, 0.0f));
+    const float ripple = (float)fmod(t * 0.11, 6.283185307179586);
+    for (int i = 0; i < ORGANISM_SPECTRUM_BINS; i++) {
+        float d = ((float)i - peak) / 18.0f;
+        float shape = 0.35f + 0.6f * expf(-d * d) +
+                      0.15f * sinf(ripple + (float)i * 0.7f);
+        if (shape < 0.0f) {
+            shape = 0.0f;
+        } else if (shape > 1.0f) {
+            shape = 1.0f;
+        }
+        audio->spectrum[i] = (uint8_t)(shape * 255.0f);
+    }
+    audio->wave_count = ORGANISM_WAVE_SAMPLES;
+    const float sweep = (float)fmod(t * 0.09, 6.283185307179586);
+    for (int i = 0; i < ORGANISM_WAVE_SAMPLES; i++) {
+        float x = (float)i / (float)ORGANISM_WAVE_SAMPLES;
+        audio->wave_l[i] = (int16_t)(18000.0f * sinf(sweep + x * 12.0f));
+        audio->wave_r[i] = (int16_t)(15000.0f * sinf(sweep + x * 12.0f + 0.65f));
+    }
+    audio->dominant_hz = 110.0f * exp2f(3.0f * (0.5f + 0.5f * bench_osc(t, 0.01, 0.0f)));
+}
+
+static void bench_synthetic_touch(organism_touch_t *touch)
+{
+    const float angle = (float)(esp_timer_get_time() % 4000000) *
+                        (6.2831853f / 4000000.0f);
+    touch->active = true;
+    touch->x = (int16_t)(ORGANISM_WIDTH / 2 + (int)(300.0f * cosf(angle)));
+    touch->y = (int16_t)(ORGANISM_HEIGHT / 2 + 40 + (int)(180.0f * sinf(angle)));
+}
+
+static void bench_record(int64_t period_us, int64_t audio_us, int64_t step_us,
+                         int64_t controls_us, int64_t flush_us, bool error)
+{
+    int64_t trail_us = s_prof_us[ORGANISM_PROF_TRAIL];
+    s_prof_us[ORGANISM_PROF_TRAIL] = 0;
+    portENTER_CRITICAL(&s_bench_lock);
+    organism_bench_stats_t *st = &s_bench_stats;
+    st->frames++;
+    st->errors += error ? 1u : 0u;
+    if (period_us > 0) {
+        st->period_us += (uint64_t)period_us;
+        st->periods++;
+        if ((uint32_t)period_us > st->period_max_us) {
+            st->period_max_us = (uint32_t)period_us;
+        }
+    }
+    st->audio_us += (uint64_t)audio_us;
+    st->step_us += (uint64_t)step_us;
+    if ((uint32_t)step_us > st->step_max_us) {
+        st->step_max_us = (uint32_t)step_us;
+    }
+    st->trail_us += (uint64_t)trail_us;
+    st->controls_us += (uint64_t)controls_us;
+    st->flush_us += (uint64_t)flush_us;
+    if ((uint32_t)flush_us > st->flush_max_us) {
+        st->flush_max_us = (uint32_t)flush_us;
+    }
+    portEXIT_CRITICAL(&s_bench_lock);
+}
+
+void organism_bench_take_stats(organism_bench_stats_t *out)
+{
+    portENTER_CRITICAL(&s_bench_lock);
+    *out = s_bench_stats;
+    memset(&s_bench_stats, 0, sizeof(s_bench_stats));
+    portEXIT_CRITICAL(&s_bench_lock);
+}
+
+void organism_bench_set_synthetic(bool audio, bool touch)
+{
+    s_bench_audio = audio;
+    s_bench_touch = touch;
+}
+#endif
 
 static const uint8_t s_font[26][HINT_GLYPH_H] = {
     { 0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11 }, /* A */
@@ -315,6 +438,20 @@ static void cycle_visual(int delta)
     portEXIT_CRITICAL(&s_touch_lock);
     select_visual(visual);
 }
+
+#ifdef ORGANISM_BENCH
+void organism_bench_select(int visual)
+{
+    if (visual >= 0 && visual < ORGANISM_VISUAL_COUNT) {
+        select_visual(visual);
+    }
+}
+
+const char *organism_bench_scene_name(int visual)
+{
+    return visual >= 0 && visual < ORGANISM_VISUAL_COUNT ? s_visual_names[visual] : "?";
+}
+#endif
 
 static int panel_slider_at(const lv_point_t *point)
 {
@@ -653,6 +790,9 @@ static void engine_task(void *arg)
     float last_level = 0.0f;
     organism_visual_t visual = ORGANISM_VISUAL_DRIFT;
     int64_t logged_us = esp_timer_get_time();
+#ifdef ORGANISM_BENCH
+    int64_t bench_prev_start_us = 0;
+#endif
 
     for (;;) {
         if (ulTaskNotifyTake(pdTRUE, 0) > 0) {
@@ -664,6 +804,12 @@ static void engine_task(void *arg)
             vTaskDelay(pdMS_TO_TICKS(100));
             continue;
         }
+#ifdef ORGANISM_BENCH
+        const int64_t bench_start_us = esp_timer_get_time();
+        const int64_t bench_period_us =
+            bench_prev_start_us != 0 ? bench_start_us - bench_prev_start_us : 0;
+        bench_prev_start_us = bench_start_us;
+#endif
 
         organism_audio_t audio = { 0 };
         audio_features_t features;
@@ -707,6 +853,11 @@ static void engine_task(void *arg)
             }
         }
         append_capture_audio(ctx.capture, &audio);
+#ifdef ORGANISM_BENCH
+        if (s_bench_audio) {
+            bench_synthetic_audio(&audio);
+        }
+#endif
         organism_engine_set_audio(ctx.engine, &audio);
         last_level = audio.level;
 
@@ -727,6 +878,11 @@ static void engine_task(void *arg)
         s_clear_history = false;
         saved_until = s_saved_until_ms;
         portEXIT_CRITICAL(&s_touch_lock);
+#ifdef ORGANISM_BENCH
+        if (s_bench_touch) {
+            bench_synthetic_touch(&touch);
+        }
+#endif
         if (requested_visual < ORGANISM_VISUAL_COUNT) {
             organism_engine_set_visual(ctx.engine,
                                        (organism_visual_t)requested_visual);
@@ -740,10 +896,17 @@ static void engine_task(void *arg)
         int64_t step_done_us = step_start_us;
         int64_t copy_done_us = step_start_us;
         int64_t flush_done_us = step_start_us;
+#ifdef ORGANISM_BENCH
+        int64_t bench_engine_done_us = step_start_us;
+        bool bench_error = false;
+#endif
 
         if (dst != NULL && dst != last) {
             organism_engine_step_into(ctx.engine, (uint16_t *)dst,
                                       clear_history ? NULL : last);
+#ifdef ORGANISM_BENCH
+            bench_engine_done_us = esp_timer_get_time();
+#endif
             if (!ctx.screensaver) {
                 bool saved =
                     saved_until > (uint32_t)(esp_timer_get_time() / 1000);
@@ -758,10 +921,22 @@ static void engine_task(void *arg)
                 last = (uint16_t *)dst;
             } else {
                 interval_errors++;
+#ifdef ORGANISM_BENCH
+                bench_error = true;
+#endif
             }
         } else {
             interval_errors++;
+#ifdef ORGANISM_BENCH
+            bench_error = true;
+#endif
         }
+#ifdef ORGANISM_BENCH
+        bench_record(bench_period_us, step_start_us - bench_start_us,
+                     bench_engine_done_us - step_start_us,
+                     step_done_us - bench_engine_done_us,
+                     flush_done_us - copy_done_us, bench_error);
+#endif
 
         step_sum += (uint64_t)(step_done_us - step_start_us);
         copy_sum += (uint64_t)(copy_done_us - step_done_us);

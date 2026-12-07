@@ -41,6 +41,12 @@ if(CONFIG_APP_HA_TEST)
     list(APPEND main_srcs "services/ha_client_selftest.c")
 endif()
 
+# Frame-rate bench image: `idf.py -D ORGANISM_BENCH=1 ...` (a CMake cache
+# variable, not Kconfig, so no sdkconfig change). Normal builds are unaffected.
+if(ORGANISM_BENCH)
+    list(APPEND main_srcs "bench.c")
+endif()
+
 idf_component_register(
     SRCS ${main_srcs}
     INCLUDE_DIRS "." "apps" "services" "engine"
@@ -48,3 +54,7 @@ idf_component_register(
     PRIV_REQUIRES esp_wifi esp_event esp_netif lwip nvs_flash esp_driver_tsens
                  esp_http_client json esp_websocket_client espcoredump
 )
+
+if(ORGANISM_BENCH)
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE ORGANISM_BENCH=1)
+endif()

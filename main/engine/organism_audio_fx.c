@@ -1,4 +1,5 @@
 #include "organism_audio_fx.h"
+#include "organism_prof.h"
 
 #include <math.h>
 #include <string.h>
@@ -171,8 +172,10 @@ static void draw_grid(const organism_audio_fx_t *fx, uint16_t *dst,
 static void begin_frame(const organism_audio_fx_t *fx, uint16_t *dst,
                         const uint16_t *src, int trail)
 {
+    ORGANISM_PROF_BEGIN(prof_start);
     if (src == NULL || trail <= 0) {
         memset(dst, 0, (size_t)fx->width * fx->height * sizeof(uint16_t));
+        ORGANISM_PROF_END(prof_start, ORGANISM_PROF_TRAIL);
         return;
     }
     int keep = trail;
@@ -184,6 +187,7 @@ static void begin_frame(const organism_audio_fx_t *fx, uint16_t *dst,
         dst[i] = (uint16_t)(((r * keep / 100) << 11) |
                             ((g * keep / 100) << 5) | (b * keep / 100));
     }
+    ORGANISM_PROF_END(prof_start, ORGANISM_PROF_TRAIL);
 }
 
 static void apply_trail(const organism_audio_fx_t *fx, uint16_t *dst,
@@ -192,6 +196,7 @@ static void apply_trail(const organism_audio_fx_t *fx, uint16_t *dst,
     if (src == NULL || trail <= 0) {
         return;
     }
+    ORGANISM_PROF_BEGIN(prof_start);
     int keep = trail;
     for (size_t i = 0; i < (size_t)fx->width * fx->height; i++) {
         uint16_t current = dst[i];
@@ -204,6 +209,7 @@ static void apply_trail(const organism_audio_fx_t *fx, uint16_t *dst,
                 (previous & 31) * keep / 100;
         dst[i] = (uint16_t)((r << 11) | (g << 5) | b);
     }
+    ORGANISM_PROF_END(prof_start, ORGANISM_PROF_TRAIL);
 }
 
 static int spectrum_value(const organism_audio_t *audio, int column)
@@ -344,7 +350,9 @@ static void render_spectrogram_3d(organism_audio_fx_t *fx,
     scroll_rows(fx, fx->spectrogram_3d, AFX_HISTORY_COLS, AFX_3D_ROWS,
                 advance, audio, touch);
 
+    ORGANISM_PROF_BEGIN(prof_clear);
     memset(dst, 0, (size_t)fx->width * fx->height * sizeof(uint16_t));
+    ORGANISM_PROF_END(prof_clear, ORGANISM_PROF_TRAIL);
     int horizon = fx->height * 24 / 100;
     for (int y = 0; y < horizon; y += AFX_BLOCK) {
         int shade = 3 + y * 10 / (horizon > 0 ? horizon : 1);

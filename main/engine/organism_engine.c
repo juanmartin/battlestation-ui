@@ -2,6 +2,7 @@
 
 #include "organism_fx.h"
 #include "organism_audio_fx.h"
+#include "organism_prof.h"
 
 #include <math.h>
 #include <string.h>
@@ -758,11 +759,13 @@ static void render_frame(organism_engine_t *engine, uint16_t *dst, const uint16_
         }
     }
 
+    ORGANISM_PROF_BEGIN(prof_fade);
     if (src != NULL) {
         fade_copy(src, dst, engine->pixel_count);
     } else {
         memset(dst, 0, engine->pixel_count * sizeof(uint16_t));
     }
+    ORGANISM_PROF_END(prof_fade, ORGANISM_PROF_TRAIL);
 
     if (touch_active) {
         draw_touch_glow(engine, dst, touch_x, touch_y);
