@@ -1,4 +1,5 @@
 #include "organism_fx.h"
+#include "organism_raster.h"
 
 #include <math.h>
 #include <stdlib.h>
@@ -45,6 +46,9 @@ struct organism_fx {
     int16_t bands[ORGANISM_AUDIO_BANDS];
     fx_blob_t blobs[FX_BLOBS];
     uint16_t palettes[ORGANISM_VISUAL_SPECTRA + 1][256];
+    uint16_t *line;   /* one physical row */
+    uint16_t *blocks; /* one color per 4-pixel block of a logical row */
+    int32_t *columns; /* aurora: per block column and layer terms */
 };
 
 static int clamp_int(int value, int low, int high)
@@ -133,29 +137,6 @@ static void build_palettes(organism_fx_t *fx)
     }
 }
 
-static void fill_block(const organism_fx_t *fx, uint16_t *dst,
-                       int x, int y, int w, int h, uint16_t color)
-{
-    int x0 = x < 0 ? 0 : x;
-    int y0 = y < 0 ? 0 : y;
-    int x1 = x + w > fx->width ? fx->width : x + w;
-    int y1 = y + h > fx->height ? fx->height : y + h;
-
-    for (int row = y0; row < y1; row++) {
-        if (fx->rotate_180) {
-            uint16_t *out = dst + (size_t)(fx->height - 1 - row) * fx->width;
-            for (int col = x0; col < x1; col++) {
-                out[fx->width - 1 - col] = color;
-            }
-        } else {
-            uint16_t *out = dst + (size_t)row * fx->width;
-            for (int col = x0; col < x1; col++) {
-                out[col] = color;
-            }
-        }
-    }
-}
-
 static int sample_field(const organism_fx_t *fx, const int16_t *field,
                         int x, int y)
 {
@@ -174,17 +155,33 @@ static int sample_field(const organism_fx_t *fx, const int16_t *field,
     return (top * (FX_CELL_SIZE - fy_part) + bottom * fy_part + 32) / 64;
 }
 
+/* Writes one block row (4 logical rows, fewer at the bottom edge) of
+ * block colors as whole physical rows. */
+static void write_block_row(const organism_fx_t *fx, uint16_t *dst, int y)
+{
+    organism_expand_blocks(fx->line, fx->blocks, fx->width, fx->rotate_180);
+    const int rows = fx->height - y < FX_BLOCK_SIZE ? fx->height - y
+                                                    : FX_BLOCK_SIZE;
+    for (int r = 0; r < rows; r++) {
+        memcpy(organism_phys_row(dst, fx->width, fx->height, fx->rotate_180,
+                                 y + r),
+               fx->line, (size_t)fx->width * sizeof(uint16_t));
+    }
+}
+
 static void render_field(const organism_fx_t *fx, const int16_t *field,
                          organism_visual_t visual, int bias, int divisor,
                          uint16_t *dst)
 {
     const uint16_t *palette = fx->palettes[visual];
+    const int blocks = (fx->width + FX_BLOCK_SIZE - 1) / FX_BLOCK_SIZE;
     for (int y = 0; y < fx->height; y += FX_BLOCK_SIZE) {
-        for (int x = 0; x < fx->width; x += FX_BLOCK_SIZE) {
-            int value = sample_field(fx, field, x, y) / divisor + bias;
-            uint16_t color = palette[clamp_int(value, 0, 255)];
-            fill_block(fx, dst, x, y, FX_BLOCK_SIZE, FX_BLOCK_SIZE, color);
+        for (int bx = 0; bx < blocks; bx++) {
+            int value = sample_field(fx, field, bx * FX_BLOCK_SIZE, y) / divisor +
+                        bias;
+            fx->blocks[bx] = palette[clamp_int(value, 0, 255)];
         }
+        write_block_row(fx, dst, y);
     }
 }
 
@@ -361,44 +358,58 @@ static void render_aurora(organism_fx_t *fx, const organism_touch_t *touch,
         { 15, 185, 145 }, { 95, 55, 210 }, { 0, 135, 200 },
     };
 
+    /* Every term but the final distance depends only on the column: the
+     * band centre (with its warp and the touch pull) and the ray strength
+     * per layer are computed once per block column. */
+    const int blocks = (fx->width + FX_BLOCK_SIZE - 1) / FX_BLOCK_SIZE;
+    int32_t *center_of = fx->columns;           /* [layer * blocks + bx] */
+    int32_t *rays_of = fx->columns + 3 * blocks; /* [layer * blocks + bx] */
+    for (int bx = 0; bx < blocks; bx++) {
+        int px = bx * FX_BLOCK_SIZE;
+        int nx = px * 256 / fx->width;
+        int warp = (fx_sin(fx, (uint32_t)(nx * 7 - (int)fx->tick * 2)) *
+                    fx_sin(fx, (uint32_t)(nx * 3 + (int)fx->tick)) /
+                    32768) * 8 / 32767;
+        for (int layer = 0; layer < 3; layer++) {
+            uint32_t phase = (uint32_t)(nx * (layer + 2) +
+                                        (int)fx->tick * (layer + 1));
+            int center = 128 + fx_sin(fx, phase) * (22 + layer * 7) / 32768;
+            center += fx_sin(fx, phase / 3u + 47u) * 18 / 32768;
+            if (touch->active) {
+                int influence = 190 - abs(px - touch->x);
+                if (influence > 0) {
+                    int target = touch->y * 256 / fx->height;
+                    center += (target - center) * influence / (190 * 2);
+                }
+            }
+            center_of[layer * blocks + bx] = center + warp;
+            rays_of[layer * blocks + bx] =
+                165 + fx_sin(fx, (uint32_t)(nx * (11 + layer * 3) +
+                                            (int)fx->tick * 2)) / 512;
+        }
+    }
+
     for (int py = 0; py < fx->height; py += FX_BLOCK_SIZE) {
         int ny = py * 256 / fx->height;
-        for (int px = 0; px < fx->width; px += FX_BLOCK_SIZE) {
-            int nx = px * 256 / fx->width;
+        for (int bx = 0; bx < blocks; bx++) {
             int r = 1;
             int g = 2 + ny / 64;
             int b = 8 + ny / 32;
             for (int layer = 0; layer < 3; layer++) {
-                uint32_t phase = (uint32_t)(nx * (layer + 2) +
-                                            (int)fx->tick * (layer + 1));
-                int center = 128 + fx_sin(fx, phase) * (22 + layer * 7) / 32768;
-                center += fx_sin(fx, phase / 3u + 47u) * 18 / 32768;
-                if (touch->active) {
-                    int influence = 190 - abs(px - touch->x);
-                    if (influence > 0) {
-                        int target = touch->y * 256 / fx->height;
-                        center += (target - center) * influence / (190 * 2);
-                    }
-                }
-                int warp = (fx_sin(fx, (uint32_t)(nx * 7 - (int)fx->tick * 2)) *
-                            fx_sin(fx, (uint32_t)(nx * 3 + (int)fx->tick)) /
-                            32768) * 8 / 32767;
-                int distance = abs(ny - center - warp);
+                int distance = abs(ny - center_of[layer * blocks + bx]);
                 int intensity = 235 - distance * 4;
                 if (intensity <= 0) {
                     continue;
                 }
-                int rays = 165 + fx_sin(fx, (uint32_t)(nx * (11 + layer * 3) +
-                                        (int)fx->tick * 2)) / 512;
-                intensity = intensity * rays / 225;
+                intensity = intensity * rays_of[layer * blocks + bx] / 225;
                 r += colors[layer][0] * intensity / 255;
                 g += colors[layer][1] * intensity / 255;
                 b += colors[layer][2] * intensity / 255;
             }
-            uint16_t color = rgb565(clamp_int(r, 0, 255), clamp_int(g, 0, 255),
+            fx->blocks[bx] = rgb565(clamp_int(r, 0, 255), clamp_int(g, 0, 255),
                                     clamp_int(b, 0, 255));
-            fill_block(fx, dst, px, py, FX_BLOCK_SIZE, FX_BLOCK_SIZE, color);
         }
+        write_block_row(fx, dst, py);
     }
 }
 
@@ -516,7 +527,12 @@ organism_fx_t *organism_fx_create(int width, int height, bool rotate_180,
     fx->a = alloc(bytes);
     fx->b = alloc(bytes);
     fx->c = alloc(bytes);
-    if (fx->a == NULL || fx->b == NULL || fx->c == NULL) {
+    const int blocks = (width + FX_BLOCK_SIZE - 1) / FX_BLOCK_SIZE;
+    fx->line = alloc((size_t)width * sizeof(uint16_t));
+    fx->blocks = alloc((size_t)blocks * sizeof(uint16_t));
+    fx->columns = alloc((size_t)blocks * 6u * sizeof(int32_t));
+    if (fx->a == NULL || fx->b == NULL || fx->c == NULL || fx->line == NULL ||
+        fx->blocks == NULL || fx->columns == NULL) {
         organism_fx_destroy(fx);
         return NULL;
     }
@@ -538,6 +554,9 @@ void organism_fx_destroy(organism_fx_t *fx)
     free_fn(fx->a);
     free_fn(fx->b);
     free_fn(fx->c);
+    free_fn(fx->line);
+    free_fn(fx->blocks);
+    free_fn(fx->columns);
     free_fn(fx);
 }
 
