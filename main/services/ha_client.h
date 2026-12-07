@@ -99,7 +99,11 @@ bool ha_client_get_weather(ha_weather_t *out);
 
 /* Queue a light command. Never blocks the caller; the worker task performs the
  * HTTP POST. brightness is 0..255. Returns ESP_ERR_INVALID_STATE when HA/entity
- * is not configured and ESP_ERR_TIMEOUT when the command queue is full. */
+ * is not configured (or the token was rejected). The queue keeps one slot per
+ * light and command kind: a newer command replaces an unsent older one of the
+ * same kind, so it never overflows (ESP_ERR_TIMEOUT is no longer returned).
+ * The variants without an explicit brightness use the light's brightness at
+ * the time the command is sent. */
 esp_err_t ha_client_set_light(int index, bool on, int brightness);
 esp_err_t ha_client_set_light_rgb(int index, uint8_t red, uint8_t green,
                                   uint8_t blue);

@@ -13,7 +13,6 @@
 #include "esp_timer.h"
 #include "esp_websocket_client.h"
 #include "freertos/FreeRTOS.h"
-#include "freertos/queue.h"
 #include "freertos/task.h"
 #include "ha_ws_reasm.h"
 #include "sdkconfig.h"
@@ -29,10 +28,6 @@ static const char *TAG = "ha_client";
 /* Weather forecast responses (6 hourly + 7 daily slots) are ~4-6 KB. */
 #define HA_REST_RX_CAP 16384
 #define HA_REST_HTTP_BUF_SIZE 4096
-/* Realtime slider drags queue a command every 130 ms while the worker is busy
- * inside a synchronous POST; the extra depth lets the worker drain and
- * coalesce a full drag instead of dropping the final finger position. */
-#define HA_CMD_QUEUE_DEPTH 24
 #define HA_SYNC_PERIOD_US (30 * 1000 * 1000)
 #define HA_HTTP_TIMEOUT_MS 4000
 #define HA_WS_TIMEOUT_MS 5000
@@ -87,7 +82,10 @@ typedef struct {
     char effect[HA_EFFECT_NAME_MAX];
     ha_script_mode_t script_mode;
     bool script_run;
-    bool sync;
+    /* Use the light's brightness when the command is POSTed instead of a
+     * value captured at enqueue, so a queued colour/temp/effect change cannot
+     * carry a brightness older than a brightness command sent before it. */
+    bool brightness_auto;
 } ha_cmd_t;
 
 typedef struct {
@@ -111,7 +109,24 @@ static char s_ws_uri[224];
 static char s_auth_header[256];
 
 static esp_websocket_client_handle_t s_ws;
-static QueueHandle_t s_cmd_queue;
+static TaskHandle_t s_worker_task;
+/* Full REST sync requested (WebSocket auth_ok); guarded by s_lock and
+ * consumed by the worker, so a request can never be dropped. */
+static bool s_sync_requested;
+
+/* Command slots (latest value per key, keys in first-arrival order).
+ * Keys: 4 lights x 4 light commands, 6 sublights x 4 light commands, then
+ * one per light script (run and stop share it: the newest wins). All
+ * fields are guarded by s_lock. */
+#define HA_LIGHT_CMD_KINDS 4
+#define HA_SLOT_SUB_BASE (HA_LIGHT_COUNT * HA_LIGHT_CMD_KINDS)
+#define HA_SLOT_SCRIPT_BASE \
+    (HA_SLOT_SUB_BASE + HA_SUBLIGHT_COUNT * HA_LIGHT_CMD_KINDS)
+#define HA_SLOT_COUNT (HA_SLOT_SCRIPT_BASE + HA_LIGHT_COUNT)
+static ha_cmd_t s_slots[HA_SLOT_COUNT];
+static bool s_slot_busy[HA_SLOT_COUNT];
+static uint8_t s_slot_fifo[HA_SLOT_COUNT];
+static int s_slot_fifo_len;
 
 /* WebSocket reassembly state; only the WS client task touches it. */
 static char *s_ws_rx_buf;
@@ -126,10 +141,6 @@ static char s_script_entities[HA_LIGHT_COUNT][SETTINGS_ENTITY_MAX];
 
 /* REST response buffer; only the HA worker task touches it. */
 static char s_rest_rx[HA_REST_RX_CAP + 1];
-
-/* Drained command batch in ha_worker_task(); only that task touches it. Kept
- * out of the task stack because a full drag can queue up to 24 commands. */
-static ha_cmd_t s_deferred_cmds[HA_CMD_QUEUE_DEPTH];
 
 static void ha_bringup_task(void *arg);
 static void ha_worker_task(void *arg);
@@ -1395,6 +1406,22 @@ static bool sync_all(void)
     return transport_ok;
 }
 
+static int current_brightness(int index)
+{
+    portENTER_CRITICAL(&s_lock);
+    int brightness = s_lights[index].brightness;
+    portEXIT_CRITICAL(&s_lock);
+    return brightness > 0 ? brightness : 255;
+}
+
+static int current_sublight_brightness(int sub_index)
+{
+    portENTER_CRITICAL(&s_lock);
+    int brightness = s_sublights[sub_index].brightness;
+    portEXIT_CRITICAL(&s_lock);
+    return brightness > 0 ? brightness : 255;
+}
+
 static void rest_post_command(const ha_cmd_t *cmd)
 {
     if (cmd == NULL) {
@@ -1489,10 +1516,14 @@ static void rest_post_command(const ha_cmd_t *cmd)
         cmd->light_cmd == HA_LIGHT_CMD_ONOFF && !cmd->on;
     const char *path = turning_off ? "/api/services/light/turn_off"
                                    : "/api/services/light/turn_on";
+    const int brightness =
+        !cmd->brightness_auto ? cmd->brightness
+        : cmd->is_sublight    ? current_sublight_brightness(cmd->index)
+                              : current_brightness(cmd->index);
 
     if (!turning_off) {
-        if (cmd->brightness > 0) {
-            cJSON_AddNumberToObject(root, "brightness", cmd->brightness);
+        if (brightness > 0) {
+            cJSON_AddNumberToObject(root, "brightness", brightness);
         }
         if (cmd->light_cmd == HA_LIGHT_CMD_RGB) {
             cJSON *rgb = cJSON_CreateArray();
@@ -1527,13 +1558,13 @@ static void rest_post_command(const ha_cmd_t *cmd)
         portENTER_CRITICAL(&s_lock);
         if (cmd->light_cmd == HA_LIGHT_CMD_ONOFF) {
             light_state->on = cmd->on;
-            if (cmd->on && cmd->brightness > 0) {
-                light_state->brightness = cmd->brightness;
+            if (cmd->on && brightness > 0) {
+                light_state->brightness = brightness;
             }
         } else {
             light_state->on = true;
-            if (cmd->brightness > 0) {
-                light_state->brightness = cmd->brightness;
+            if (brightness > 0) {
+                light_state->brightness = brightness;
             }
             if (cmd->light_cmd == HA_LIGHT_CMD_RGB) {
                 memcpy(light_state->rgb, cmd->rgb, sizeof(light_state->rgb));
@@ -1561,6 +1592,107 @@ static void rest_post_command(const ha_cmd_t *cmd)
     /* Other failures are retried by the next periodic REST sync. */
 }
 
+/* ------------------------------------------------------------------------- */
+/* Command slots                                                             */
+/* ------------------------------------------------------------------------- */
+
+static int sublight_parent(int sub_index)
+{
+    return sub_index < HA_SUBLIGHT_LIVING_FIRST ? 0 : 1;
+}
+
+static int cmd_slot_key(const ha_cmd_t *cmd)
+{
+    if (cmd->kind == HA_CMD_SCRIPT) {
+        return HA_SLOT_SCRIPT_BASE + cmd->index;
+    }
+    const int base = cmd->is_sublight ? HA_SLOT_SUB_BASE : 0;
+    return base + cmd->index * HA_LIGHT_CMD_KINDS + (int)cmd->light_cmd;
+}
+
+/* A panel, its fx script and its member bulbs drive the same physical lights,
+ * so commands within one family must keep their relative order. */
+static int slot_family(int key)
+{
+    if (key >= HA_SLOT_SCRIPT_BASE) {
+        return key - HA_SLOT_SCRIPT_BASE;
+    }
+    if (key >= HA_SLOT_SUB_BASE) {
+        return sublight_parent((key - HA_SLOT_SUB_BASE) / HA_LIGHT_CMD_KINDS);
+    }
+    return key / HA_LIGHT_CMD_KINDS;
+}
+
+/* Store cmd as the latest value for its key. A new key is appended to the
+ * FIFO. A busy key is overwritten in place and keeps its FIFO position, so a
+ * stream of updates (slider drag, FX) cannot starve other lights; it moves to
+ * the tail only when a command for the same family is queued behind it, so
+ * the newest command for those lights still lands last (off, colour, off
+ * must end off). */
+static void cmd_slots_put(const ha_cmd_t *cmd)
+{
+    const int key = cmd_slot_key(cmd);
+
+    portENTER_CRITICAL(&s_lock);
+    s_slots[key] = *cmd;
+    if (!s_slot_busy[key]) {
+        s_slot_busy[key] = true;
+        s_slot_fifo[s_slot_fifo_len++] = (uint8_t)key;
+    } else {
+        int pos = 0;
+        while (pos < s_slot_fifo_len && s_slot_fifo[pos] != key) {
+            pos++;
+        }
+        const int family = slot_family(key);
+        bool family_behind = false;
+        for (int i = pos + 1; i < s_slot_fifo_len; i++) {
+            if (slot_family(s_slot_fifo[i]) == family) {
+                family_behind = true;
+                break;
+            }
+        }
+        if (family_behind) {
+            memmove(&s_slot_fifo[pos], &s_slot_fifo[pos + 1],
+                    (size_t)(s_slot_fifo_len - pos - 1));
+            s_slot_fifo[s_slot_fifo_len - 1] = (uint8_t)key;
+        }
+    }
+    portEXIT_CRITICAL(&s_lock);
+}
+
+static bool cmd_slots_pop(ha_cmd_t *out)
+{
+    bool have = false;
+
+    portENTER_CRITICAL(&s_lock);
+    if (s_slot_fifo_len > 0) {
+        const int key = s_slot_fifo[0];
+        memmove(&s_slot_fifo[0], &s_slot_fifo[1], (size_t)(s_slot_fifo_len - 1));
+        s_slot_fifo_len--;
+        s_slot_busy[key] = false;
+        *out = s_slots[key];
+        have = true;
+    }
+    portEXIT_CRITICAL(&s_lock);
+    return have;
+}
+
+static void wake_worker(void)
+{
+    if (s_worker_task != NULL) {
+        xTaskNotifyGive(s_worker_task);
+    }
+}
+
+static bool take_sync_request(void)
+{
+    portENTER_CRITICAL(&s_lock);
+    const bool requested = s_sync_requested;
+    s_sync_requested = false;
+    portEXIT_CRITICAL(&s_lock);
+    return requested;
+}
+
 static void ha_worker_task(void *arg)
 {
     (void)arg;
@@ -1569,58 +1701,27 @@ static void ha_worker_task(void *arg)
 
     for (;;) {
         int64_t now = esp_timer_get_time();
-        if (now >= next_sync_us) {
+        if (take_sync_request() || now >= next_sync_us) {
             sync_all();
             next_sync_us = esp_timer_get_time() + HA_SYNC_PERIOD_US;
-            now = esp_timer_get_time();
         }
 
+        /* One command per pass so a long stream of FX sends never holds off
+         * the periodic sync. */
+        ha_cmd_t cmd;
+        if (cmd_slots_pop(&cmd)) {
+            rest_post_command(&cmd);
+            continue;
+        }
+
+        now = esp_timer_get_time();
         int64_t wait_ms = (next_sync_us - now) / 1000;
         if (wait_ms > 1000) {
             wait_ms = 1000;
         } else if (wait_ms < 1) {
             wait_ms = 1;
         }
-
-        ha_cmd_t cmd;
-        if (xQueueReceive(s_cmd_queue, &cmd, pdMS_TO_TICKS((uint32_t)wait_ms)) == pdTRUE) {
-            if (cmd.sync) {
-                sync_all();
-                next_sync_us = esp_timer_get_time() + HA_SYNC_PERIOD_US;
-            } else {
-                /* Latest-wins coalescing: while this task is inside the
-                 * synchronous POST above, a slider drag queues many commands.
-                 * Drain them now and keep only the freshest value for the same
-                 * (kind, light_cmd, index); every other command keeps its
-                 * relative order and runs after this POST. */
-                int deferred = 0;
-                ha_cmd_t next;
-                while (xQueueReceive(s_cmd_queue, &next, 0) == pdTRUE) {
-                    if (next.kind == HA_CMD_LIGHT && cmd.kind == HA_CMD_LIGHT &&
-                        next.is_sublight == cmd.is_sublight &&
-                        next.index == cmd.index &&
-                        next.light_cmd == cmd.light_cmd) {
-                        cmd = next;
-                        continue;
-                    }
-                    if (deferred < HA_CMD_QUEUE_DEPTH) {
-                        s_deferred_cmds[deferred++] = next;
-                    }
-                }
-
-                rest_post_command(&cmd);
-
-                for (int i = 0; i < deferred; i++) {
-                    const ha_cmd_t *queued = &s_deferred_cmds[i];
-                    if (queued->sync) {
-                        sync_all();
-                        next_sync_us = esp_timer_get_time() + HA_SYNC_PERIOD_US;
-                    } else {
-                        rest_post_command(queued);
-                    }
-                }
-            }
-        }
+        (void)ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS((uint32_t)wait_ms));
     }
 }
 
@@ -1673,14 +1774,10 @@ static void ws_send_subscribe(void)
 
 static void request_rest_sync(void)
 {
-    if (s_cmd_queue == NULL) {
-        return;
-    }
-    ha_cmd_t cmd = {
-        .index = -1,
-        .sync = true,
-    };
-    (void)xQueueSend(s_cmd_queue, &cmd, 0);
+    portENTER_CRITICAL(&s_lock);
+    s_sync_requested = true;
+    portEXIT_CRITICAL(&s_lock);
+    wake_worker();
 }
 
 static void ws_handle_event(const cJSON *root)
@@ -1881,24 +1978,17 @@ static void ws_event_handler(void *arg, esp_event_base_t base, int32_t event_id,
 
 static bool start_transport(void)
 {
-    s_cmd_queue = xQueueCreate(HA_CMD_QUEUE_DEPTH, sizeof(ha_cmd_t));
-    if (s_cmd_queue == NULL) {
-        ESP_LOGE(TAG, "command queue allocation failed");
-        return false;
-    }
-
-    s_transport_ready = true;
     set_state(HA_CONNECTING);
 
     BaseType_t ok = xTaskCreatePinnedToCore(ha_worker_task, "ha_worker", 8192,
-                                            NULL, 3, NULL, 0);
+                                            NULL, 3, &s_worker_task, 0);
     if (ok != pdPASS) {
         ESP_LOGE(TAG, "HA worker task creation failed");
-        s_transport_ready = false;
-        vQueueDelete(s_cmd_queue);
-        s_cmd_queue = NULL;
+        s_worker_task = NULL;
         return false;
     }
+    /* Commands are accepted only once the worker exists to be woken. */
+    s_transport_ready = true;
 
     esp_websocket_client_config_t ws_config = {
         .uri = s_ws_uri,
@@ -2069,7 +2159,7 @@ static esp_err_t queue_light_cmd(const ha_cmd_t *cmd)
     } else if (cmd->index < 0 || cmd->index >= HA_LIGHT_COUNT) {
         return ESP_ERR_INVALID_ARG;
     }
-    if (!configured() || !s_transport_ready || s_cmd_queue == NULL) {
+    if (!configured() || !s_transport_ready || s_worker_task == NULL) {
         return ESP_ERR_INVALID_STATE;
     }
     if (cmd->kind == HA_CMD_LIGHT && !cmd->is_sublight &&
@@ -2082,26 +2172,9 @@ static esp_err_t queue_light_cmd(const ha_cmd_t *cmd)
             return ESP_ERR_INVALID_STATE;
         }
     }
-    if (xQueueSend(s_cmd_queue, cmd, 0) != pdTRUE) {
-        return ESP_ERR_TIMEOUT;
-    }
+    cmd_slots_put(cmd);
+    wake_worker();
     return ESP_OK;
-}
-
-static int current_brightness(int index)
-{
-    portENTER_CRITICAL(&s_lock);
-    int brightness = s_lights[index].brightness;
-    portEXIT_CRITICAL(&s_lock);
-    return brightness > 0 ? brightness : 255;
-}
-
-static int current_sublight_brightness(int sub_index)
-{
-    portENTER_CRITICAL(&s_lock);
-    int brightness = s_sublights[sub_index].brightness;
-    portEXIT_CRITICAL(&s_lock);
-    return brightness > 0 ? brightness : 255;
 }
 
 esp_err_t ha_client_set_light(int index, bool on, int brightness)
@@ -2115,7 +2188,6 @@ esp_err_t ha_client_set_light(int index, bool on, int brightness)
         .index = index,
         .on = on,
         .brightness = brightness,
-        .sync = false,
     };
     return queue_light_cmd(&cmd);
 }
@@ -2123,9 +2195,17 @@ esp_err_t ha_client_set_light(int index, bool on, int brightness)
 esp_err_t ha_client_set_light_rgb(int index, uint8_t red, uint8_t green,
                                   uint8_t blue)
 {
-    return ha_client_set_light_rgb_brightness(
-        index, red, green, blue,
-        index >= 0 && index < HA_LIGHT_COUNT ? current_brightness(index) : 255);
+    ha_cmd_t cmd = {
+        .kind = HA_CMD_LIGHT,
+        .light_cmd = HA_LIGHT_CMD_RGB,
+        .index = index,
+        .on = true,
+        .brightness_auto = true,
+    };
+    cmd.rgb[0] = red;
+    cmd.rgb[1] = green;
+    cmd.rgb[2] = blue;
+    return queue_light_cmd(&cmd);
 }
 
 esp_err_t ha_client_set_light_rgb_brightness(int index, uint8_t red,
@@ -2141,7 +2221,6 @@ esp_err_t ha_client_set_light_rgb_brightness(int index, uint8_t red,
         .index = index,
         .on = true,
         .brightness = brightness,
-        .sync = false,
     };
     cmd.rgb[0] = red;
     cmd.rgb[1] = green;
@@ -2159,9 +2238,8 @@ esp_err_t ha_client_set_light_temp(int index, int kelvin)
         .light_cmd = HA_LIGHT_CMD_TEMP,
         .index = index,
         .on = true,
-        .brightness = index >= 0 && index < HA_LIGHT_COUNT ? current_brightness(index) : 255,
+        .brightness_auto = true,
         .color_temp_k = kelvin,
-        .sync = false,
     };
     return queue_light_cmd(&cmd);
 }
@@ -2177,8 +2255,7 @@ esp_err_t ha_client_set_light_effect(int index, const char *effect)
         .light_cmd = HA_LIGHT_CMD_EFFECT,
         .index = index,
         .on = true,
-        .brightness = index >= 0 && index < HA_LIGHT_COUNT ? current_brightness(index) : 255,
-        .sync = false,
+        .brightness_auto = true,
     };
     strlcpy(cmd.effect, effect, sizeof(cmd.effect));
     return queue_light_cmd(&cmd);
@@ -2201,7 +2278,6 @@ esp_err_t ha_client_set_light_rgb_transition(int index, uint8_t red,
         .on = true,
         .brightness = brightness,
         .transition_sec = transition_sec,
-        .sync = false,
     };
     cmd.rgb[0] = red;
     cmd.rgb[1] = green;
@@ -2250,7 +2326,6 @@ esp_err_t ha_client_set_sublight(int sub_index, bool on, int brightness)
         .is_sublight = true,
         .on = on,
         .brightness = brightness,
-        .sync = false,
     };
     return queue_light_cmd(&cmd);
 }
@@ -2264,10 +2339,7 @@ esp_err_t ha_client_set_sublight_rgb(int sub_index, uint8_t red, uint8_t green,
         .index = sub_index,
         .is_sublight = true,
         .on = true,
-        .brightness = sub_index >= 0 && sub_index < HA_SUBLIGHT_COUNT
-                          ? current_sublight_brightness(sub_index)
-                          : 255,
-        .sync = false,
+        .brightness_auto = true,
     };
     cmd.rgb[0] = red;
     cmd.rgb[1] = green;
@@ -2286,11 +2358,8 @@ esp_err_t ha_client_set_sublight_temp(int sub_index, int kelvin)
         .index = sub_index,
         .is_sublight = true,
         .on = true,
-        .brightness = sub_index >= 0 && sub_index < HA_SUBLIGHT_COUNT
-                          ? current_sublight_brightness(sub_index)
-                          : 255,
+        .brightness_auto = true,
         .color_temp_k = kelvin,
-        .sync = false,
     };
     return queue_light_cmd(&cmd);
 }
@@ -2305,7 +2374,6 @@ esp_err_t ha_client_run_script(int index, ha_script_mode_t mode)
         .index = index,
         .script_mode = mode,
         .script_run = true,
-        .sync = false,
     };
     return queue_light_cmd(&cmd);
 }
@@ -2316,7 +2384,6 @@ esp_err_t ha_client_stop_script(int index)
         .kind = HA_CMD_SCRIPT,
         .index = index,
         .script_run = false,
-        .sync = false,
     };
     return queue_light_cmd(&cmd);
 }
