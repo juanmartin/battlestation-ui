@@ -62,6 +62,12 @@ typedef struct {
     bool script_available;
     bool script_running;
     ha_script_mode_t script_mode;
+
+    /* Incremented each time HA reports this light going from on to off when
+     * the panel has not sent it an off in the last 5 s, i.e. it was turned
+     * off elsewhere (wall switch, HA, another app). The UI stops local FX
+     * when it changes. */
+    uint16_t external_off_seq;
 } ha_light_state_t;
 
 /* One forecast slot: an hour ("15:00") for hourly data or a weekday
@@ -93,13 +99,21 @@ typedef struct {
  * TLS is intentionally not enabled; https:// URLs stay offline. */
 esp_err_t ha_client_start(void);
 ha_state_t ha_client_state(void);
+/* Ask for a reconnect now (offline card): ends a rejected-token pause and
+ * resets its backoff, makes the WebSocket reconnect if it is down, and
+ * requests a full REST sync. Never blocks; safe from the LVGL task. */
+void ha_client_retry_now(void);
 bool ha_client_configured(void);
 bool ha_client_get_light(int index, ha_light_state_t *out);
 bool ha_client_get_weather(ha_weather_t *out);
 
 /* Queue a light command. Never blocks the caller; the worker task performs the
  * HTTP POST. brightness is 0..255. Returns ESP_ERR_INVALID_STATE when HA/entity
- * is not configured and ESP_ERR_TIMEOUT when the command queue is full. */
+ * is not configured (or the token was rejected). The queue keeps one slot per
+ * light and command kind: a newer command replaces an unsent older one of the
+ * same kind, so it never overflows (ESP_ERR_TIMEOUT is no longer returned).
+ * The variants without an explicit brightness use the light's brightness at
+ * the time the command is sent. */
 esp_err_t ha_client_set_light(int index, bool on, int brightness);
 esp_err_t ha_client_set_light_rgb(int index, uint8_t red, uint8_t green,
                                   uint8_t blue);
@@ -109,6 +123,11 @@ esp_err_t ha_client_set_light_rgb_brightness(int index, uint8_t red,
                                              uint8_t green, uint8_t blue,
                                              int brightness);
 esp_err_t ha_client_set_light_temp(int index, int kelvin);
+/* Colour temperature and brightness in one light.turn_on (same queue slot as
+ * ha_client_set_light_temp()), so a light that is off does not come on at its
+ * old brightness first. brightness is 1..255; 0 leaves brightness out. */
+esp_err_t ha_client_set_light_temp_brightness(int index, int kelvin,
+                                              int brightness);
 esp_err_t ha_client_set_light_effect(int index, const char *effect);
 /* Same as ha_client_set_light_rgb_brightness(), but asks the bulb to fade to
  * the new color over transition_sec seconds (0 = instant, 1..10 = smooth

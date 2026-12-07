@@ -7,34 +7,65 @@
 #include <time.h>
 
 #include "cJSON.h"
+#include "esp_heap_caps.h"
 #include "esp_http_client.h"
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "esp_websocket_client.h"
 #include "freertos/FreeRTOS.h"
-#include "freertos/queue.h"
 #include "freertos/task.h"
+#include "ha_ws_reasm.h"
 #include "sdkconfig.h"
 #include "settings.h"
 #include "wifi_probe.h"
 
 static const char *TAG = "ha_client";
 
-/* HA frames are small (a state_changed event is typically < 1.5 KB). Keep one
- * static reassembly buffer for fragmented text frames; the WS client task is
- * the only writer. */
-#define HA_WS_RX_CAP 4096
-/* Weather forecast responses (6 hourly + 7 daily slots) are ~4-6 KB. */
-#define HA_REST_RX_CAP 16384
-#define HA_REST_HTTP_BUF_SIZE 4096
-/* Realtime slider drags queue a command every 130 ms while the worker is busy
- * inside a synchronous POST; the extra depth lets the worker drain and
- * coalesce a full drag instead of dropping the final finger position. */
-#define HA_CMD_QUEUE_DEPTH 24
-#define HA_SYNC_PERIOD_US (30 * 1000 * 1000)
+/* WebSocket messages are reassembled into one PSRAM buffer allocated at
+ * start; the WS client task is the only writer. A light-group state_changed
+ * event carries old and new state (~2 KB); larger messages are dropped. */
+#define HA_WS_RX_CAP 16384
+/* REST response buffer, allocated once in PSRAM. The hourly forecast answer
+ * carries every hour met.no returns and outgrew the old 16 KB. */
+#define HA_REST_RX_CAP (32 * 1024)
+/* esp_http_client's own buffers (internal RAM, held by the persistent
+ * handle). Bodies stream straight into s_rest_rx through the event callback
+ * and headers are parsed incrementally, so 2 KB rx is enough; tx must fit
+ * the request line plus the Authorization header. */
+#define HA_REST_HTTP_RX_BUF_SIZE 2048
+#define HA_REST_HTTP_TX_BUF_SIZE 2048
+
+/* REST sync parts and their cadence. The WebSocket pushes state changes, so
+ * polling is only a safety net. A full sync runs on every WebSocket auth_ok. */
+#define HA_SYNC_LIGHTS (1u << 0)   /* 4 lights, 6 bulbs, 4 fx scripts */
+#define HA_SYNC_WEATHER (1u << 1)  /* weather state */
+#define HA_SYNC_FORECAST (1u << 2) /* hourly + daily forecasts */
+#define HA_SYNC_ALL (HA_SYNC_LIGHTS | HA_SYNC_WEATHER | HA_SYNC_FORECAST)
+#define HA_SYNC_PARTS 3
+#define HA_SYNC_LIGHTS_PERIOD_US (60LL * 1000 * 1000)
+#define HA_SYNC_WEATHER_PERIOD_US (5LL * 60 * 1000 * 1000)
+#define HA_SYNC_FORECAST_PERIOD_US (30LL * 60 * 1000 * 1000)
+/* Retry delay for parts cut short by a transport error. */
+#define HA_SYNC_RETRY_US (30LL * 1000 * 1000)
+/* At boot, wait this long for auth_ok's full sync before polling on our own
+ * (REST still syncs if the WebSocket never authenticates). */
+#define HA_SYNC_BOOT_GRACE_US (5LL * 1000 * 1000)
 #define HA_HTTP_TIMEOUT_MS 4000
 #define HA_WS_TIMEOUT_MS 5000
 #define HA_WS_BUFFER_SIZE 4096
+/* Dead-link detection: ping every 10 s, drop the link after 30 s without a
+ * pong (the client default is 120 s). */
+#define HA_WS_PING_INTERVAL_SEC 10
+#define HA_WS_PINGPONG_TIMEOUT_SEC 30
+/* Reconnect delay used once by ha_client_retry_now() to cut a pending wait. */
+#define HA_WS_KICK_MS 50
+/* A rejected token pauses HA traffic, then retries: 60 s, doubling to 10 min.
+ * Any accepted request resets the backoff. */
+#define HA_AUTH_BACKOFF_MIN_US (60LL * 1000 * 1000)
+#define HA_AUTH_BACKOFF_MAX_US (10LL * 60 * 1000 * 1000)
+/* An "off" reported within this window after the panel sent an off is the
+ * echo of our own command, not an external off (H11). */
+#define HA_OFF_ECHO_WINDOW_US (5LL * 1000 * 1000)
 
 static char s_light_entities[HA_LIGHT_COUNT][SETTINGS_ENTITY_MAX] = {
     CONFIG_APP_LIGHT_ENTITY_0,
@@ -85,7 +116,10 @@ typedef struct {
     char effect[HA_EFFECT_NAME_MAX];
     ha_script_mode_t script_mode;
     bool script_run;
-    bool sync;
+    /* Use the light's brightness when the command is POSTed instead of a
+     * value captured at enqueue, so a queued colour/temp/effect change cannot
+     * carry a brightness older than a brightness command sent before it. */
+    bool brightness_auto;
 } ha_cmd_t;
 
 typedef struct {
@@ -103,25 +137,67 @@ static ha_weather_t s_weather;
 
 static bool s_started;
 static volatile bool s_transport_ready;
+/* Token rejected: commands and syncs pause until s_auth_retry_us. Written
+ * under s_lock; s_auth_backoff_us is the delay for the next failure. */
 static volatile bool s_auth_failed;
+static int64_t s_auth_retry_us;
+static int64_t s_auth_backoff_us = HA_AUTH_BACKOFF_MIN_US;
+/* ha_client_retry_now() request for the worker; guarded by s_lock. */
+static bool s_retry_requested;
+/* auth_required arrived while the token was paused, so auth was not sent;
+ * the worker sends it when the pause ends. Guarded by s_lock. */
+static bool s_ws_auth_pending;
+/* The WebSocket is authenticated and subscribed: HA is reachable even when
+ * a REST request fails. Written only by the WS client task. */
+static volatile bool s_ws_authed;
+
+/* External-off latch (H11): the on/off state HA last reported (not the
+ * optimistic value set after a POST) and when the panel last sent an off.
+ * Guarded by s_lock. */
+typedef struct {
+    bool reported_on;
+    int64_t off_sent_us; /* 0 = never */
+} light_off_track_t;
+static light_off_track_t s_light_off[HA_LIGHT_COUNT];
+static light_off_track_t s_sublight_off[HA_SUBLIGHT_COUNT];
 static char s_rest_base[192];
 static char s_ws_uri[224];
 static char s_auth_header[256];
 
 static esp_websocket_client_handle_t s_ws;
-static QueueHandle_t s_cmd_queue;
+static TaskHandle_t s_worker_task;
+/* Full REST sync requested (WebSocket auth_ok); guarded by s_lock and
+ * consumed by the worker, so a request can never be dropped. */
+static bool s_sync_requested;
+
+/* Command slots (latest value per key, keys in first-arrival order).
+ * Keys: 4 lights x 4 light commands, 6 sublights x 4 light commands, then
+ * one per light script (run and stop share it: the newest wins). All
+ * fields are guarded by s_lock. */
+#define HA_LIGHT_CMD_KINDS 4
+#define HA_SLOT_SUB_BASE (HA_LIGHT_COUNT * HA_LIGHT_CMD_KINDS)
+#define HA_SLOT_SCRIPT_BASE \
+    (HA_SLOT_SUB_BASE + HA_SUBLIGHT_COUNT * HA_LIGHT_CMD_KINDS)
+#define HA_SLOT_COUNT (HA_SLOT_SCRIPT_BASE + HA_LIGHT_COUNT)
+static ha_cmd_t s_slots[HA_SLOT_COUNT];
+static bool s_slot_busy[HA_SLOT_COUNT];
+static uint8_t s_slot_fifo[HA_SLOT_COUNT];
+static int s_slot_fifo_len;
 
 /* WebSocket reassembly state; only the WS client task touches it. */
-static char s_ws_rx[HA_WS_RX_CAP + 1];
-static size_t s_ws_rx_len;
-static bool s_ws_rx_overflow;
+static char *s_ws_rx_buf;
+static ws_reasm_t s_ws_reasm;
 
-/* REST response buffer; only the HA worker task touches it. */
-static char s_rest_rx[HA_REST_RX_CAP + 1];
+/* Entity ids a state_changed event must mention to be parsed: 4 lights,
+ * 6 sublights, weather and the 4 per-light scripts. Built once at start. */
+#define HA_WS_ENTITY_MAX (HA_LIGHT_COUNT + HA_SUBLIGHT_COUNT + 1 + HA_LIGHT_COUNT)
+static const char *s_ws_entities[HA_WS_ENTITY_MAX];
+static int s_ws_entity_count;
+static char s_script_entities[HA_LIGHT_COUNT][SETTINGS_ENTITY_MAX];
 
-/* Drained command batch in ha_worker_task(); only that task touches it. Kept
- * out of the task stack because a full drag can queue up to 24 commands. */
-static ha_cmd_t s_deferred_cmds[HA_CMD_QUEUE_DEPTH];
+/* REST response buffer (HA_REST_RX_CAP + 1 bytes in PSRAM); only the HA
+ * worker task touches it. */
+static char *s_rest_rx;
 
 static void ha_bringup_task(void *arg);
 static void ha_worker_task(void *arg);
@@ -201,10 +277,98 @@ static int sublight_index_for_entity(const char *entity_id)
     return -1;
 }
 
+/* Panel that groups a member bulb: 0 = Quincho (bulbs 0..3), 1 = Living. */
+static int sublight_parent(int sub_index)
+{
+    return sub_index < HA_SUBLIGHT_LIVING_FIRST ? 0 : 1;
+}
+
 static void set_state(ha_state_t state)
 {
     portENTER_CRITICAL(&s_lock);
     s_state = state;
+    portEXIT_CRITICAL(&s_lock);
+}
+
+/* One failure episode per pause: a REST 401 and a WebSocket auth_invalid
+ * for the same attempt bump the backoff only once. */
+static void auth_mark_failed(void)
+{
+    const int64_t now = esp_timer_get_time();
+    bool first = false;
+    int64_t delay_us = 0;
+
+    portENTER_CRITICAL(&s_lock);
+    if (!s_auth_failed) {
+        first = true;
+        s_auth_failed = true;
+        delay_us = s_auth_backoff_us;
+        s_auth_retry_us = now + delay_us;
+        s_auth_backoff_us = delay_us * 2 > HA_AUTH_BACKOFF_MAX_US
+                                ? HA_AUTH_BACKOFF_MAX_US
+                                : delay_us * 2;
+    }
+    s_state = HA_OFFLINE;
+    portEXIT_CRITICAL(&s_lock);
+
+    if (first) {
+        ESP_LOGE(TAG, "Home Assistant rejected the token; retrying in %d s",
+                 (int)(delay_us / 1000000));
+    }
+}
+
+static void auth_mark_ok(void)
+{
+    portENTER_CRITICAL(&s_lock);
+    s_auth_backoff_us = HA_AUTH_BACKOFF_MIN_US;
+    portEXIT_CRITICAL(&s_lock);
+}
+
+/* Worker: end the pause when its time has come. */
+static bool auth_retry_due(int64_t now)
+{
+    bool due = false;
+    portENTER_CRITICAL(&s_lock);
+    if (s_auth_failed && now >= s_auth_retry_us) {
+        s_auth_failed = false;
+        due = true;
+    }
+    portEXIT_CRITICAL(&s_lock);
+    return due;
+}
+
+/* Worker: ha_client_retry_now() ends the pause and resets the backoff. */
+static bool take_retry_request(void)
+{
+    portENTER_CRITICAL(&s_lock);
+    const bool requested = s_retry_requested;
+    s_retry_requested = false;
+    if (requested) {
+        s_auth_failed = false;
+        s_auth_backoff_us = HA_AUTH_BACKOFF_MIN_US;
+    }
+    portEXIT_CRITICAL(&s_lock);
+    return requested;
+}
+
+/* Panel sent (or is about to send) an off for this light. A group reports
+ * off when its members go off and the reverse, so stamp both. */
+static void stamp_off_sent(bool is_sublight, int index)
+{
+    const int64_t now = esp_timer_get_time();
+
+    portENTER_CRITICAL(&s_lock);
+    if (is_sublight) {
+        s_sublight_off[index].off_sent_us = now;
+        s_light_off[sublight_parent(index)].off_sent_us = now;
+    } else {
+        s_light_off[index].off_sent_us = now;
+        for (int i = 0; i < HA_SUBLIGHT_COUNT; i++) {
+            if (sublight_parent(i) == index) {
+                s_sublight_off[i].off_sent_us = now;
+            }
+        }
+    }
     portEXIT_CRITICAL(&s_lock);
 }
 
@@ -571,10 +735,47 @@ bool ha_client_script_entity(int index, char *out, size_t out_size)
     return true;
 }
 
-static void apply_light_json_to(ha_light_state_t *dst, int index,
-                                bool is_sublight, const cJSON *state_obj)
+/* Light key -> true when it targets this light (and, for a panel, its member
+ * bulbs). */
+static bool slot_key_targets(int key, bool is_sublight, int index)
 {
-    if (dst == NULL) {
+    if (key >= HA_SLOT_SCRIPT_BASE) {
+        return false;
+    }
+    if (key >= HA_SLOT_SUB_BASE) {
+        const int sub = (key - HA_SLOT_SUB_BASE) / HA_LIGHT_CMD_KINDS;
+        return is_sublight ? sub == index : sublight_parent(sub) == index;
+    }
+    return !is_sublight && key / HA_LIGHT_CMD_KINDS == index;
+}
+
+/* Caller holds s_lock. After an external off, drop queued commands that
+ * would turn the light back on (RGB/TEMP/EFFECT, ONOFF with on) so a pending
+ * FX send cannot undo it before the UI stops the FX. A panel's member bulbs
+ * go too; a bulb's external off only clears that bulb. Offs and script
+ * commands stay. */
+static void cmd_slots_drop_turn_on_locked(bool is_sublight, int index)
+{
+    int kept = 0;
+    for (int i = 0; i < s_slot_fifo_len; i++) {
+        const int key = s_slot_fifo[i];
+        const ha_cmd_t *cmd = &s_slots[key];
+        const bool turn_on =
+            cmd->light_cmd != HA_LIGHT_CMD_ONOFF || cmd->on;
+        if (slot_key_targets(key, is_sublight, index) && turn_on) {
+            s_slot_busy[key] = false;
+            continue;
+        }
+        s_slot_fifo[kept++] = (uint8_t)key;
+    }
+    s_slot_fifo_len = kept;
+}
+
+static void apply_light_json_to(ha_light_state_t *dst, light_off_track_t *track,
+                                int index, bool is_sublight,
+                                const cJSON *state_obj)
+{
+    if (dst == NULL || track == NULL) {
         return;
     }
 
@@ -637,7 +838,22 @@ static void apply_light_json_to(ha_light_state_t *dst, int index,
         }
     }
 
+    const int64_t now = esp_timer_get_time();
+    bool external_off = false;
+
     portENTER_CRITICAL(&s_lock);
+    if (available) {
+        /* Count an on -> off edge in what HA reports, unless it is the echo
+         * of an off the panel sent recently. */
+        if (track->reported_on && !on &&
+            (track->off_sent_us == 0 ||
+             now - track->off_sent_us > HA_OFF_ECHO_WINDOW_US)) {
+            dst->external_off_seq++;
+            external_off = true;
+            cmd_slots_drop_turn_on_locked(is_sublight, index);
+        }
+        track->reported_on = on;
+    }
     if (available && !have_brightness) {
         brightness = dst->brightness;
         if (brightness <= 0) {
@@ -702,6 +918,10 @@ static void apply_light_json_to(ha_light_state_t *dst, int index,
         ESP_LOGI(TAG, "%s %d: %s %d/255", is_sublight ? "sublight" : "light",
                  index, on ? "on" : "off", brightness);
     }
+    if (external_off) {
+        ESP_LOGI(TAG, "%s %d turned off outside the panel",
+                 is_sublight ? "sublight" : "light", index);
+    }
 }
 
 static void apply_light_json(int index, const cJSON *state_obj)
@@ -709,7 +929,8 @@ static void apply_light_json(int index, const cJSON *state_obj)
     if (index < 0 || index >= HA_LIGHT_COUNT) {
         return;
     }
-    apply_light_json_to(&s_lights[index], index, false, state_obj);
+    apply_light_json_to(&s_lights[index], &s_light_off[index], index, false,
+                        state_obj);
 }
 
 static void apply_sublight_json(int sub_index, const cJSON *state_obj)
@@ -717,7 +938,8 @@ static void apply_sublight_json(int sub_index, const cJSON *state_obj)
     if (sub_index < 0 || sub_index >= HA_SUBLIGHT_COUNT) {
         return;
     }
-    apply_light_json_to(&s_sublights[sub_index], sub_index, true, state_obj);
+    apply_light_json_to(&s_sublights[sub_index], &s_sublight_off[sub_index],
+                        sub_index, true, state_obj);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -1025,108 +1247,216 @@ static esp_err_t http_event_cb(esp_http_client_event_t *event)
     return ESP_OK;
 }
 
-static esp_err_t rest_request(const char *method, const char *path, const char *body,
-                              char *rx, size_t rx_cap)
-{
-    char url[256];
-    strlcpy(url, s_rest_base, sizeof(url));
-    if (strlcat(url, path, sizeof(url)) >= sizeof(url)) {
-        ESP_LOGE(TAG, "REST URL too long");
-        return ESP_ERR_INVALID_SIZE;
-    }
+/* Outcome of one REST call. Only REST_TRANSPORT and REST_AUTH cut a sync
+ * short; a missing entity or a 4xx/5xx for one item does not. */
+typedef enum {
+    REST_OK = 0,
+    REST_NOT_FOUND,  /* 404: entity or service does not exist */
+    REST_HTTP_ERROR, /* other non-2xx status, truncated body, bad JSON */
+    REST_AUTH,       /* 401/403: token rejected */
+    REST_TRANSPORT,  /* no connection, timeout, connection lost, no memory */
+} rest_result_t;
 
-    http_rx_t rxbuf = {
-        .buf = rx,
-        .cap = rx_cap,
-        .len = 0,
-        .truncated = false,
-    };
-    if (rx != NULL && rx_cap > 0) {
-        rx[0] = '\0';
+static bool rest_fatal(rest_result_t result)
+{
+    return result == REST_TRANSPORT || result == REST_AUTH;
+}
+
+/* One keep-alive HTTP connection for all REST traffic; only the worker task
+ * touches it. Recreated after any transport error. */
+static esp_http_client_handle_t s_http;
+static bool s_http_used; /* the handle already completed a request */
+static http_rx_t s_http_rx;
+
+static void http_client_drop(void)
+{
+    if (s_http != NULL) {
+        esp_http_client_cleanup(s_http);
+        s_http = NULL;
+    }
+    s_http_used = false;
+}
+
+static esp_http_client_handle_t http_client_get(const char *url)
+{
+    if (s_http != NULL) {
+        return s_http;
     }
 
     esp_http_client_config_t config = {
         .url = url,
         .timeout_ms = HA_HTTP_TIMEOUT_MS,
-        .buffer_size = HA_REST_HTTP_BUF_SIZE,
-        .buffer_size_tx = 2048,
+        .buffer_size = HA_REST_HTTP_RX_BUF_SIZE,
+        .buffer_size_tx = HA_REST_HTTP_TX_BUF_SIZE,
         .disable_auto_redirect = true,
         .event_handler = http_event_cb,
-        .user_data = &rxbuf,
+        .user_data = &s_http_rx,
+        /* TCP keep-alive probes find a dead peer on an idle connection; the
+         * HTTP connection itself is reused because the client speaks
+         * HTTP/1.1 and HA keeps it open. */
+        .keep_alive_enable = true,
+        .keep_alive_idle = 30,
+        .keep_alive_interval = 10,
+        .keep_alive_count = 3,
     };
 
-    esp_http_client_handle_t client = esp_http_client_init(&config);
+    s_http = esp_http_client_init(&config);
+    if (s_http == NULL) {
+        return NULL;
+    }
+    if (esp_http_client_set_header(s_http, "Authorization", s_auth_header) != ESP_OK ||
+        esp_http_client_set_header(s_http, "Accept", "application/json") != ESP_OK) {
+        http_client_drop();
+        return NULL;
+    }
+    s_http_used = false;
+    return s_http;
+}
+
+/* One request on the shared handle. Returns the esp_http_client error; on
+ * success *status holds the HTTP status code. */
+static esp_err_t rest_attempt(const char *url, bool post, const char *body,
+                              char *rx, size_t rx_cap, int *status)
+{
+    esp_http_client_handle_t client = http_client_get(url);
     if (client == NULL) {
-        ESP_LOGE(TAG, "HTTP client init failed");
         return ESP_ERR_NO_MEM;
     }
 
-    esp_http_client_set_header(client, "Authorization", s_auth_header);
-    esp_http_client_set_header(client, "Accept", "application/json");
-    if (strcmp(method, "POST") == 0) {
-        esp_http_client_set_method(client, HTTP_METHOD_POST);
-        esp_http_client_set_header(client, "Content-Type", "application/json");
-        esp_http_client_set_post_field(client, body, body != NULL ? (int)strlen(body) : 0);
-    } else {
-        esp_http_client_set_method(client, HTTP_METHOD_GET);
+    s_http_rx.buf = rx;
+    s_http_rx.cap = rx_cap;
+    s_http_rx.len = 0;
+    s_http_rx.truncated = false;
+    if (rx != NULL && rx_cap > 0) {
+        rx[0] = '\0';
     }
 
-    esp_err_t err = esp_http_client_perform(client);
-    const int status = esp_http_client_get_status_code(client);
+    esp_err_t err = esp_http_client_set_url(client, url);
+    if (err == ESP_OK) {
+        if (post) {
+            esp_http_client_set_method(client, HTTP_METHOD_POST);
+            /* Content-Type first: set_post_field() adds a form type if none is
+             * set. The client keeps the body pointer, so every request sets
+             * it again. */
+            err = esp_http_client_set_header(client, "Content-Type",
+                                             "application/json");
+            if (err == ESP_OK) {
+                err = esp_http_client_set_post_field(
+                    client, body, body != NULL ? (int)strlen(body) : 0);
+            }
+        } else {
+            esp_http_client_set_method(client, HTTP_METHOD_GET);
+            /* Drops the previous POST body pointer and its Content-Type.
+             * Deleting the header returns ESP_ERR_NOT_FOUND when there is
+             * none (fresh handle, GET after GET) after the body is already
+             * cleared, so that is success here; failing on it would abort
+             * every GET before it is sent. */
+            err = esp_http_client_set_post_field(client, NULL, 0);
+            if (err == ESP_ERR_NOT_FOUND) {
+                err = ESP_OK;
+            }
+        }
+    }
+    if (err == ESP_OK) {
+        err = esp_http_client_perform(client);
+    }
 
     if (rx != NULL && rx_cap > 0) {
-        rx[rxbuf.len < rx_cap ? rxbuf.len : rx_cap - 1] = '\0';
+        rx[s_http_rx.len < rx_cap ? s_http_rx.len : rx_cap - 1] = '\0';
     }
-    esp_http_client_cleanup(client);
-
     if (err != ESP_OK) {
-        ESP_LOGW(TAG, "REST %s %s failed: %s", method, path, esp_err_to_name(err));
+        http_client_drop();
         return err;
     }
-    if (status == 401 || status == 403) {
-        ESP_LOGW(TAG, "REST authentication rejected (status %d)", status);
-        return ESP_ERR_INVALID_STATE;
-    }
-    if (status == 404) {
-        return ESP_ERR_NOT_FOUND;
-    }
-    if (status < 200 || status >= 300) {
-        ESP_LOGW(TAG, "REST %s %s status %d", method, path, status);
-        return ESP_FAIL;
-    }
-    if (rx != NULL && rxbuf.truncated) {
-        ESP_LOGW(TAG, "REST response truncated for %s", path);
-        return ESP_ERR_INVALID_SIZE;
-    }
+    *status = esp_http_client_get_status_code(client);
+    s_http_used = true;
     return ESP_OK;
 }
 
-static esp_err_t rest_get_entity(const char *entity, cJSON **out)
+/* Errors esp_http_client_perform() (IDF 5.5) returns when a kept-alive
+ * connection was closed by the server: the header write fails (RST), or the
+ * response read sees FIN/RST (ENOTCONN -> CONNECTION_CLOSED, else
+ * FETCH_HEADER). A read timeout is ESP_ERR_HTTP_EAGAIN and is not retried:
+ * the request may have been executed. */
+static bool rest_stale_connection_error(esp_err_t err)
 {
-    if (out == NULL || !entity_configured(entity)) {
-        return ESP_ERR_INVALID_ARG;
+    return err == ESP_ERR_HTTP_WRITE_DATA ||
+           err == ESP_ERR_HTTP_FETCH_HEADER ||
+           err == ESP_ERR_HTTP_CONNECTION_CLOSED;
+}
+
+static rest_result_t rest_request(const char *method, const char *path,
+                                  const char *body, char *rx, size_t rx_cap)
+{
+    char url[256];
+    strlcpy(url, s_rest_base, sizeof(url));
+    if (strlcat(url, path, sizeof(url)) >= sizeof(url)) {
+        ESP_LOGE(TAG, "REST URL too long");
+        return REST_HTTP_ERROR;
     }
+
+    const bool post = strcmp(method, "POST") == 0;
+    const bool reused = s_http != NULL && s_http_used;
+    int status = 0;
+    esp_err_t err = rest_attempt(url, post, body, rx, rx_cap, &status);
+    if (reused && rest_stale_connection_error(err)) {
+        /* A kept-alive connection the server closed while idle fails on its
+         * next use. Retry once on a fresh connection. */
+        ESP_LOGD(TAG, "REST %s %s on reused connection failed: %s; retrying",
+                 method, path, esp_err_to_name(err));
+        err = rest_attempt(url, post, body, rx, rx_cap, &status);
+    }
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "REST %s %s failed: %s", method, path, esp_err_to_name(err));
+        return REST_TRANSPORT;
+    }
+
+    if (status == 401 || status == 403) {
+        ESP_LOGW(TAG, "REST authentication rejected (status %d)", status);
+        return REST_AUTH;
+    }
+    auth_mark_ok(); /* the token was accepted, whatever the status */
+    if (status == 404) {
+        return REST_NOT_FOUND;
+    }
+    if (status < 200 || status >= 300) {
+        ESP_LOGW(TAG, "REST %s %s status %d", method, path, status);
+        return REST_HTTP_ERROR;
+    }
+    if (rx != NULL && s_http_rx.truncated) {
+        ESP_LOGW(TAG, "REST response truncated for %s", path);
+        return REST_HTTP_ERROR;
+    }
+    return REST_OK;
+}
+
+static rest_result_t rest_get_entity(const char *entity, cJSON **out)
+{
     *out = NULL;
+    if (!entity_configured(entity)) {
+        return REST_HTTP_ERROR;
+    }
 
     char path[192];
     strlcpy(path, "/api/states/", sizeof(path));
     if (strlcat(path, entity, sizeof(path)) >= sizeof(path)) {
         ESP_LOGE(TAG, "HA entity ID is too long");
-        return ESP_ERR_INVALID_SIZE;
+        return REST_HTTP_ERROR;
     }
 
-    esp_err_t err = rest_request("GET", path, NULL, s_rest_rx, sizeof(s_rest_rx));
-    if (err != ESP_OK) {
-        return err;
+    const rest_result_t result =
+        rest_request("GET", path, NULL, s_rest_rx, HA_REST_RX_CAP + 1);
+    if (result != REST_OK) {
+        return result;
     }
 
     cJSON *root = cJSON_Parse(s_rest_rx);
     if (root == NULL) {
         ESP_LOGW(TAG, "Invalid JSON for %s", entity);
-        return ESP_ERR_INVALID_RESPONSE;
+        return REST_HTTP_ERROR;
     }
     *out = root;
-    return ESP_OK;
+    return REST_OK;
 }
 
 static void mark_script_unavailable(int index)
@@ -1182,37 +1512,74 @@ static void apply_script_json(int index, const cJSON *state_obj)
     }
 }
 
-static void sync_scripts(int index)
+static rest_result_t sync_light(int index)
+{
+    cJSON *root = NULL;
+    const rest_result_t result = rest_get_entity(s_light_entities[index], &root);
+    if (result == REST_OK) {
+        apply_light_json(index, root);
+        cJSON_Delete(root);
+    } else if (result == REST_NOT_FOUND) {
+        mark_light_unavailable(index);
+    }
+    return result;
+}
+
+static rest_result_t sync_sublight(int sub_index)
+{
+    /* A missing member bulb only marks that bulb unavailable. */
+    cJSON *root = NULL;
+    const rest_result_t result =
+        rest_get_entity(k_sublight_entities[sub_index], &root);
+    if (result == REST_OK) {
+        apply_sublight_json(sub_index, root);
+        cJSON_Delete(root);
+    } else if (result == REST_NOT_FOUND) {
+        mark_sublight_unavailable(sub_index);
+    }
+    return result;
+}
+
+static rest_result_t sync_script(int index)
 {
     char entity[SETTINGS_ENTITY_MAX];
     if (!ha_client_script_entity(index, entity, sizeof(entity))) {
         mark_script_unavailable(index);
-        return;
+        return REST_OK;
     }
 
     cJSON *root = NULL;
-    esp_err_t err = rest_get_entity(entity, &root);
-    if (err == ESP_OK) {
+    const rest_result_t result = rest_get_entity(entity, &root);
+    if (result == REST_OK) {
         apply_script_json(index, root);
         cJSON_Delete(root);
-    } else if (err == ESP_ERR_NOT_FOUND) {
+    } else if (result == REST_NOT_FOUND) {
         mark_script_unavailable(index);
-    } else if (err == ESP_ERR_INVALID_STATE) {
-        s_auth_failed = true;
-        s_transport_ready = false;
     }
+    return result;
 }
 
-static void sync_weather_forecast_type(const char *entity, const char *type,
-                                       bool is_daily)
+static rest_result_t sync_weather_state(void)
 {
-    if (!entity_configured(entity)) {
-        return;
+    cJSON *root = NULL;
+    const rest_result_t result = rest_get_entity(s_weather_entity, &root);
+    if (result == REST_OK) {
+        apply_weather_json(root);
+        cJSON_Delete(root);
+    } else if (result == REST_NOT_FOUND) {
+        mark_weather_unavailable();
     }
+    return result;
+}
+
+static rest_result_t sync_weather_forecast_type(const char *entity,
+                                                const char *type, bool is_daily)
+{
+    static bool s_size_logged[2];
 
     cJSON *request = cJSON_CreateObject();
     if (request == NULL) {
-        return;
+        return REST_OK;
     }
     cJSON_AddStringToObject(request, "entity_id", entity);
     cJSON_AddStringToObject(request, "type", type);
@@ -1220,24 +1587,32 @@ static void sync_weather_forecast_type(const char *entity, const char *type,
     char *body = cJSON_PrintUnformatted(request);
     cJSON_Delete(request);
     if (body == NULL) {
-        return;
+        return REST_OK;
     }
 
-    esp_err_t err = rest_request(
+    const rest_result_t result = rest_request(
         "POST", "/api/services/weather/get_forecasts?return_response", body,
-        s_rest_rx, sizeof(s_rest_rx));
+        s_rest_rx, HA_REST_RX_CAP + 1);
     cJSON_free(body);
-    if (err != ESP_OK) {
-        /* Integrations that only provide the other forecast type answer 400
-         * here. Keep whatever arrays are already known. */
-        ESP_LOGI(TAG, "weather %s forecast unavailable", type);
-        return;
+    if (result != REST_OK) {
+        if (!rest_fatal(result)) {
+            /* Integrations that only provide the other forecast type answer
+             * 400 here. Keep whatever arrays are already known. */
+            ESP_LOGI(TAG, "weather %s forecast unavailable", type);
+        }
+        return result;
+    }
+
+    if (!s_size_logged[is_daily ? 1 : 0]) {
+        s_size_logged[is_daily ? 1 : 0] = true;
+        ESP_LOGI(TAG, "weather %s forecast payload: %u bytes", type,
+                 (unsigned)strlen(s_rest_rx));
     }
 
     cJSON *root = cJSON_Parse(s_rest_rx);
     if (root == NULL) {
         ESP_LOGW(TAG, "Invalid %s forecast JSON", type);
-        return;
+        return REST_HTTP_ERROR;
     }
 
     const cJSON *service_response =
@@ -1254,7 +1629,7 @@ static void sync_weather_forecast_type(const char *entity, const char *type,
     }
     if (!cJSON_IsArray(forecast)) {
         cJSON_Delete(root);
-        return;
+        return REST_OK;
     }
 
     ha_forecast_item_t items[HA_FORECAST_DAILY_COUNT];
@@ -1264,7 +1639,7 @@ static void sync_weather_forecast_type(const char *entity, const char *type,
     cJSON_Delete(root);
 
     if (count <= 0) {
-        return;
+        return REST_OK;
     }
 
     /* met.no often returns six daily entries. Extrapolate the missing 7th day
@@ -1289,102 +1664,80 @@ static void sync_weather_forecast_type(const char *entity, const char *type,
     portEXIT_CRITICAL(&s_lock);
 
     ESP_LOGI(TAG, "weather %s forecast: %d slot(s)", type, count);
+    return REST_OK;
 }
 
-static bool sync_all(void)
+/* Run the requested parts of a REST sync. Stops at the first transport error
+ * or rejected token; a 404 or other HTTP error only affects that item.
+ * Returns false when the sync was cut short. */
+static bool sync_run(unsigned parts)
 {
     if (s_auth_failed) {
         return false;
     }
 
-    bool transport_ok = true;
+    rest_result_t result = REST_OK;
+    bool requested = false; /* at least one request was made */
 
-    for (int i = 0; i < HA_LIGHT_COUNT; i++) {
-        const char *entity = s_light_entities[i];
-        if (!entity_configured(entity)) {
-            continue;
-        }
-
-        cJSON *root = NULL;
-        esp_err_t err = rest_get_entity(entity, &root);
-        if (err == ESP_OK) {
-            apply_light_json(i, root);
-            cJSON_Delete(root);
-        } else if (err == ESP_ERR_NOT_FOUND) {
-            mark_light_unavailable(i);
-        } else {
-            transport_ok = false;
-            if (err == ESP_ERR_INVALID_STATE) {
-                s_auth_failed = true;
-                s_transport_ready = false;
-            }
-            break;
-        }
-    }
-
-    if (transport_ok) {
-        /* Member bulbs of the grouped panels; a missing entity only marks that
-         * one sublight unavailable and never fails the whole sync. */
-        for (int i = 0; i < HA_SUBLIGHT_COUNT; i++) {
-            cJSON *root = NULL;
-            esp_err_t err = rest_get_entity(k_sublight_entities[i], &root);
-            if (err == ESP_OK) {
-                apply_sublight_json(i, root);
-                cJSON_Delete(root);
-            } else if (err == ESP_ERR_NOT_FOUND) {
-                mark_sublight_unavailable(i);
-            } else {
-                transport_ok = false;
-                if (err == ESP_ERR_INVALID_STATE) {
-                    s_auth_failed = true;
-                    s_transport_ready = false;
-                }
-                break;
-            }
-        }
-    }
-
-    if (transport_ok) {
-        const char *weather_entity = s_weather_entity;
-        if (entity_configured(weather_entity)) {
-            cJSON *root = NULL;
-            esp_err_t err = rest_get_entity(weather_entity, &root);
-            if (err == ESP_OK) {
-                apply_weather_json(root);
-                cJSON_Delete(root);
-                sync_weather_forecast_type(weather_entity, "hourly", false);
-                sync_weather_forecast_type(weather_entity, "daily", true);
-            } else if (err == ESP_ERR_NOT_FOUND) {
-                mark_weather_unavailable();
-            } else {
-                transport_ok = false;
-                if (err == ESP_ERR_INVALID_STATE) {
-                    s_auth_failed = true;
-                    s_transport_ready = false;
-                }
-            }
-        }
-    }
-
-    if (transport_ok) {
-        for (int i = 0; i < HA_LIGHT_COUNT; i++) {
+    if ((parts & HA_SYNC_LIGHTS) != 0) {
+        for (int i = 0; i < HA_LIGHT_COUNT && !rest_fatal(result); i++) {
             if (entity_configured(s_light_entities[i])) {
-                sync_scripts(i);
+                result = sync_light(i);
             }
         }
-        if (s_auth_failed) {
-            transport_ok = false;
+        for (int i = 0; i < HA_SUBLIGHT_COUNT && !rest_fatal(result); i++) {
+            result = sync_sublight(i);
+        }
+        requested = true;
+        for (int i = 0; i < HA_LIGHT_COUNT && !rest_fatal(result); i++) {
+            if (entity_configured(s_light_entities[i])) {
+                result = sync_script(i);
+            }
         }
     }
 
-    if (transport_ok) {
-        set_state(HA_CONNECTED);
-    } else if (s_auth_failed) {
-        set_state(HA_OFFLINE);
-    } else {
-        set_state(HA_CONNECTING);
+    const bool weather = entity_configured(s_weather_entity);
+    if ((parts & HA_SYNC_WEATHER) != 0 && weather && !rest_fatal(result)) {
+        result = sync_weather_state();
+        requested = true;
     }
-    return transport_ok;
+    if ((parts & HA_SYNC_FORECAST) != 0 && weather && !rest_fatal(result)) {
+        requested = true;
+        result = sync_weather_forecast_type(s_weather_entity, "hourly", false);
+        if (!rest_fatal(result)) {
+            result = sync_weather_forecast_type(s_weather_entity, "daily", true);
+        }
+    }
+
+    if (result == REST_AUTH) {
+        auth_mark_failed();
+    } else if (result == REST_TRANSPORT) {
+        /* An authenticated WebSocket proves HA is reachable; a failed REST
+         * request alone must not show the offline/connecting state. */
+        if (!s_ws_authed) {
+            set_state(HA_CONNECTING);
+        }
+    } else if (requested) {
+        /* A pass with nothing to fetch (no weather entity) proves nothing. */
+        set_state(HA_CONNECTED);
+    }
+    return !rest_fatal(result);
+}
+
+static int current_brightness(int index)
+{
+    portENTER_CRITICAL(&s_lock);
+    int brightness = s_lights[index].brightness;
+    portEXIT_CRITICAL(&s_lock);
+    return brightness > 0 ? brightness : 255;
+}
+
+static int current_sublight_brightness(int sub_index)
+{
+    portENTER_CRITICAL(&s_lock);
+    int brightness = s_sublights[sub_index].brightness;
+    portEXIT_CRITICAL(&s_lock);
+    return brightness > 0 ? brightness : 255;
 }
 
 static void rest_post_command(const ha_cmd_t *cmd)
@@ -1429,10 +1782,10 @@ static void rest_post_command(const ha_cmd_t *cmd)
             return;
         }
 
-        esp_err_t err = rest_request("POST", path, body, NULL, 0);
+        const rest_result_t result = rest_request("POST", path, body, NULL, 0);
         cJSON_free(body);
 
-        if (err == ESP_OK) {
+        if (result == REST_OK) {
             portENTER_CRITICAL(&s_lock);
             ha_light_state_t *dst = &s_lights[cmd->index];
             dst->script_available = true;
@@ -1442,12 +1795,10 @@ static void rest_post_command(const ha_cmd_t *cmd)
             }
             portEXIT_CRITICAL(&s_lock);
             set_state(HA_CONNECTED);
-        } else if (err == ESP_ERR_NOT_FOUND) {
+        } else if (result == REST_NOT_FOUND) {
             mark_script_unavailable(cmd->index);
-        } else if (err == ESP_ERR_INVALID_STATE) {
-            s_auth_failed = true;
-            s_transport_ready = false;
-            set_state(HA_OFFLINE);
+        } else if (result == REST_AUTH) {
+            auth_mark_failed();
         }
         return;
     }
@@ -1481,10 +1832,14 @@ static void rest_post_command(const ha_cmd_t *cmd)
         cmd->light_cmd == HA_LIGHT_CMD_ONOFF && !cmd->on;
     const char *path = turning_off ? "/api/services/light/turn_off"
                                    : "/api/services/light/turn_on";
+    const int brightness =
+        !cmd->brightness_auto ? cmd->brightness
+        : cmd->is_sublight    ? current_sublight_brightness(cmd->index)
+                              : current_brightness(cmd->index);
 
     if (!turning_off) {
-        if (cmd->brightness > 0) {
-            cJSON_AddNumberToObject(root, "brightness", cmd->brightness);
+        if (brightness > 0) {
+            cJSON_AddNumberToObject(root, "brightness", brightness);
         }
         if (cmd->light_cmd == HA_LIGHT_CMD_RGB) {
             cJSON *rgb = cJSON_CreateArray();
@@ -1512,20 +1867,27 @@ static void rest_post_command(const ha_cmd_t *cmd)
         return;
     }
 
-    esp_err_t err = rest_request("POST", path, body, NULL, 0);
+    if (turning_off) {
+        stamp_off_sent(cmd->is_sublight, cmd->index);
+    }
+    const rest_result_t result = rest_request("POST", path, body, NULL, 0);
     cJSON_free(body);
+    if (turning_off) {
+        /* HA may report the off only once the (slow) POST returns. */
+        stamp_off_sent(cmd->is_sublight, cmd->index);
+    }
 
-    if (err == ESP_OK) {
+    if (result == REST_OK) {
         portENTER_CRITICAL(&s_lock);
         if (cmd->light_cmd == HA_LIGHT_CMD_ONOFF) {
             light_state->on = cmd->on;
-            if (cmd->on && cmd->brightness > 0) {
-                light_state->brightness = cmd->brightness;
+            if (cmd->on && brightness > 0) {
+                light_state->brightness = brightness;
             }
         } else {
             light_state->on = true;
-            if (cmd->brightness > 0) {
-                light_state->brightness = cmd->brightness;
+            if (brightness > 0) {
+                light_state->brightness = brightness;
             }
             if (cmd->light_cmd == HA_LIGHT_CMD_RGB) {
                 memcpy(light_state->rgb, cmd->rgb, sizeof(light_state->rgb));
@@ -1539,80 +1901,197 @@ static void rest_post_command(const ha_cmd_t *cmd)
         light_state->available = true;
         portEXIT_CRITICAL(&s_lock);
         set_state(HA_CONNECTED);
-    } else if (err == ESP_ERR_NOT_FOUND) {
+    } else if (result == REST_NOT_FOUND) {
         if (cmd->is_sublight) {
             mark_sublight_unavailable(cmd->index);
         } else {
             mark_light_unavailable(cmd->index);
         }
-    } else if (err == ESP_ERR_INVALID_STATE) {
-        s_auth_failed = true;
-        s_transport_ready = false;
-        set_state(HA_OFFLINE);
+    } else if (result == REST_AUTH) {
+        auth_mark_failed();
     }
-    /* Other failures are retried by the next periodic REST sync. */
+    /* Other failures are corrected by the next REST sync. */
 }
+
+/* ------------------------------------------------------------------------- */
+/* Command slots                                                             */
+/* ------------------------------------------------------------------------- */
+
+static int cmd_slot_key(const ha_cmd_t *cmd)
+{
+    if (cmd->kind == HA_CMD_SCRIPT) {
+        return HA_SLOT_SCRIPT_BASE + cmd->index;
+    }
+    const int base = cmd->is_sublight ? HA_SLOT_SUB_BASE : 0;
+    return base + cmd->index * HA_LIGHT_CMD_KINDS + (int)cmd->light_cmd;
+}
+
+/* A panel, its fx script and its member bulbs drive the same physical lights,
+ * so commands within one family must keep their relative order. */
+static int slot_family(int key)
+{
+    if (key >= HA_SLOT_SCRIPT_BASE) {
+        return key - HA_SLOT_SCRIPT_BASE;
+    }
+    if (key >= HA_SLOT_SUB_BASE) {
+        return sublight_parent((key - HA_SLOT_SUB_BASE) / HA_LIGHT_CMD_KINDS);
+    }
+    return key / HA_LIGHT_CMD_KINDS;
+}
+
+/* Store cmd as the latest value for its key. A new key is appended to the
+ * FIFO. A busy key is overwritten in place and keeps its FIFO position, so a
+ * stream of updates (slider drag, FX) cannot starve other lights; it moves to
+ * the tail only when a command for the same family is queued behind it, so
+ * the newest command for those lights still lands last (off, colour, off
+ * must end off). */
+static void cmd_slots_put(const ha_cmd_t *cmd)
+{
+    const int key = cmd_slot_key(cmd);
+
+    portENTER_CRITICAL(&s_lock);
+    s_slots[key] = *cmd;
+    if (!s_slot_busy[key]) {
+        s_slot_busy[key] = true;
+        s_slot_fifo[s_slot_fifo_len++] = (uint8_t)key;
+    } else {
+        int pos = 0;
+        while (pos < s_slot_fifo_len && s_slot_fifo[pos] != key) {
+            pos++;
+        }
+        const int family = slot_family(key);
+        bool family_behind = false;
+        for (int i = pos + 1; i < s_slot_fifo_len; i++) {
+            if (slot_family(s_slot_fifo[i]) == family) {
+                family_behind = true;
+                break;
+            }
+        }
+        if (family_behind) {
+            memmove(&s_slot_fifo[pos], &s_slot_fifo[pos + 1],
+                    (size_t)(s_slot_fifo_len - pos - 1));
+            s_slot_fifo[s_slot_fifo_len - 1] = (uint8_t)key;
+        }
+    }
+    portEXIT_CRITICAL(&s_lock);
+}
+
+static bool cmd_slots_pop(ha_cmd_t *out)
+{
+    bool have = false;
+
+    portENTER_CRITICAL(&s_lock);
+    if (s_slot_fifo_len > 0) {
+        const int key = s_slot_fifo[0];
+        memmove(&s_slot_fifo[0], &s_slot_fifo[1], (size_t)(s_slot_fifo_len - 1));
+        s_slot_fifo_len--;
+        s_slot_busy[key] = false;
+        *out = s_slots[key];
+        have = true;
+    }
+    portEXIT_CRITICAL(&s_lock);
+    return have;
+}
+
+static void wake_worker(void)
+{
+    if (s_worker_task != NULL) {
+        xTaskNotifyGive(s_worker_task);
+    }
+}
+
+static bool take_sync_request(void)
+{
+    portENTER_CRITICAL(&s_lock);
+    const bool requested = s_sync_requested;
+    s_sync_requested = false;
+    portEXIT_CRITICAL(&s_lock);
+    return requested;
+}
+
+static void ws_kick(void);
 
 static void ha_worker_task(void *arg)
 {
     (void)arg;
 
-    int64_t next_sync_us = esp_timer_get_time();
+    static const unsigned k_part_bit[HA_SYNC_PARTS] = {
+        HA_SYNC_LIGHTS, HA_SYNC_WEATHER, HA_SYNC_FORECAST,
+    };
+    static const int64_t k_part_period_us[HA_SYNC_PARTS] = {
+        HA_SYNC_LIGHTS_PERIOD_US, HA_SYNC_WEATHER_PERIOD_US,
+        HA_SYNC_FORECAST_PERIOD_US,
+    };
+    int64_t next_due_us[HA_SYNC_PARTS];
+    const int64_t start_us = esp_timer_get_time();
+    for (int p = 0; p < HA_SYNC_PARTS; p++) {
+        next_due_us[p] = start_us + HA_SYNC_BOOT_GRACE_US;
+    }
 
     for (;;) {
         int64_t now = esp_timer_get_time();
-        if (now >= next_sync_us) {
-            sync_all();
-            next_sync_us = esp_timer_get_time() + HA_SYNC_PERIOD_US;
+        unsigned parts = take_sync_request() ? HA_SYNC_ALL : 0;
+
+        const bool retry = take_retry_request();
+        const bool auth_due = auth_retry_due(now);
+        if (retry || auth_due) {
+            if (auth_due) {
+                ESP_LOGI(TAG, "retrying Home Assistant authentication");
+            }
+            if (ha_client_state() == HA_OFFLINE) {
+                set_state(HA_CONNECTING);
+            }
+            ws_kick();
+            parts = HA_SYNC_ALL;
+        }
+        for (int p = 0; p < HA_SYNC_PARTS; p++) {
+            if (now >= next_due_us[p]) {
+                parts |= k_part_bit[p];
+            }
+        }
+        if (parts != 0) {
+            const bool complete = sync_run(parts);
             now = esp_timer_get_time();
+            for (int p = 0; p < HA_SYNC_PARTS; p++) {
+                if ((parts & k_part_bit[p]) == 0) {
+                    continue;
+                }
+                int64_t delay = k_part_period_us[p];
+                if (!complete && delay > HA_SYNC_RETRY_US) {
+                    delay = HA_SYNC_RETRY_US;
+                }
+                next_due_us[p] = now + delay;
+            }
         }
 
-        int64_t wait_ms = (next_sync_us - now) / 1000;
+        /* One command per pass so a long stream of FX sends never holds off
+         * a due sync. */
+        ha_cmd_t cmd;
+        if (cmd_slots_pop(&cmd)) {
+            if (!s_auth_failed) { /* the token is paused: drop, do not POST */
+                rest_post_command(&cmd);
+            }
+            continue;
+        }
+
+        now = esp_timer_get_time();
+        int64_t wait_us = next_due_us[0] - now;
+        for (int p = 1; p < HA_SYNC_PARTS; p++) {
+            if (next_due_us[p] - now < wait_us) {
+                wait_us = next_due_us[p] - now;
+            }
+        }
+        int64_t wait_ms = wait_us / 1000;
         if (wait_ms > 1000) {
             wait_ms = 1000;
         } else if (wait_ms < 1) {
             wait_ms = 1;
         }
-
-        ha_cmd_t cmd;
-        if (xQueueReceive(s_cmd_queue, &cmd, pdMS_TO_TICKS((uint32_t)wait_ms)) == pdTRUE) {
-            if (cmd.sync) {
-                sync_all();
-                next_sync_us = esp_timer_get_time() + HA_SYNC_PERIOD_US;
-            } else {
-                /* Latest-wins coalescing: while this task is inside the
-                 * synchronous POST above, a slider drag queues many commands.
-                 * Drain them now and keep only the freshest value for the same
-                 * (kind, light_cmd, index); every other command keeps its
-                 * relative order and runs after this POST. */
-                int deferred = 0;
-                ha_cmd_t next;
-                while (xQueueReceive(s_cmd_queue, &next, 0) == pdTRUE) {
-                    if (next.kind == HA_CMD_LIGHT && cmd.kind == HA_CMD_LIGHT &&
-                        next.is_sublight == cmd.is_sublight &&
-                        next.index == cmd.index &&
-                        next.light_cmd == cmd.light_cmd) {
-                        cmd = next;
-                        continue;
-                    }
-                    if (deferred < HA_CMD_QUEUE_DEPTH) {
-                        s_deferred_cmds[deferred++] = next;
-                    }
-                }
-
-                rest_post_command(&cmd);
-
-                for (int i = 0; i < deferred; i++) {
-                    const ha_cmd_t *queued = &s_deferred_cmds[i];
-                    if (queued->sync) {
-                        sync_all();
-                        next_sync_us = esp_timer_get_time() + HA_SYNC_PERIOD_US;
-                    } else {
-                        rest_post_command(queued);
-                    }
-                }
-            }
+        TickType_t wait_ticks = pdMS_TO_TICKS((uint32_t)wait_ms);
+        if (wait_ticks == 0) {
+            wait_ticks = 1; /* never spin when less than a tick remains */
         }
+        (void)ulTaskNotifyTake(pdTRUE, wait_ticks);
     }
 }
 
@@ -1639,9 +2118,6 @@ static void ws_send_json(cJSON *root)
 
 static void ws_send_auth(void)
 {
-    if (s_auth_failed) {
-        return;
-    }
     cJSON *root = cJSON_CreateObject();
     if (root == NULL) {
         return;
@@ -1665,14 +2141,10 @@ static void ws_send_subscribe(void)
 
 static void request_rest_sync(void)
 {
-    if (s_cmd_queue == NULL) {
-        return;
-    }
-    ha_cmd_t cmd = {
-        .index = -1,
-        .sync = true,
-    };
-    (void)xQueueSend(s_cmd_queue, &cmd, 0);
+    portENTER_CRITICAL(&s_lock);
+    s_sync_requested = true;
+    portEXIT_CRITICAL(&s_lock);
+    wake_worker();
 }
 
 static void ws_handle_event(const cJSON *root)
@@ -1724,8 +2196,65 @@ static void ws_handle_event(const cJSON *root)
     }
 }
 
+/* True when text contains entity as a complete JSON string ("light.a" must
+ * not match inside "light.a_2"). */
+static bool text_has_entity(const char *text, const char *entity)
+{
+    const size_t n = strlen(entity);
+    if (n == 0) {
+        return false;
+    }
+    for (const char *p = strstr(text, entity); p != NULL;
+         p = strstr(p + 1, entity)) {
+        if (p > text && p[-1] == '"' && p[n] == '"') {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void build_ws_entity_filter(void)
+{
+    s_ws_entity_count = 0;
+    for (int i = 0; i < HA_LIGHT_COUNT; i++) {
+        if (entity_configured(s_light_entities[i])) {
+            s_ws_entities[s_ws_entity_count++] = s_light_entities[i];
+        }
+    }
+    for (int i = 0; i < HA_SUBLIGHT_COUNT; i++) {
+        s_ws_entities[s_ws_entity_count++] = k_sublight_entities[i];
+    }
+    if (entity_configured(s_weather_entity)) {
+        s_ws_entities[s_ws_entity_count++] = s_weather_entity;
+    }
+    for (int i = 0; i < HA_LIGHT_COUNT; i++) {
+        if (ha_client_script_entity(i, s_script_entities[i],
+                                    sizeof(s_script_entities[i]))) {
+            s_ws_entities[s_ws_entity_count++] = s_script_entities[i];
+        }
+    }
+}
+
+/* The subscription delivers state_changed for every HA entity. Skip the
+ * cJSON parse unless the raw text names one of ours. */
+static bool ws_event_is_ours(const char *text)
+{
+    for (int i = 0; i < s_ws_entity_count; i++) {
+        if (text_has_entity(text, s_ws_entities[i])) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static void ws_handle_text(const char *text)
 {
+    /* Only state_changed events are filtered; auth_*, result and pong
+     * messages never contain this token and are parsed as before. */
+    if (strstr(text, "\"state_changed\"") != NULL && !ws_event_is_ours(text)) {
+        return;
+    }
+
     cJSON *root = cJSON_Parse(text);
     if (root == NULL) {
         ESP_LOGW(TAG, "WebSocket JSON parse failed");
@@ -1736,21 +2265,30 @@ static void ws_handle_text(const char *text)
     if (cJSON_IsString(type)) {
         const char *value = type->valuestring;
         if (strcmp(value, "auth_required") == 0) {
-            ws_send_auth();
+            bool paused;
+            portENTER_CRITICAL(&s_lock);
+            paused = s_auth_failed;
+            s_ws_auth_pending = paused;
+            portEXIT_CRITICAL(&s_lock);
+            if (!paused) {
+                ws_send_auth();
+            }
         } else if (strcmp(value, "auth_ok") == 0) {
-            if (!s_auth_failed) {
-                set_state(HA_CONNECTED);
-                ws_send_subscribe();
-                request_rest_sync();
-                ESP_LOGI(TAG, "WebSocket authenticated");
-            }
+            /* HA just accepted the token, so end any pause (a REST 401 may
+             * have raced this attempt) and always subscribe; otherwise the
+             * socket would stay authenticated but deaf. */
+            portENTER_CRITICAL(&s_lock);
+            s_auth_failed = false;
+            s_auth_backoff_us = HA_AUTH_BACKOFF_MIN_US;
+            s_ws_auth_pending = false;
+            portEXIT_CRITICAL(&s_lock);
+            s_ws_authed = true;
+            set_state(HA_CONNECTED);
+            ws_send_subscribe();
+            request_rest_sync();
+            ESP_LOGI(TAG, "WebSocket authenticated");
         } else if (strcmp(value, "auth_invalid") == 0) {
-            if (!s_auth_failed) {
-                ESP_LOGE(TAG, "Home Assistant authentication failed; check token");
-            }
-            s_auth_failed = true;
-            s_transport_ready = false;
-            set_state(HA_OFFLINE);
+            auth_mark_failed();
         } else if (strcmp(value, "event") == 0) {
             ws_handle_event(root);
         }
@@ -1764,33 +2302,63 @@ static void ws_handle_frame(const esp_websocket_event_data_t *data)
         return;
     }
 
-    if (data->op_code == 0x01 && data->payload_offset == 0) {
-        s_ws_rx_len = 0;
-        s_ws_rx_overflow = false;
-    } else if (data->op_code != 0x00 && data->op_code != 0x01) {
-        /* Control frames may interleave with a fragmented text message. */
+    const ws_reasm_result_t result =
+        ws_reasm_feed(&s_ws_reasm, data->op_code, data->fin, data->payload_len,
+                      data->payload_offset, data->data_ptr, data->data_len);
+    if (result == WS_REASM_COMPLETE) {
+        if (s_ws_reasm.len > 0) {
+            ws_handle_text(s_ws_reasm.buf);
+        }
+    } else if (result == WS_REASM_DROPPED) {
+        ESP_LOGW(TAG, "WebSocket message of %u bytes exceeds %d; dropped",
+                 (unsigned)s_ws_reasm.total, HA_WS_RX_CAP);
+    }
+}
+
+/* Worker only (it may block up to 1 s on a send). Reconnect now if the
+ * WebSocket is down, or send the auth that was held back while paused. */
+static void ws_kick(void)
+{
+    if (s_ws == NULL) {
         return;
     }
-
-    if (data->data_len > 0) {
-        if (s_ws_rx_len + (size_t)data->data_len > HA_WS_RX_CAP) {
-            s_ws_rx_overflow = true;
-        } else {
-            memcpy(s_ws_rx + s_ws_rx_len, data->data_ptr, (size_t)data->data_len);
-            s_ws_rx_len += (size_t)data->data_len;
-        }
+    if (!esp_websocket_client_is_connected(s_ws)) {
+        /* Cuts the client's pending reconnect wait (the call wakes it). The
+         * event handler restores the normal delay on the next connection
+         * event, so a dead host is not retried every 50 ms. */
+        (void)esp_websocket_client_set_reconnect_timeout(s_ws, HA_WS_KICK_MS);
+        return;
     }
-
-    if (data->fin) {
-        if (s_ws_rx_overflow) {
-            ESP_LOGW(TAG, "WebSocket message exceeds %d bytes; dropped", HA_WS_RX_CAP);
-        } else if (s_ws_rx_len > 0) {
-            s_ws_rx[s_ws_rx_len] = '\0';
-            ws_handle_text(s_ws_rx);
-        }
-        s_ws_rx_len = 0;
-        s_ws_rx_overflow = false;
+    portENTER_CRITICAL(&s_lock);
+    const bool pending = s_ws_auth_pending;
+    s_ws_auth_pending = false;
+    portEXIT_CRITICAL(&s_lock);
+    if (pending) {
+        ws_send_auth();
     }
+}
+
+static void ws_connection_event(void)
+{
+    ws_reasm_reset(&s_ws_reasm);
+    s_ws_authed = false;
+
+    const int64_t now = esp_timer_get_time();
+    portENTER_CRITICAL(&s_lock);
+    s_ws_auth_pending = false;
+    const bool paused = s_auth_failed;
+    const int64_t pause_left_us = s_auth_retry_us - now;
+    portEXIT_CRITICAL(&s_lock);
+
+    /* Normally reconnect after 5 s; this also undoes a ws_kick(). While the
+     * token is paused, auth is held back and HA drops the socket after 10 s,
+     * so wait out the pause instead of cycling every ~15 s. ws_kick() cuts
+     * the wait when the pause ends or on ha_client_retry_now(). */
+    int delay_ms = HA_WS_TIMEOUT_MS;
+    if (paused && pause_left_us / 1000 > HA_WS_TIMEOUT_MS) {
+        delay_ms = (int)(pause_left_us / 1000);
+    }
+    (void)esp_websocket_client_set_reconnect_timeout(s_ws, delay_ms);
 }
 
 static void ws_event_handler(void *arg, esp_event_base_t base, int32_t event_id,
@@ -1801,8 +2369,7 @@ static void ws_event_handler(void *arg, esp_event_base_t base, int32_t event_id,
 
     switch (event_id) {
     case WEBSOCKET_EVENT_CONNECTED:
-        s_ws_rx_len = 0;
-        s_ws_rx_overflow = false;
+        ws_connection_event();
         if (!s_auth_failed) {
             set_state(HA_CONNECTING);
         }
@@ -1810,16 +2377,14 @@ static void ws_event_handler(void *arg, esp_event_base_t base, int32_t event_id,
         break;
     case WEBSOCKET_EVENT_DISCONNECTED:
     case WEBSOCKET_EVENT_CLOSED:
-        s_ws_rx_len = 0;
-        s_ws_rx_overflow = false;
+        ws_connection_event();
         if (!s_auth_failed) {
             set_state(HA_CONNECTING);
             ESP_LOGW(TAG, "WebSocket disconnected");
         }
         break;
     case WEBSOCKET_EVENT_ERROR:
-        s_ws_rx_len = 0;
-        s_ws_rx_overflow = false;
+        ws_connection_event();
         if (!s_auth_failed) {
             set_state(HA_CONNECTING);
             ESP_LOGW(TAG, "WebSocket error");
@@ -1835,24 +2400,26 @@ static void ws_event_handler(void *arg, esp_event_base_t base, int32_t event_id,
 
 static bool start_transport(void)
 {
-    s_cmd_queue = xQueueCreate(HA_CMD_QUEUE_DEPTH, sizeof(ha_cmd_t));
-    if (s_cmd_queue == NULL) {
-        ESP_LOGE(TAG, "command queue allocation failed");
+    /* PSRAM only, like the WebSocket buffer below. */
+    s_rest_rx = heap_caps_malloc(HA_REST_RX_CAP + 1,
+                                 MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (s_rest_rx == NULL) {
+        ESP_LOGE(TAG, "REST buffer allocation failed; staying offline");
         return false;
     }
+    s_rest_rx[0] = '\0';
 
-    s_transport_ready = true;
     set_state(HA_CONNECTING);
 
     BaseType_t ok = xTaskCreatePinnedToCore(ha_worker_task, "ha_worker", 8192,
-                                            NULL, 3, NULL, 0);
+                                            NULL, 3, &s_worker_task, 0);
     if (ok != pdPASS) {
         ESP_LOGE(TAG, "HA worker task creation failed");
-        s_transport_ready = false;
-        vQueueDelete(s_cmd_queue);
-        s_cmd_queue = NULL;
+        s_worker_task = NULL;
         return false;
     }
+    /* Commands are accepted only once the worker exists to be woken. */
+    s_transport_ready = true;
 
     esp_websocket_client_config_t ws_config = {
         .uri = s_ws_uri,
@@ -1866,7 +2433,20 @@ static bool start_transport(void)
         .task_prio = 3,
         .task_stack = 6144,
         .task_name = "ha_ws",
+        .ping_interval_sec = HA_WS_PING_INTERVAL_SEC,
+        .pingpong_timeout_sec = HA_WS_PINGPONG_TIMEOUT_SEC,
     };
+
+    /* PSRAM only: falling back to 16 KB of internal RAM would recreate the
+     * pressure this buffer moved out of .bss to relieve. */
+    s_ws_rx_buf = heap_caps_malloc(HA_WS_RX_CAP + 1,
+                                   MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (s_ws_rx_buf == NULL) {
+        ESP_LOGE(TAG, "WebSocket buffer allocation failed; REST polling only");
+        return true;
+    }
+    ws_reasm_init(&s_ws_reasm, s_ws_rx_buf, HA_WS_RX_CAP);
+    build_ws_entity_filter();
 
     s_ws = esp_websocket_client_init(&ws_config);
     if (s_ws == NULL) {
@@ -2012,7 +2592,8 @@ static esp_err_t queue_light_cmd(const ha_cmd_t *cmd)
     } else if (cmd->index < 0 || cmd->index >= HA_LIGHT_COUNT) {
         return ESP_ERR_INVALID_ARG;
     }
-    if (!configured() || !s_transport_ready || s_cmd_queue == NULL) {
+    if (!configured() || !s_transport_ready || s_auth_failed ||
+        s_worker_task == NULL) {
         return ESP_ERR_INVALID_STATE;
     }
     if (cmd->kind == HA_CMD_LIGHT && !cmd->is_sublight &&
@@ -2025,26 +2606,13 @@ static esp_err_t queue_light_cmd(const ha_cmd_t *cmd)
             return ESP_ERR_INVALID_STATE;
         }
     }
-    if (xQueueSend(s_cmd_queue, cmd, 0) != pdTRUE) {
-        return ESP_ERR_TIMEOUT;
+    if (cmd->kind == HA_CMD_LIGHT && cmd->light_cmd == HA_LIGHT_CMD_ONOFF &&
+        !cmd->on) {
+        stamp_off_sent(cmd->is_sublight, cmd->index);
     }
+    cmd_slots_put(cmd);
+    wake_worker();
     return ESP_OK;
-}
-
-static int current_brightness(int index)
-{
-    portENTER_CRITICAL(&s_lock);
-    int brightness = s_lights[index].brightness;
-    portEXIT_CRITICAL(&s_lock);
-    return brightness > 0 ? brightness : 255;
-}
-
-static int current_sublight_brightness(int sub_index)
-{
-    portENTER_CRITICAL(&s_lock);
-    int brightness = s_sublights[sub_index].brightness;
-    portEXIT_CRITICAL(&s_lock);
-    return brightness > 0 ? brightness : 255;
 }
 
 esp_err_t ha_client_set_light(int index, bool on, int brightness)
@@ -2058,7 +2626,6 @@ esp_err_t ha_client_set_light(int index, bool on, int brightness)
         .index = index,
         .on = on,
         .brightness = brightness,
-        .sync = false,
     };
     return queue_light_cmd(&cmd);
 }
@@ -2066,9 +2633,17 @@ esp_err_t ha_client_set_light(int index, bool on, int brightness)
 esp_err_t ha_client_set_light_rgb(int index, uint8_t red, uint8_t green,
                                   uint8_t blue)
 {
-    return ha_client_set_light_rgb_brightness(
-        index, red, green, blue,
-        index >= 0 && index < HA_LIGHT_COUNT ? current_brightness(index) : 255);
+    ha_cmd_t cmd = {
+        .kind = HA_CMD_LIGHT,
+        .light_cmd = HA_LIGHT_CMD_RGB,
+        .index = index,
+        .on = true,
+        .brightness_auto = true,
+    };
+    cmd.rgb[0] = red;
+    cmd.rgb[1] = green;
+    cmd.rgb[2] = blue;
+    return queue_light_cmd(&cmd);
 }
 
 esp_err_t ha_client_set_light_rgb_brightness(int index, uint8_t red,
@@ -2084,7 +2659,6 @@ esp_err_t ha_client_set_light_rgb_brightness(int index, uint8_t red,
         .index = index,
         .on = true,
         .brightness = brightness,
-        .sync = false,
     };
     cmd.rgb[0] = red;
     cmd.rgb[1] = green;
@@ -2102,9 +2676,25 @@ esp_err_t ha_client_set_light_temp(int index, int kelvin)
         .light_cmd = HA_LIGHT_CMD_TEMP,
         .index = index,
         .on = true,
-        .brightness = index >= 0 && index < HA_LIGHT_COUNT ? current_brightness(index) : 255,
+        .brightness_auto = true,
         .color_temp_k = kelvin,
-        .sync = false,
+    };
+    return queue_light_cmd(&cmd);
+}
+
+esp_err_t ha_client_set_light_temp_brightness(int index, int kelvin,
+                                              int brightness)
+{
+    if (kelvin < 1000 || kelvin > 10000 || brightness < 0 || brightness > 255) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    ha_cmd_t cmd = {
+        .kind = HA_CMD_LIGHT,
+        .light_cmd = HA_LIGHT_CMD_TEMP,
+        .index = index,
+        .on = true,
+        .brightness = brightness,
+        .color_temp_k = kelvin,
     };
     return queue_light_cmd(&cmd);
 }
@@ -2120,8 +2710,7 @@ esp_err_t ha_client_set_light_effect(int index, const char *effect)
         .light_cmd = HA_LIGHT_CMD_EFFECT,
         .index = index,
         .on = true,
-        .brightness = index >= 0 && index < HA_LIGHT_COUNT ? current_brightness(index) : 255,
-        .sync = false,
+        .brightness_auto = true,
     };
     strlcpy(cmd.effect, effect, sizeof(cmd.effect));
     return queue_light_cmd(&cmd);
@@ -2144,7 +2733,6 @@ esp_err_t ha_client_set_light_rgb_transition(int index, uint8_t red,
         .on = true,
         .brightness = brightness,
         .transition_sec = transition_sec,
-        .sync = false,
     };
     cmd.rgb[0] = red;
     cmd.rgb[1] = green;
@@ -2193,7 +2781,6 @@ esp_err_t ha_client_set_sublight(int sub_index, bool on, int brightness)
         .is_sublight = true,
         .on = on,
         .brightness = brightness,
-        .sync = false,
     };
     return queue_light_cmd(&cmd);
 }
@@ -2207,10 +2794,7 @@ esp_err_t ha_client_set_sublight_rgb(int sub_index, uint8_t red, uint8_t green,
         .index = sub_index,
         .is_sublight = true,
         .on = true,
-        .brightness = sub_index >= 0 && sub_index < HA_SUBLIGHT_COUNT
-                          ? current_sublight_brightness(sub_index)
-                          : 255,
-        .sync = false,
+        .brightness_auto = true,
     };
     cmd.rgb[0] = red;
     cmd.rgb[1] = green;
@@ -2229,11 +2813,8 @@ esp_err_t ha_client_set_sublight_temp(int sub_index, int kelvin)
         .index = sub_index,
         .is_sublight = true,
         .on = true,
-        .brightness = sub_index >= 0 && sub_index < HA_SUBLIGHT_COUNT
-                          ? current_sublight_brightness(sub_index)
-                          : 255,
+        .brightness_auto = true,
         .color_temp_k = kelvin,
-        .sync = false,
     };
     return queue_light_cmd(&cmd);
 }
@@ -2248,7 +2829,6 @@ esp_err_t ha_client_run_script(int index, ha_script_mode_t mode)
         .index = index,
         .script_mode = mode,
         .script_run = true,
-        .sync = false,
     };
     return queue_light_cmd(&cmd);
 }
@@ -2259,7 +2839,6 @@ esp_err_t ha_client_stop_script(int index)
         .kind = HA_CMD_SCRIPT,
         .index = index,
         .script_run = false,
-        .sync = false,
     };
     return queue_light_cmd(&cmd);
 }
@@ -2275,4 +2854,14 @@ const char *ha_client_light_entity(int index)
 const char *ha_client_weather_entity(void)
 {
     return s_weather_entity;
+}
+
+void ha_client_retry_now(void)
+{
+    /* Runs on the LVGL task: only set a flag and wake the worker, which does
+     * the network work. */
+    portENTER_CRITICAL(&s_lock);
+    s_retry_requested = true;
+    portEXIT_CRITICAL(&s_lock);
+    wake_worker();
 }
