@@ -16,10 +16,20 @@
 
 static const char *TAG = "wifi_probe";
 
+/* esp_wifi_* calls are esp_hosted RPCs to the C6 that can block for up to
+ * 5 s. The esp_timer task also drives the LVGL tick, so the timers only
+ * notify this task, which makes the calls. */
+#define WIFI_WORK_RETRY (1u << 0)
+#define WIFI_WORK_RSSI (1u << 1)
+#define WIFI_WORKER_STACK 4096
+#define WIFI_WORKER_PRIO 2
+#define WIFI_RSSI_PERIOD_US (10ULL * 1000 * 1000)
+
 static portMUX_TYPE s_lock = portMUX_INITIALIZER_UNLOCKED;
 static wifi_probe_snapshot_t s_snapshot;
 static esp_timer_handle_t s_retry_timer;
 static esp_timer_handle_t s_rssi_timer;
+static TaskHandle_t s_worker;
 static uint32_t s_retry_count;
 static bool s_wifi_started;
 static char s_ssid[WIFI_PROBE_SSID_MAX] = CONFIG_APP_WIFI_SSID;
@@ -142,9 +152,27 @@ void wifi_probe_scan_get(wifi_probe_scan_t *out)
     portEXIT_CRITICAL(&s_scan_lock);
 }
 
+static void worker_notify(uint32_t work)
+{
+    if (s_worker != NULL) {
+        xTaskNotify(s_worker, work, eSetBits);
+    }
+}
+
 static void retry_timer_cb(void *arg)
 {
     (void)arg;
+    worker_notify(WIFI_WORK_RETRY);
+}
+
+static void rssi_timer_cb(void *arg)
+{
+    (void)arg;
+    worker_notify(WIFI_WORK_RSSI);
+}
+
+static void retry_work(void)
+{
     wifi_probe_snapshot_t snap;
     wifi_probe_get(&snap);
     if (snap.state == WIFI_PROBE_CONNECTED) {
@@ -167,9 +195,8 @@ static void retry_timer_cb(void *arg)
     }
 }
 
-static void rssi_timer_cb(void *arg)
+static void rssi_work(void)
 {
-    (void)arg;
     wifi_probe_snapshot_t snap;
     wifi_probe_get(&snap);
     if (snap.state != WIFI_PROBE_CONNECTED) {
@@ -181,7 +208,22 @@ static void rssi_timer_cb(void *arg)
         s_snapshot.rssi = ap.rssi;
         portEXIT_CRITICAL(&s_lock);
     }
-    esp_timer_start_once(s_rssi_timer, 2ULL * 1000 * 1000);
+    esp_timer_start_once(s_rssi_timer, WIFI_RSSI_PERIOD_US);
+}
+
+static void wifi_worker_task(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        uint32_t work = 0;
+        xTaskNotifyWait(0, UINT32_MAX, &work, portMAX_DELAY);
+        if ((work & WIFI_WORK_RETRY) != 0) {
+            retry_work();
+        }
+        if ((work & WIFI_WORK_RSSI) != 0) {
+            rssi_work();
+        }
+    }
 }
 
 static void wifi_event_handler(void *arg, esp_event_base_t event_base,
@@ -383,7 +425,17 @@ esp_err_t wifi_probe_start(void)
 
     snapshot_set_state(WIFI_PROBE_INITIALIZING);
 
-    BaseType_t ok = xTaskCreatePinnedToCore(wifi_init_task, "wifi_probe", 8192, NULL, 3, NULL, 0);
+    /* Before Wi-Fi starts: the event handlers arm the timers that wake it. */
+    BaseType_t ok = xTaskCreatePinnedToCore(wifi_worker_task, "wifi_probe",
+                                            WIFI_WORKER_STACK, NULL,
+                                            WIFI_WORKER_PRIO, &s_worker, 0);
+    if (ok != pdPASS) {
+        s_worker = NULL;
+        return ESP_ERR_NO_MEM;
+    }
+
+    /* One-shot bring-up; named apart from the long-lived "wifi_probe" task. */
+    ok = xTaskCreatePinnedToCore(wifi_init_task, "wifi_init", 8192, NULL, 3, NULL, 0);
     if (ok != pdPASS) {
         return ESP_ERR_NO_MEM;
     }
