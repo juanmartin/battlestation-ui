@@ -60,11 +60,12 @@ static const char *const s_reset_keys[DIAG_RESET_CLASS_COUNT] = {
 };
 
 /* Tasks whose free stack is logged every 60 s. LVGL's two SW draw units are
- * both named "swdraw" (lv_draw_sw.c); "ha_ws" is the HA WebSocket client. */
+ * both named "swdraw" (lv_draw_sw.c); "ha_ws" is the HA WebSocket client;
+ * "wifi_probe" runs the esp_hosted Wi-Fi RPCs (track H). */
 static const char *const s_stack_tasks[] = {
     "lvgl", "swdraw", "kitchen_timer", "organism", "tuner_dsp", "tuner_gen",
     "audio_rx", "audio_tx", "audio_analysis", "ha_worker", "ha_ws",
-    "sys_evt", "esp_timer", "diag_probe",
+    "wifi_probe", "sys_evt", "esp_timer", "diag_probe",
 };
 
 typedef struct {
