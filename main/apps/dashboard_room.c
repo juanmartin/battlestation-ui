@@ -10,9 +10,17 @@
  * calls room_build(); every handle lives in s_room and is cleared with one
  * memset by room_reset() when the screen is deleted (section 8.2).
  * room_render() and room_render_bulb() write widgets only when a view
- * changed (section 8.3). No timers, animations or async calls, no shadows,
- * no clip_corner, no opa layers, no per-tick allocations. Everything runs
- * on the LVGL task.
+ * changed (section 8.3). No timers or async calls, no shadows, no
+ * clip_corner, no opa layers, no per-tick allocations. Everything runs on
+ * the LVGL task.
+ *
+ * Motion (section 14), lv_anim only and gated by ui3_motion_on(): the
+ * column and bulb tile level/colour tweens (var = the column / the tile),
+ * the header orb crossfade (var = the orb), the power pill crossfade (var =
+ * the pill) and knob nudge (var = the knob), the pending orb pulse and the
+ * running effect's live dot (var = their leaf shapes). Each callback
+ * touches only its var and that object's children and maps var back to
+ * s_room by comparing handles, so a reset handle makes it a no-op (R1).
  */
 
 #include "dashboard_internal.h"
@@ -73,6 +81,13 @@ static const char *TAG = "room";
 
 /* Power circle "on" tint: UI3_BG at 16 %. */
 #define POWER_CIRCLE_OPA ((lv_opa_t)41)
+/* 14.3 timings: level 260 ms, colour 300 ms, power pill 180 ms, FX live
+ * dot 1.2 s each way; the knob nudges in from 10 px. */
+#define LEVEL_MS 260u
+#define COLOR_MS 300u
+#define POWER_MS 180u
+#define KNOB_NUDGE 10
+#define FX_DOT_PULSE_MS 1200u
 /* Unselected cycle chips. */
 #define CHIP_DIM_OPA ((lv_opa_t)89)
 
@@ -179,6 +194,10 @@ typedef struct {
     lv_obj_t *percent;
     bulb_view_t view;
     bool view_valid;
+    ui3_tween_t tw; /* shown level (0..1000) and colour */
+    bool painted;
+    bool painted_on;
+    uint32_t painted_rgb;
 } bulb_tile_t;
 
 /* Every room handle, cleared with one memset (section 8.2). */
@@ -236,6 +255,11 @@ typedef struct {
     room_view_t view;
     bool view_valid;
     uint32_t last_render_ms;
+
+    /* Shown values of the 14.3 tweens. */
+    ui3_tween_t col_tw;
+    ui3_tween_t orb_tw;
+    ui3_tween_t pill_tw;
 } room_ui_t;
 
 static room_ui_t s_room;
@@ -652,6 +676,8 @@ static void lp_changed(lp_ui_t *lp, bool commit)
 /* Event callbacks                                                           */
 /* ------------------------------------------------------------------------- */
 
+static void room_loops(void);
+
 static void mode_apply(void)
 {
     const bool bulbs = s_room.mode == MODE_BULBS;
@@ -664,6 +690,7 @@ static void mode_apply(void)
         seg_select(s_room.seg_group, !bulbs);
         seg_select(s_room.seg_bulbs, bulbs);
     }
+    room_loops(); /* the live dot sits in the (hidden) Effects panel */
 }
 
 static void back_cb(lv_event_t *e)
@@ -1724,6 +1751,69 @@ static void view_build(const light_ui_t *light, room_view_t *v)
     }
 }
 
+static bool room_motion_on(void)
+{
+    return ui3_motion_on() && s_room.root != NULL;
+}
+
+/* Pending orb pulse and the running effect's live dot (14.3). The room
+ * header has no effect name, so the dot is the selected Effects row's
+ * radio dot. At most 2 loops on this screen. */
+static void room_loops(void)
+{
+    if (!s_room.view_valid) {
+        return;
+    }
+    const room_view_t *v = &s_room.view;
+    const bool motion = room_motion_on();
+    ui_theme_fixture_icon_pulse(s_room.orb, motion && v->pending);
+    const bool group = s_room.mode == MODE_GROUP;
+    for (int r = 0; r < FX_ROW_COUNT; r++) {
+        if (motion && group && v->online && r == v->fx_row &&
+            r != FX_ROW_OFF) {
+            ui3_pulse_start(s_room.row_dot[r], LV_OPA_40, LV_OPA_COVER,
+                            FX_DOT_PULSE_MS, 0);
+        } else {
+            ui3_pulse_stop(s_room.row_dot[r], LV_OPA_COVER);
+        }
+    }
+}
+
+static void orb_paint(void)
+{
+    const uint32_t rgb = s_room.orb_tw.rgb;
+    const uint8_t c[3] = {(uint8_t)(rgb >> 16), (uint8_t)(rgb >> 8),
+                          (uint8_t)rgb};
+    ui_theme_fixture_icon_set(s_room.orb, s_room.view.on, c);
+}
+
+static void orb_tween_cb(void *var, int32_t v)
+{
+    if (var == NULL || var != s_room.orb || !s_room.view_valid) {
+        return;
+    }
+    ui3_tween_step(&s_room.orb_tw, v);
+    orb_paint();
+}
+
+/* The pill's own background and border (bg_color on the pill makes no
+ * layer); its knob and text are styled in render_header. */
+static void pill_paint(void)
+{
+    const uint32_t bg = s_room.pill_tw.rgb;
+    ui3_set_bg(s_room.power, bg);
+    ui3_set_border_color(s_room.power, s_room.view.on ? bg : UI3_BORDER);
+}
+
+static void pill_tween_cb(void *var, int32_t v)
+{
+    if (var == NULL || var != s_room.power || !s_room.view_valid) {
+        return;
+    }
+    ui3_tween_step(&s_room.pill_tw, v);
+    pill_paint();
+}
+
 static void render_header(const room_view_t *v, const room_view_t *old,
                           bool first)
 {
@@ -1751,35 +1841,96 @@ static void render_header(const room_view_t *v, const room_view_t *old,
     }
 
     if (first || old->on != v->on || old->rgb != v->rgb) {
-        const uint8_t rgb[3] = {(uint8_t)(v->rgb >> 16), (uint8_t)(v->rgb >> 8),
-                                (uint8_t)v->rgb};
-        ui_theme_fixture_icon_set(s_room.orb, v->on, rgb);
-        power_colors(s_room.power, s_room.power, v->on, v->rgb);
+        /* 14.3: the orb and the pill crossfade (a firmware FX driving the
+         * colour, a drag and motion off are instant); on/off restyles the
+         * orb at once while the pill fades and its knob slides in. */
+        const bool motion = !first && room_motion_on() && !v->dragging &&
+                            !v->local_fx;
+        const bool power_change = !first && old->on != v->on;
+        if (motion && !power_change) {
+            ui3_tween_to(&s_room.orb_tw, s_room.orb, orb_tween_cb, 0, v->rgb,
+                         COLOR_MS);
+        } else {
+            ui3_tween_jump(&s_room.orb_tw, s_room.orb, orb_tween_cb, 0,
+                           v->rgb);
+            orb_paint();
+        }
+        const uint32_t pill_bg = v->on ? v->rgb : UI3_SURFACE_2;
+        if (motion) {
+            ui3_tween_to(&s_room.pill_tw, s_room.power, pill_tween_cb, 0,
+                         pill_bg, power_change ? POWER_MS : COLOR_MS);
+        } else {
+            ui3_tween_jump(&s_room.pill_tw, s_room.power, pill_tween_cb, 0,
+                           pill_bg);
+            pill_paint();
+        }
+        ui3_set_text_color(s_room.power, v->on ? UI3_BG : UI3_TEXT);
         ui3_set_bg(s_room.power_circle, v->on ? UI3_BG : UI3_SURFACE_3);
         ui3_set_bg_opa(s_room.power_circle,
                        v->on ? POWER_CIRCLE_OPA : LV_OPA_COVER);
+        if (motion && power_change) {
+            ui3_nudge_x(s_room.power_circle, v->on ? -KNOB_NUDGE : KNOB_NUDGE,
+                        POWER_MS);
+        }
     }
     if (first || old->on != v->on) {
         label_set_if_changed(s_room.power_text, v->on ? "On" : "Off");
     }
 }
 
+/* Percent for a tweened level: "Off" once a fade-out reaches 0. */
+static void level_text(char *out, size_t size, int lvl, bool on)
+{
+    const int pct = (lvl + 5) / 10;
+    if (on) {
+        snprintf(out, size, "%d%%", pct < 1 ? 1 : pct);
+    } else if (pct > 0) {
+        snprintf(out, size, "%d%%", pct);
+    } else {
+        snprintf(out, size, "Off");
+    }
+}
+
+static void col_paint(void)
+{
+    const uint32_t rgb = s_room.col_tw.rgb;
+    ui3_fill_set(&s_room.fill, s_room.col_tw.lvl * COL_FILL_H / 1000,
+                 ui3_mix(rgb, UI3_SURFACE, 30), rgb);
+    char text[16];
+    level_text(text, sizeof(text), s_room.col_tw.lvl, s_room.view.on);
+    label_set_if_changed(s_room.bri_pct, text);
+}
+
+static void col_tween_cb(void *var, int32_t v)
+{
+    if (var == NULL || var != s_room.col || !s_room.view_valid) {
+        return;
+    }
+    ui3_tween_step(&s_room.col_tw, v);
+    col_paint();
+}
+
 static void render_brightness(const room_view_t *v, const room_view_t *old,
                               bool first)
 {
-    const int h = v->on ? v->pct * COL_FILL_H / 100 : 0;
-    ui3_fill_set(&s_room.fill, h, ui3_mix(v->rgb, UI3_SURFACE, 30), v->rgb);
-
     if (first || old->on != v->on) {
         ui3_set_text_color(s_room.bri_pct, v->on ? UI3_TEXT : UI3_DIM);
     }
-    char text[8];
-    if (v->on) {
-        snprintf(text, sizeof(text), "%d%%", v->pct);
-    } else {
-        snprintf(text, sizeof(text), "Off");
+
+    /* 14.3 as the home tile: tween unless dragging (R5), a firmware FX
+     * drives the colour, first paint or motion off. */
+    const int to_lvl = v->on ? v->pct * 10 : 0;
+    const bool tween = !first && !v->dragging && !v->local_fx &&
+                       room_motion_on();
+    if (!tween) {
+        ui3_tween_jump(&s_room.col_tw, s_room.col, col_tween_cb, to_lvl,
+                       v->rgb);
+        col_paint();
+    } else if (to_lvl != s_room.col_tw.to_lvl ||
+               v->rgb != s_room.col_tw.to_rgb) {
+        ui3_tween_to(&s_room.col_tw, s_room.col, col_tween_cb, to_lvl, v->rgb,
+                     v->rgb != s_room.col_tw.to_rgb ? COLOR_MS : LEVEL_MS);
     }
-    label_set_if_changed(s_room.bri_pct, text);
 
     if (!v->dragging) {
         slider_sync(s_room.bri_slider, v->on ? v->pct : 0);
@@ -1945,6 +2096,30 @@ void room_render(int index)
     render_header(&v, &old, first);
     render_brightness(&v, &old, first);
     render_effects(&v, &old, first);
+    if (first || old.pending != v.pending || old.fx_row != v.fx_row ||
+        old.online != v.online) {
+        room_loops();
+    }
+}
+
+void room_motion_refresh(void)
+{
+    if (s_room.root == NULL || !s_room.view_valid) {
+        return;
+    }
+    if (!room_motion_on()) {
+        /* Motion off mid-tween: land on the targets now. */
+        ui3_tween_jump(&s_room.col_tw, s_room.col, col_tween_cb,
+                       s_room.col_tw.to_lvl, s_room.col_tw.to_rgb);
+        col_paint();
+        ui3_tween_jump(&s_room.orb_tw, s_room.orb, orb_tween_cb, 0,
+                       s_room.orb_tw.to_rgb);
+        orb_paint();
+        ui3_tween_jump(&s_room.pill_tw, s_room.power, pill_tween_cb, 0,
+                       s_room.pill_tw.to_rgb);
+        pill_paint();
+    }
+    room_loops();
 }
 
 /* ------------------------------------------------------------------------- */
@@ -1980,6 +2155,51 @@ static void bulb_view_build(const sublight_t *sub, bool selected,
         ui_theme_kelvin_to_rgb(sub->color_temp_k, rgb);
     }
     v->rgb = rgb_hex(rgb);
+}
+
+static void bulb_paint(bulb_tile_t *t)
+{
+    const bulb_view_t *v = &t->view;
+    const uint32_t rgb = t->tw.rgb;
+    uint32_t fill_rgb = ui3_mix(rgb, UI3_SURFACE, 30);
+    uint32_t accent = rgb;
+    if (!v->online) {
+        fill_rgb = ui3_mix(ui3_mix(rgb, UI3_SURFACE, 10), UI3_BG, 50);
+        accent = ui3_mix(rgb, UI3_BG, 50);
+    }
+    ui3_fill_set(&t->fill, t->tw.lvl * (BODY_H - 2) / 1000, fill_rgb, accent);
+    if (v->on && (!t->painted || !t->painted_on || t->painted_rgb != rgb)) {
+        ui3_set_bg(t->power, rgb);
+        ui3_set_border_color(t->power, rgb);
+    }
+    t->painted = true;
+    t->painted_on = v->on;
+    t->painted_rgb = rgb;
+
+    char text[16];
+    level_text(text, sizeof(text), t->tw.lvl, v->on);
+    label_set_if_changed(t->percent, text);
+}
+
+static bulb_tile_t *bulb_of(const void *var)
+{
+    for (int i = 0; i < BULB_MAX; i++) {
+        if (var != NULL && s_room.bulb[i].tile == var) {
+            return &s_room.bulb[i];
+        }
+    }
+    return NULL;
+}
+
+/* var is the bulb tile. */
+static void bulb_tween_cb(void *var, int32_t v)
+{
+    bulb_tile_t *t = bulb_of(var);
+    if (t == NULL || !t->view_valid) {
+        return;
+    }
+    ui3_tween_step(&t->tw, v);
+    bulb_paint(t);
 }
 
 static void bulb_tile_render(int i)
@@ -2019,30 +2239,31 @@ static void bulb_tile_render(int i)
         ui3_set_clickable(t->header, v.online);
     }
 
-    const int h = v.on ? v.pct * (BODY_H - 2) / 100 : 0;
-    uint32_t fill_rgb = ui3_mix(v.rgb, UI3_SURFACE, 30);
-    uint32_t accent = v.rgb;
-    if (!v.online) {
-        fill_rgb = ui3_mix(ui3_mix(v.rgb, UI3_SURFACE, 10), UI3_BG, 50);
-        accent = ui3_mix(v.rgb, UI3_BG, 50);
-    }
-    ui3_fill_set(&t->fill, h, fill_rgb, accent);
-
-    if (first || old.on != v.on || old.rgb != v.rgb) {
-        power_colors(t->power, t->power_label, v.on, v.rgb);
-    }
     if (first || old.on != v.on) {
+        if (!v.on) {
+            power_colors(t->power, t->power_label, false, v.rgb);
+        } else {
+            ui3_set_text_color(t->power_label, UI3_BG);
+        }
         ui3_set_text_color(t->name, v.on ? UI3_TEXT : UI3_DIM);
         ui3_set_text_color(t->percent, v.on ? UI3_TEXT : UI3_DIM);
     }
 
-    char text[32];
-    if (v.on) {
-        snprintf(text, sizeof(text), "%d%%", v.pct);
-    } else {
-        snprintf(text, sizeof(text), "Off");
+    /* 14.3 as the home tile (no firmware FX runs on a single bulb). */
+    const int to_lvl = v.on ? v.pct * 10 : 0;
+    const bool tween = !first && !v.dragging && old.online == v.online &&
+                       room_motion_on();
+    if (!tween) {
+        ui3_tween_jump(&t->tw, t->tile, bulb_tween_cb, to_lvl, v.rgb);
+        bulb_paint(t);
+    } else if (to_lvl != t->tw.to_lvl || v.rgb != t->tw.to_rgb) {
+        ui3_tween_to(&t->tw, t->tile, bulb_tween_cb, to_lvl, v.rgb,
+                     v.rgb != t->tw.to_rgb ? COLOR_MS : LEVEL_MS);
+    } else if (lv_anim_get(t->tile, bulb_tween_cb) == NULL) {
+        bulb_paint(t);
     }
-    label_set_if_changed(t->percent, text);
+
+    char text[32];
 
     if (!v.online) {
         snprintf(text, sizeof(text), "Unavailable");

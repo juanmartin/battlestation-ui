@@ -6,6 +6,7 @@
 #define SETTINGS_CRC_BYTES 4u
 #define SETTINGS_VERSION_V1 1u
 #define SETTINGS_VERSION_V2 2u
+#define SETTINGS_VERSION_V3 3u
 #define SETTINGS_DEFAULT_BRIGHTNESS 60
 #define SETTINGS_DEFAULT_MIC_GAIN 24
 #define SETTINGS_DEFAULT_VOLUME 60
@@ -17,6 +18,7 @@
 #define SETTINGS_DEFAULT_ORGANISM_TRAIL 60
 #define SETTINGS_DEFAULT_SCREEN_SAVER_MINUTES 10
 #define SETTINGS_DEFAULT_SCREEN_OFF_MINUTES 20
+#define SETTINGS_DEFAULT_ANIMATIONS 1
 
 static uint32_t crc32_bytes(const uint8_t *data, size_t length)
 {
@@ -72,6 +74,7 @@ static void copy_settings(app_settings_t *dst, const app_settings_t *src)
     dst->organism_trail = src->organism_trail;
     dst->screen_saver_minutes = src->screen_saver_minutes;
     dst->screen_off_minutes = src->screen_off_minutes;
+    dst->animations = src->animations;
 }
 
 void settings_codec_defaults(app_settings_t *out)
@@ -92,6 +95,7 @@ void settings_codec_defaults(app_settings_t *out)
     out->organism_trail = SETTINGS_DEFAULT_ORGANISM_TRAIL;
     out->screen_saver_minutes = SETTINGS_DEFAULT_SCREEN_SAVER_MINUTES;
     out->screen_off_minutes = SETTINGS_DEFAULT_SCREEN_OFF_MINUTES;
+    out->animations = SETTINGS_DEFAULT_ANIMATIONS;
 }
 
 void settings_codec_validate(app_settings_t *settings)
@@ -111,6 +115,7 @@ void settings_codec_validate(app_settings_t *settings)
         clamp_int(settings->screen_saver_minutes, 0, 120);
     settings->screen_off_minutes =
         clamp_int(settings->screen_off_minutes, 0, 120);
+    settings->animations = clamp_int(settings->animations, 0, 1);
 
     if (!isfinite(settings->a4_hz)) {
         settings->a4_hz = SETTINGS_DEFAULT_A4;
@@ -193,6 +198,8 @@ bool settings_codec_deserialize(app_settings_t *settings, const uint8_t *data,
     size_t payload_size;
     if (header.version == SETTINGS_VERSION) {
         payload_size = sizeof(app_settings_t);
+    } else if (header.version == SETTINGS_VERSION_V3) {
+        payload_size = offsetof(app_settings_t, animations);
     } else if (header.version == SETTINGS_VERSION_V2) {
         payload_size = offsetof(app_settings_t, screen_saver_minutes);
     } else if (header.version == SETTINGS_VERSION_V1) {

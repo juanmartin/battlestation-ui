@@ -100,6 +100,7 @@ typedef struct {
     lv_obj_t *da_status;
     settings_button_t saver_button;
     settings_button_t screen_off_button;
+    settings_button_t motion_button;
     lv_obj_t *screen_status;
 
     /* Network page. */
@@ -421,6 +422,8 @@ static void refresh_screen_power_buttons(void)
     format_delay(delay, sizeof(delay), s_edit.screen_off_minutes);
     snprintf(text, sizeof(text), "DISPLAY OFF  %s", delay);
     label_set(s_ui.screen_off_button.label, text);
+    label_set(s_ui.motion_button.label,
+              s_edit.animations ? "ANIMATIONS  ON" : "ANIMATIONS  OFF");
 }
 
 static void screen_saver_clicked_cb(lv_event_t *e)
@@ -432,6 +435,17 @@ static void screen_saver_clicked_cb(lv_event_t *e)
                           10);
     refresh_screen_power_buttons();
     persist_screen_with_message("Screensaver delay saved.");
+}
+
+/* UI v3 spec 14.1 R6: dashboard motion (weather loops, light tweens). The
+ * dashboard reads the saved value when it mounts and on every tick. */
+static void motion_clicked_cb(lv_event_t *e)
+{
+    (void)e;
+    s_edit.animations = s_edit.animations ? 0 : 1;
+    refresh_screen_power_buttons();
+    persist_screen_with_message(s_edit.animations ? "Animations on."
+                                                  : "Animations off.");
 }
 
 static void screen_off_clicked_cb(lv_event_t *e)
@@ -664,7 +678,7 @@ static void build_editor(lv_obj_t *parent)
     lv_obj_set_size(overlay, BSP_LCD_H_RES, BSP_LCD_V_RES);
     lv_obj_remove_flag(overlay, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_add_flag(overlay, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_set_style_bg_color(overlay, lv_color_hex(0x000000), 0);
+    lv_obj_set_style_bg_color(overlay, lv_color_hex(UI_COLOR_SCRIM), 0);
     lv_obj_set_style_bg_opa(overlay, LV_OPA_70, 0);
     lv_obj_set_style_border_width(overlay, 0, 0);
     lv_obj_set_style_radius(overlay, 0, 0);
@@ -672,7 +686,7 @@ static void build_editor(lv_obj_t *parent)
 
     /* Keep the top-right corner free for the global HOME button. */
     lv_obj_t *panel = ui_theme_card(overlay, 32, 64, 960, 170);
-    lv_obj_set_style_bg_color(panel, lv_color_hex(0x151B23), 0);
+    lv_obj_set_style_bg_color(panel, lv_color_hex(UI_COLOR_EDITOR), 0);
 
     s_ui.editor.title = ui_theme_label(panel, "EDIT", &lv_font_montserrat_20,
                                        COLOR_CYAN, 20, 12);
@@ -936,20 +950,23 @@ static void build_display_page(lv_obj_t *page)
     make_button(notes, "DISPLAY OFF  20 MIN", 20, 118, 420, 52,
                 &lv_font_montserrat_20, screen_off_clicked_cb, NULL,
                 &s_ui.screen_off_button);
+    make_button(notes, "ANIMATIONS  ON", 20, 182, 420, 52,
+                &lv_font_montserrat_20, motion_clicked_cb, NULL,
+                &s_ui.motion_button);
 
+    /* Shorter than before so the third button fits: about four lines
+     * (y 248..312), then the status (318) and the fine print (360). */
     lv_obj_t *power_help = ui_theme_label(
         notes,
-        "After the screensaver delay, a random Organism scene runs without "
-        "controls. After the display-off delay, the backlight turns off. "
-        "Audio, Wi-Fi and Home Assistant stay running.\n\n"
-        "Tap the display to restore brightness and return to the previous app. "
-        "The wake touch is consumed, so it cannot press a control underneath.",
-        &lv_font_montserrat_14, COLOR_MUTED, 20, 188);
+        "After the screensaver delay a random Organism scene runs; after the "
+        "display-off delay the backlight turns off. Tap to wake: that touch "
+        "is consumed and you return to the previous app.",
+        &lv_font_montserrat_14, COLOR_MUTED, 20, 248);
     lv_obj_set_width(power_help, 420);
     lv_label_set_long_mode(power_help, LV_LABEL_LONG_WRAP);
 
     s_ui.screen_status = ui_theme_label(notes, "", &lv_font_montserrat_14,
-                                        COLOR_MUTED, 20, 302);
+                                        COLOR_MUTED, 20, 318);
     lv_obj_set_width(s_ui.screen_status, 420);
     lv_label_set_long_mode(s_ui.screen_status, LV_LABEL_LONG_WRAP);
 

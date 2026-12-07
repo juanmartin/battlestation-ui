@@ -273,6 +273,9 @@ lv_obj_t *home_root(void);
 void home_overlays_front(void);
 
 void home_tick(void);           /* every 100 ms: toast deadline */
+/* Motion gate or home visibility changed (14.1 R6): re-derive the home
+ * loops (weather chip, pending orbs, FX dots) from the stored views. */
+void home_motion_refresh(void);
 void home_update_header(void);  /* every 1 s: time and date */
 /* Every 500 ms: HA status chip, offline card vs scenes, All off, scene ring. */
 void home_update_ha(void);
@@ -297,3 +300,5 @@ void room_render(int index);
 /* Redraw a member bulb's tile (and the Light panel when it is selected)
  * when the room's Bulbs view shows it and its view changed. */
 void room_render_bulb(int sub_index);
+/* Motion gate changed (R6): re-derive the room loops from the stored view. */
+void room_motion_refresh(void);

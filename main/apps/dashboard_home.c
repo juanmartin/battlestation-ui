@@ -6,6 +6,14 @@
  * afterwards. Style setters run only when the value changes, nothing here
  * allocates per tick, and there are no shadows, gradients or clip_corner.
  * All functions run on the LVGL task (dashboard timer or event callbacks).
+ *
+ * Motion (section 14) is lv_anim only, gated by ui3_motion_on() and the
+ * home root being visible: the tile level/colour tween (var = tile), the
+ * pending orb pulse and the FX live dot (var = their leaf shapes), the
+ * weather chip loops (var = the icon's shapes), the scene ring fade (var =
+ * the scene button) and the toast slide (var = the toast). Each callback
+ * touches only its var and that object's children. At most one loop per
+ * tile (the FX pill needs !pending), so home has at most 5 looping widgets.
  */
 
 #include "dashboard_internal.h"
@@ -23,6 +31,14 @@
 static const char *TAG = "dash_home";
 
 #define TOAST_MS 2400u
+/* 14.3 toast: rises 12 px and fades in, 180 ms; fades out 180 ms. */
+#define TOAST_RISE 12
+#define TOAST_ANIM_MS 180u
+/* 14.3 tile fill and percent 260 ms, colour crossfade 300 ms. */
+#define TILE_LEVEL_MS 260u
+#define TILE_COLOR_MS 300u
+/* 14.3 FX live dot: opa 40 <-> 100 %, 1.2 s each way. */
+#define FX_DOT_PULSE_MS 1200u
 
 /* Room tiles (5.2). The fill lives inside the 1 px tile border. */
 #define TILE_X0 24
@@ -76,6 +92,12 @@ typedef struct {
     light_view_t view;
     bool view_valid;
     uint32_t last_render_ms;
+    /* Shown fill level (0..1000) and light colour; the tween's state. */
+    ui3_tween_t tw;
+    bool painted;
+    bool painted_on;
+    bool painted_online;
+    uint32_t painted_rgb;
 } tile_ui_t;
 
 /* All home handles in one place, cleared with one memset (section 8.2). */
@@ -88,7 +110,7 @@ typedef struct {
     lv_obj_t *weather_icon;
     lv_obj_t *weather_temp;
     lv_obj_t *weather_cond;
-    char weather_icon_cond[32];
+    char weather_icon_cond[32]; /* the chip's condition, for re-arming */
     bool weather_icon_valid;
     lv_obj_t *timer_chip;
     lv_obj_t *timer_crown;
@@ -135,12 +157,65 @@ static uint32_t rgb_hex(const uint8_t rgb[3])
 /* Toast (5.6) and Apps sheet (5.5)                                          */
 /* ------------------------------------------------------------------------- */
 
+/* Home loops run only while home is on screen (a detail screen hides the
+ * home root) and the motion gate is open (R6). */
+static bool home_motion_on(void)
+{
+    return ui3_motion_on() && s_home.root != NULL &&
+           !lv_obj_has_flag(s_home.root, LV_OBJ_FLAG_HIDDEN);
+}
+
+/* var is the toast label (a leaf); the pill and its text fade together
+ * (bg_opa + text_opa, no opa layer) while it rises. */
+static void toast_anim_cb(void *var, int32_t v)
+{
+    lv_obj_t *toast = (lv_obj_t *)var;
+    lv_obj_set_style_bg_opa(toast, (lv_opa_t)v, 0);
+    lv_obj_set_style_text_opa(toast, (lv_opa_t)v, 0);
+    lv_obj_set_style_translate_y(
+        toast, (int32_t)(LV_OPA_COVER - v) * TOAST_RISE / LV_OPA_COVER, 0);
+}
+
+static void toast_faded_cb(lv_anim_t *a)
+{
+    lv_obj_t *toast = (lv_obj_t *)a->var;
+    lv_obj_add_flag(toast, LV_OBJ_FLAG_HIDDEN);
+    toast_anim_cb(toast, LV_OPA_COVER); /* rest pose for an instant show */
+}
+
+static void toast_fade(int32_t from, int32_t to, lv_anim_completed_cb_t done)
+{
+    lv_anim_t a;
+    lv_anim_init(&a);
+    lv_anim_set_var(&a, s_home.toast);
+    lv_anim_set_exec_cb(&a, toast_anim_cb);
+    lv_anim_set_values(&a, from, to);
+    lv_anim_set_duration(&a, TOAST_ANIM_MS);
+    lv_anim_set_path_cb(&a, lv_anim_path_ease_out);
+    lv_anim_set_completed_cb(&a, done);
+    lv_anim_start(&a);
+}
+
 void toast_show(const char *msg)
 {
     if (s_home.toast == NULL || msg == NULL) {
         return;
     }
+    const bool was_shown = !lv_obj_has_flag(s_home.toast, LV_OBJ_FLAG_HIDDEN);
     label_set_if_changed(s_home.toast, msg);
+    /* A fade-out in progress is replaced (its completion never runs). */
+    lv_anim_delete(s_home.toast, toast_anim_cb);
+    if (ui3_motion_on()) {
+        const int32_t from =
+            was_shown ? lv_obj_get_style_bg_opa(s_home.toast, LV_PART_MAIN)
+                      : LV_OPA_TRANSP;
+        toast_anim_cb(s_home.toast, from);
+        if (from != LV_OPA_COVER) {
+            toast_fade(from, LV_OPA_COVER, NULL);
+        }
+    } else {
+        toast_anim_cb(s_home.toast, LV_OPA_COVER);
+    }
     ui3_show(s_home.toast, true);
     lv_obj_move_foreground(s_home.toast);
     s_home.toast_deadline = lv_tick_get() + TOAST_MS;
@@ -327,9 +402,10 @@ static void topbar_build(lv_obj_t *root)
                           LV_FLEX_ALIGN_CENTER);
     lv_obj_set_style_pad_column(cluster, 10, 0);
 
-    /* 1. Weather. The chip icon is static; it changes with the condition. */
+    /* 1. Weather. The chip icon loops (14.2) while home is on screen. */
     lv_obj_t *weather = ui3_chip(cluster, weather_chip_cb, NULL);
-    s_home.weather_icon = ui_theme_weather_icon_create(weather, 0, 0, 28);
+    s_home.weather_icon =
+        ui_theme_weather_icon_create(weather, 0, 0, 28, UI_WX_CHIP);
     s_home.weather_temp =
         ui3_label(weather, "--", &lv_font_montserrat_20, UI3_TEXT, 0, 0);
     s_home.weather_cond =
@@ -477,8 +553,11 @@ void home_update_weather(bool configured, bool available,
         snprintf(s_home.weather_icon_cond, sizeof(s_home.weather_icon_cond),
                  "%s", icon_cond);
         s_home.weather_icon_valid = true;
-        ui_theme_weather_icon_set(s_home.weather_icon, icon_cond, 0);
     }
+    /* set() re-poses and re-arms only when the condition or the gate
+     * changed (R4). */
+    ui_theme_weather_icon_set(s_home.weather_icon, s_home.weather_icon_cond,
+                              home_motion_on());
 }
 
 void home_update_timer(const kitchen_timer_view_t *view)
@@ -628,6 +707,94 @@ static void tile_style_power(tile_ui_t *t, bool online, uint8_t fx)
 
 static void scenes_ring_sync(void);
 
+static bool tile_shows_fx(const light_view_t *v)
+{
+    return v->fx != FXV_NONE && v->online && !v->pending;
+}
+
+/* Pending orb pulse and FX live dot (14.3). show_fx needs !pending, so a
+ * tile never runs both: home stays at 4 tile loops + the weather chip. */
+static void tile_loops(tile_ui_t *t)
+{
+    if (!t->view_valid) {
+        return;
+    }
+    const bool motion = home_motion_on();
+    ui_theme_fixture_icon_pulse(t->orb, motion && t->view.pending);
+    if (motion && tile_shows_fx(&t->view)) {
+        ui3_pulse_start(t->fx_dot, LV_OPA_40, LV_OPA_COVER, FX_DOT_PULSE_MS, 0);
+    } else {
+        ui3_pulse_stop(t->fx_dot, LV_OPA_COVER);
+    }
+}
+
+/* Paints the tween's shown level and colour: fill, orb, power colour, FX
+ * dot and percent. The on/off and online styling comes from t->view. */
+static void tile_paint(tile_ui_t *t)
+{
+    const light_view_t *v = &t->view;
+    const uint32_t rgb = t->tw.rgb;
+
+    /* Fill: 30 % light color over the surface; offline 10 %, then pre-mixed
+     * 50 % against the screen background like the rest of the tile. */
+    uint32_t fill_rgb = ui3_mix(rgb, UI3_SURFACE, 30);
+    uint32_t accent = rgb;
+    if (!v->online) {
+        fill_rgb = ui3_mix(ui3_mix(rgb, UI3_SURFACE, 10), UI3_BG, 50);
+        accent = ui3_mix(rgb, UI3_BG, 50);
+    }
+    ui3_fill_set(&t->fill, t->tw.lvl * FILL_H / 1000, fill_rgb, accent);
+
+    if (!t->painted || t->painted_rgb != rgb || t->painted_on != v->on ||
+        t->painted_online != v->online) {
+        const uint8_t c[3] = {(uint8_t)(rgb >> 16), (uint8_t)(rgb >> 8),
+                              (uint8_t)rgb};
+        ui_theme_fixture_icon_set(t->orb, v->on, c);
+        if (v->on) {
+            ui3_set_bg(t->power, rgb);
+            ui3_set_border_color(t->power, rgb);
+        }
+        ui3_set_bg(t->fx_dot, rgb);
+        t->painted = true;
+        t->painted_rgb = rgb;
+        t->painted_on = v->on;
+        t->painted_online = v->online;
+    }
+
+    /* The percent follows the fill; "Off" once a fade-out reaches 0. */
+    const int pct = (t->tw.lvl + 5) / 10;
+    char text[16];
+    if (v->on) {
+        snprintf(text, sizeof(text), "%d%%", pct < 1 ? 1 : pct);
+    } else if (pct > 0) {
+        snprintf(text, sizeof(text), "%d%%", pct);
+    } else {
+        snprintf(text, sizeof(text), "Off");
+    }
+    label_set_if_changed(t->percent, text);
+}
+
+static tile_ui_t *tile_of(const void *var)
+{
+    for (int i = 0; i < HA_LIGHT_COUNT; i++) {
+        if (var != NULL && s_home.tile[i].tile == var) {
+            return &s_home.tile[i];
+        }
+    }
+    return NULL;
+}
+
+/* var is the tile; a tile already forgotten by home_reset() is skipped. */
+static void tile_tween_cb(void *var, int32_t v)
+{
+    tile_ui_t *t = tile_of(var);
+    if (t == NULL || !t->view_valid) {
+        return;
+    }
+    ui3_tween_step(&t->tw, v);
+    tile_paint(t);
+}
+
 void home_tile_render(int index)
 {
     if (index < 0 || index >= HA_LIGHT_COUNT ||
@@ -670,49 +837,39 @@ void home_tile_render(int index)
     if (first || old.online != v.online || old.fx != v.fx) {
         tile_style_power(t, v.online, v.fx);
     }
-
-    /* Fill: 30 % light color over the surface; offline 10 %, then pre-mixed
-     * 50 % against the screen background like the rest of the tile. */
-    const int h = v.on ? v.pct * FILL_H / 100 : 0;
-    uint32_t fill_rgb = ui3_mix(v.rgb, UI3_SURFACE, 30);
-    uint32_t accent = v.rgb;
-    if (!v.online) {
-        fill_rgb = ui3_mix(ui3_mix(v.rgb, UI3_SURFACE, 10), UI3_BG, 50);
-        accent = ui3_mix(v.rgb, UI3_BG, 50);
-    }
-    ui3_fill_set(&t->fill, h, fill_rgb, accent);
-
-    if (first || old.on != v.on || old.rgb != v.rgb) {
-        const uint8_t rgb[3] = {(uint8_t)(v.rgb >> 16), (uint8_t)(v.rgb >> 8),
-                                (uint8_t)v.rgb};
-        ui_theme_fixture_icon_set(t->orb, v.on, rgb);
-        if (v.on) {
-            ui3_set_bg(t->power, v.rgb);
-            ui3_set_border_color(t->power, v.rgb);
-            ui3_set_text_color(t->power_label, UI3_BG);
-        } else {
+    if (first || old.on != v.on) {
+        if (!v.on) {
             ui3_set_bg(t->power, UI3_SURFACE_2);
             ui3_set_border_color(t->power, UI3_BORDER);
-            ui3_set_text_color(t->power_label, UI3_TEXT);
         }
-        ui3_set_bg(t->fx_dot, v.rgb);
-    }
-    if (first || old.on != v.on) {
+        ui3_set_text_color(t->power_label, v.on ? UI3_BG : UI3_TEXT);
         ui3_set_text_color(t->name, v.on ? UI3_TEXT : UI3_DIM);
         ui3_set_text_color(t->percent, v.on ? UI3_TEXT : UI3_DIM);
     }
 
-    char text[32];
-    if (v.on) {
-        snprintf(text, sizeof(text), "%d%%", v.pct);
-    } else {
-        snprintf(text, sizeof(text), "Off");
+    /* 14.3: level and colour changes from HA, power, scenes or the room
+     * tween from the shown value. A drag (R5), a firmware FX driving the
+     * colour, an online change, the first paint and motion off are
+     * instant. */
+    const int to_lvl = v.on ? v.pct * 10 : 0;
+    const bool tween = !first && !v.dragging && old.online == v.online &&
+                       light->local_fx == LOCAL_FX_NONE && home_motion_on();
+    if (!tween) {
+        ui3_tween_jump(&t->tw, t->tile, tile_tween_cb, to_lvl, v.rgb);
+        tile_paint(t);
+    } else if (to_lvl != t->tw.to_lvl || v.rgb != t->tw.to_rgb) {
+        const uint32_t ms =
+            v.rgb != t->tw.to_rgb ? TILE_COLOR_MS : TILE_LEVEL_MS;
+        ui3_tween_to(&t->tw, t->tile, tile_tween_cb, to_lvl, v.rgb, ms);
+    } else if (lv_anim_get(t->tile, tile_tween_cb) == NULL) {
+        tile_paint(t); /* on/off style only (the level target is unchanged) */
     }
-    label_set_if_changed(t->percent, text);
+
+    char text[32];
 
     /* Sub label priority: Unavailable > Sending... > members; an effect pill
      * replaces it while online and settled. */
-    const bool show_fx = v.fx != FXV_NONE && v.online && !v.pending;
+    const bool show_fx = tile_shows_fx(&v);
     ui3_show(t->fx_pill, show_fx);
     ui3_show(t->sub, !show_fx);
     if (show_fx) {
@@ -730,6 +887,11 @@ void home_tile_render(int index)
         if (lv_slider_get_value(t->slider) != level) {
             lv_slider_set_value(t->slider, level, LV_ANIM_OFF);
         }
+    }
+
+    if (first || old.pending != v.pending || old.fx != v.fx ||
+        old.online != v.online) {
+        tile_loops(t);
     }
 }
 
@@ -844,10 +1006,13 @@ static void scenes_ring_sync(void)
         return;
     }
     if (s_home.ring_scene >= 0 && s_home.ring_scene < DASH_SCENE_COUNT) {
-        ui3_set_selected(s_home.scene_btn[s_home.ring_scene], false);
+        ui3_set_selected_fade(s_home.scene_btn[s_home.ring_scene], false,
+                              false);
     }
     if (active >= 0 && active < DASH_SCENE_COUNT) {
-        ui3_set_selected(s_home.scene_btn[active], true);
+        /* 14.3: the new ring fades in (var = the scene button). */
+        ui3_set_selected_fade(s_home.scene_btn[active], true,
+                              home_motion_on());
     }
     s_home.ring_scene = active;
 }
@@ -1054,6 +1219,39 @@ void home_tick(void)
     if (s_home.toast_visible &&
         (int32_t)(lv_tick_get() - s_home.toast_deadline) >= 0) {
         s_home.toast_visible = false;
-        ui3_show(s_home.toast, false);
+        lv_anim_delete(s_home.toast, toast_anim_cb);
+        if (ui3_motion_on()) {
+            /* Fades out, then hides itself (toast_faded_cb). */
+            toast_fade(lv_obj_get_style_bg_opa(s_home.toast, LV_PART_MAIN),
+                       LV_OPA_TRANSP, toast_faded_cb);
+        } else {
+            toast_anim_cb(s_home.toast, LV_OPA_COVER);
+            ui3_show(s_home.toast, false);
+        }
+    }
+}
+
+void home_motion_refresh(void)
+{
+    if (s_home.root == NULL) {
+        return;
+    }
+    const bool motion = home_motion_on();
+    if (s_home.weather_icon_valid) {
+        ui_theme_weather_icon_set(s_home.weather_icon,
+                                  s_home.weather_icon_cond, motion);
+    }
+    for (int i = 0; i < HA_LIGHT_COUNT; i++) {
+        tile_ui_t *t = &s_home.tile[i];
+        if (!t->view_valid) {
+            continue;
+        }
+        if (!motion && lv_anim_get(t->tile, tile_tween_cb) != NULL) {
+            /* Motion off mid-tween: land on the target now. */
+            ui3_tween_jump(&t->tw, t->tile, tile_tween_cb, t->tw.to_lvl,
+                           t->tw.to_rgb);
+            tile_paint(t);
+        }
+        tile_loops(t);
     }
 }

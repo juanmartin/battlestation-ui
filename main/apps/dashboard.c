@@ -21,6 +21,7 @@
 #include "freertos/task.h"
 #include "ha_client.h"
 #include "sdkconfig.h"
+#include "settings.h"
 #include "time_service.h"
 #include "ui_theme.h"
 #include "wifi_probe.h"
@@ -1031,6 +1032,12 @@ static void update_weather(void)
     }
 
     home_update_weather(configured, available, &weather);
+    /* 14.2: the hero loops with lv_anim; set() re-arms only on a change of
+     * condition or motion gate (R4), so calling it every refresh is free. */
+    if (s_ui.weather_detail.icon != NULL) {
+        ui_theme_weather_icon_set(s_ui.weather_detail.icon,
+                                  s_weather_condition, ui3_motion_on());
+    }
 
     if (s_ui.weather_detail.value != NULL) {
         lv_label_set_text(s_ui.weather_detail.value, value);
@@ -1114,7 +1121,7 @@ static void update_weather(void)
             strcmp(s_hourly_cond[i], condition) != 0) {
             strlcpy(s_hourly_cond[i], condition, sizeof(s_hourly_cond[i]));
             ui_theme_weather_icon_set(s_ui.weather_detail.hourly_icon[i],
-                                      condition, s_ticks);
+                                      condition, false);
         }
     }
 
@@ -1152,19 +1159,7 @@ static void update_weather(void)
             strcmp(s_daily_cond[i], condition) != 0) {
             strlcpy(s_daily_cond[i], condition, sizeof(s_daily_cond[i]));
             ui_theme_weather_icon_set(s_ui.weather_detail.daily_icon[i],
-                                      condition, s_ticks);
-        }
-    }
-}
-
-static void update_weather_animation(void)
-{
-    /* Only the detail hero icon is animated: the top-bar chip icon and the
-     * mini forecast glyphs are repainted on condition change only. */
-    if (s_ui.detail != NULL && s_ui.screen == SCREEN_WEATHER) {
-        if (s_ui.weather_detail.icon != NULL) {
-            ui_theme_weather_icon_set(s_ui.weather_detail.icon,
-                                      s_weather_condition, s_ticks);
+                                      condition, false);
         }
     }
 }
@@ -2440,7 +2435,7 @@ static void build_weather_detail(lv_obj_t *detail)
     /* Top row: current conditions hero + telemetry. */
     lv_obj_t *hero = make_panel(card, 20, 12, 480, 114, UI_COLOR_ELEVATED);
     s_ui.weather_detail.icon =
-        ui_theme_weather_icon_create(hero, 16, 12, 90);
+        ui_theme_weather_icon_create(hero, 16, 12, 90, UI_WX_HERO);
     s_ui.weather_detail.value = ui_theme_label(hero, "--",
                                                &lv_font_montserrat_48,
                                                COLOR_TEXT, 124, 10);
@@ -2490,7 +2485,7 @@ static void build_weather_detail(lv_obj_t *detail)
             make_centered_label(slot, "--:--", &lv_font_montserrat_14,
                                 COLOR_ACCENT, 0, 6, 144);
         s_ui.weather_detail.hourly_icon[i] =
-            ui_theme_weather_icon_create(slot, 48, 26, 48);
+            ui_theme_weather_icon_create(slot, 48, 26, 48, UI_WX_STATIC);
         s_ui.weather_detail.hourly_temp[i] =
             make_centered_label(slot, "--", &lv_font_montserrat_20, COLOR_TEXT,
                                 0, 76, 144);
@@ -2511,7 +2506,7 @@ static void build_weather_detail(lv_obj_t *detail)
             col, i == 0 ? "TODAY" : "--", &lv_font_montserrat_14,
             i == 0 ? COLOR_AMBER : COLOR_TEXT, 0, 6, 122);
         s_ui.weather_detail.daily_icon[i] =
-            ui_theme_weather_icon_create(col, 39, 26, 44);
+            ui_theme_weather_icon_create(col, 39, 26, 44, UI_WX_STATIC);
         s_ui.weather_detail.daily_hi[i] =
             make_centered_label(col, "--", &lv_font_montserrat_20, COLOR_TEXT,
                                 0, 74, 122);
@@ -2852,6 +2847,36 @@ void sublight_set_hue(sublight_t *sub, int hue, bool commit)
     }
 }
 
+/* 14.1 R6: motion runs only with Settings "Animations" on and the display
+ * on. Polled every tick (one compare); a change deletes or re-arms the
+ * loops through the screens' own refresh paths. */
+static bool motion_wanted(void)
+{
+    const app_settings_t *settings = settings_get();
+    const bool enabled = settings == NULL || settings->animations != 0;
+    return enabled && !app_manager_idle_display_off();
+}
+
+static void motion_refresh_all(void)
+{
+    home_motion_refresh();
+    room_motion_refresh();
+    if (s_ui.weather_detail.icon != NULL) {
+        ui_theme_weather_icon_set(s_ui.weather_detail.icon,
+                                  s_weather_condition, ui3_motion_on());
+    }
+}
+
+static void motion_sync(void)
+{
+    const bool on = motion_wanted();
+    if (on != ui3_motion_on()) {
+        ui3_motion_set(on);
+        ESP_LOGI(TAG, "motion %s", on ? "on" : "off");
+        motion_refresh_all();
+    }
+}
+
 static void detail_close_now(void)
 {
     if (s_ui.detail == NULL) {
@@ -2879,6 +2904,8 @@ static void detail_close_now(void)
     if (home_root() != NULL) {
         lv_obj_remove_flag(home_root(), LV_OBJ_FLAG_HIDDEN);
     }
+    /* Home is visible again: its loops come back (R6). */
+    home_motion_refresh();
 }
 
 static void detail_open_now(int kind)
@@ -2888,6 +2915,8 @@ static void detail_open_now(int kind)
     }
 
     lv_obj_add_flag(home_root(), LV_OBJ_FLAG_HIDDEN);
+    /* Hidden home: no loops behind the screen. */
+    home_motion_refresh();
 
     lv_obj_t *detail = lv_obj_create(s_ui.dash);
     lv_obj_set_pos(detail, 0, 0);
@@ -2911,7 +2940,6 @@ static void detail_open_now(int kind)
         add_detail_header(detail, "WEATHER");
         build_weather_detail(detail);
         update_weather();
-        update_weather_animation();
     } else if (kind == SCREEN_STATUS) {
         add_detail_header(detail, "STATUS");
         build_status_detail(detail);
@@ -3091,9 +3119,9 @@ static void dashboard_timer_cb(lv_timer_t *timer)
 
     const uint32_t tick = ++s_ticks;
 
+    motion_sync();
     home_tick();
     update_status_audio();
-    update_weather_animation();
 
     update_local_light_fx();
     update_kitchen_timer_ui();
@@ -3146,6 +3174,8 @@ esp_err_t dashboard_mount(lv_obj_t *parent)
     sublight_state_init();
 
     ui_theme_v3_init();
+    /* The gate is known before the first render arms anything. */
+    ui3_motion_set(motion_wanted());
 
     s_ui.dash = lv_obj_create(parent);
     lv_obj_remove_style_all(s_ui.dash);
@@ -3164,7 +3194,6 @@ esp_err_t dashboard_mount(lv_obj_t *parent)
     update_status_audio();
     update_lights();
     home_update_ha();
-    update_weather_animation();
 
     s_timer = lv_timer_create(dashboard_timer_cb, TIMER_PERIOD_MS, NULL);
     if (s_timer == NULL) {
