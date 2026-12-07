@@ -60,15 +60,20 @@ static const app_desc_t *find_app(const char *id)
     return NULL;
 }
 
+/* UI v3: the dashboard is home. The launcher stays in the table for the
+ * selftest and as a fallback, but nothing in the UI navigates to it. */
+#define HOME_APP_ID "dashboard"
+
 static void home_clicked_cb(lv_event_t *e)
 {
     (void)e;
-    app_manager_request("launcher");
+    app_manager_request(HOME_APP_ID);
 }
 
 static void add_home_button(void)
 {
-    if (s_current == &launcher_app || s_current == &screensaver_app) {
+    /* The dashboard has its own Apps button; the screensaver is fullscreen. */
+    if (s_current == &dashboard_app || s_current == &screensaver_app) {
         return;
     }
 
@@ -148,7 +153,7 @@ static bool begin_screensaver(void)
         s_idle_state = IDLE_SCREENSAVER;
         return true;
     }
-    s_idle_return_id = s_current != NULL ? s_current->id : "launcher";
+    s_idle_return_id = s_current != NULL ? s_current->id : HOME_APP_ID;
     s_idle_state = IDLE_SCREENSAVER;
     esp_err_t err = switch_locked(&screensaver_app);
     if (err != ESP_OK) {
@@ -232,9 +237,9 @@ void app_manager_idle_touch(bool pressed)
 
     s_idle_touch_pressed = false;
     restore_backlight();
-    const char *target = s_idle_return_id != NULL ? s_idle_return_id : "launcher";
+    const char *target = s_idle_return_id != NULL ? s_idle_return_id : HOME_APP_ID;
     if (find_app(target) == NULL) {
-        target = "launcher";
+        target = HOME_APP_ID;
     }
     s_idle_state = IDLE_ACTIVE;
     s_idle_return_id = NULL;
@@ -256,8 +261,10 @@ static void selftest_task(void *arg)
     const size_t baseline = app_manager_child_count();
     const unsigned int0 = (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
     const unsigned psram0 = (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
-    const char *cycle[] = {"dashboard", "organism", "tuner", "settings",
-                           "launcher"};
+    /* Ends on the dashboard (the default boot app, no HOME button) so the
+     * final child count compares like for like with the baseline. */
+    const char *cycle[] = {"organism", "tuner", "settings", "launcher",
+                           "dashboard"};
     int switches = 0;
 
     ESP_LOGI(TAG, "selftest start: children=%u int=%u psram=%u",
@@ -330,9 +337,9 @@ esp_err_t app_manager_start(lv_display_t *disp)
 
     const app_desc_t *boot = find_app(CONFIG_APP_BOOT_APP);
     if (boot == NULL) {
-        ESP_LOGW(TAG, "unknown boot app '%s'; using launcher",
+        ESP_LOGW(TAG, "unknown boot app '%s'; using " HOME_APP_ID,
                  CONFIG_APP_BOOT_APP);
-        boot = find_app("launcher");
+        boot = find_app(HOME_APP_ID);
     }
     esp_err_t err = switch_locked(boot);
     if (err == ESP_OK) {
@@ -373,6 +380,12 @@ esp_err_t app_manager_switch(const char *id)
 
 esp_err_t app_manager_request(const char *id)
 {
+    /* UI requests for the retired launcher go home instead (the Organism
+     * HOME hotspot still asks for "launcher"). The selftest switches with
+     * app_manager_switch(), which is not redirected. */
+    if (id != NULL && strcmp(id, "launcher") == 0) {
+        id = HOME_APP_ID;
+    }
     if (find_app(id) == NULL) {
         return ESP_ERR_NOT_FOUND;
     }

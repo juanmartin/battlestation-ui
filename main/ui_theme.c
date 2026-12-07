@@ -352,7 +352,13 @@ void ui_theme_weather_icon_set(lv_obj_t *icon, const char *condition,
         clouds = true;
     }
 
-    int s = lv_obj_get_width(icon);
+    /* The style width is valid right after creation; the coords only after
+     * the first layout pass, so an icon set before that would be drawn at
+     * the 24 px minimum. */
+    int s = (int)lv_obj_get_style_width(icon, LV_PART_MAIN);
+    if (LV_COORD_IS_SPEC(s)) {
+        s = lv_obj_get_width(icon);
+    }
     if (s < 24) {
         s = 24;
     }
@@ -530,8 +536,11 @@ void ui_theme_wifi_bars_set(lv_obj_t *bars, bool connected, int rssi)
         if (bar == NULL) {
             continue;
         }
-        lv_obj_set_style_bg_color(
-            bar, lv_color_hex(i < active ? on_color : 0x263244), 0);
+        /* Setting a style always invalidates; skip unchanged bars. */
+        const lv_color_t want = lv_color_hex(i < active ? on_color : 0x263244);
+        if (!lv_color_eq(lv_obj_get_style_bg_color(bar, LV_PART_MAIN), want)) {
+            lv_obj_set_style_bg_color(bar, want, 0);
+        }
     }
 }
 
@@ -655,18 +664,9 @@ void ui_theme_fixture_icon_set(lv_obj_t *orb, bool on, const uint8_t rgb[3])
 
     lv_obj_set_style_border_color(
         orb, lv_color_hex(lit_visible ? lit : (on ? 0x94A3B8 : 0x2A3748)), 0);
-    /* Colored halo when the fixture is lit; no shadow when it is dark. */
-    if (on) {
-        const lv_color_t c = lv_color_make(r, g, b);
-        lv_obj_set_style_shadow_width(orb, 22, 0);
-        lv_obj_set_style_shadow_ofs_x(orb, 0, 0);
-        lv_obj_set_style_shadow_ofs_y(orb, 0, 0);
-        lv_obj_set_style_shadow_color(orb, c, 0);
-        lv_obj_set_style_shadow_opa(orb, LV_OPA_60, 0);
-    } else {
-        lv_obj_set_style_shadow_width(orb, 0, 0);
-        lv_obj_set_style_shadow_opa(orb, LV_OPA_TRANSP, 0);
-    }
+    /* No glow: a shadow costs a fresh blur buffer on every repaint (the
+     * shadow cache is off) and FX recolor the orb several times a second.
+     * The lit border and fill carry the color instead. */
     lv_obj_set_style_bg_color(orb,
                               lit_visible ? lv_color_make((uint8_t)(r / 5u),
                                                           (uint8_t)(g / 5u),
@@ -696,5 +696,179 @@ void ui_theme_fixture_icon_set(lv_obj_t *orb, bool on, const uint8_t rgb[3])
         } else {
             lv_obj_set_style_bg_color(shape, lv_color_hex(color), 0);
         }
+    }
+}
+
+/* ------------------------------------------------------------------------- */
+/* UI v3 shared styles and helpers                                           */
+/* ------------------------------------------------------------------------- */
+
+lv_style_t ui3_st_panel;
+lv_style_t ui3_st_chip;
+lv_style_t ui3_st_btn;
+lv_style_t ui3_st_pressed;
+lv_style_t ui3_st_sel_ring;
+lv_style_t ui3_st_caps;
+lv_style_t ui3_st_transparent;
+
+static bool s_v3_ready;
+
+/* Every v3 surface is flat: no shadow, no gradient, no corner clipping. */
+static void v3_flat(lv_style_t *style)
+{
+    lv_style_set_shadow_width(style, 0);
+    lv_style_set_bg_grad_dir(style, LV_GRAD_DIR_NONE);
+    lv_style_set_clip_corner(style, false);
+}
+
+void ui_theme_v3_init(void)
+{
+    if (s_v3_ready) {
+        return;
+    }
+    s_v3_ready = true;
+
+    lv_style_init(&ui3_st_panel);
+    lv_style_set_bg_color(&ui3_st_panel, lv_color_hex(UI3_SURFACE));
+    lv_style_set_bg_opa(&ui3_st_panel, LV_OPA_COVER);
+    lv_style_set_border_width(&ui3_st_panel, 1);
+    lv_style_set_border_color(&ui3_st_panel, lv_color_hex(UI3_BORDER));
+    lv_style_set_border_opa(&ui3_st_panel, LV_OPA_COVER);
+    lv_style_set_radius(&ui3_st_panel, 24);
+    lv_style_set_pad_all(&ui3_st_panel, 0);
+    lv_style_set_text_color(&ui3_st_panel, lv_color_hex(UI3_TEXT));
+    v3_flat(&ui3_st_panel);
+
+    lv_style_init(&ui3_st_chip);
+    lv_style_set_bg_color(&ui3_st_chip, lv_color_hex(UI3_SURFACE));
+    lv_style_set_bg_opa(&ui3_st_chip, LV_OPA_COVER);
+    lv_style_set_border_width(&ui3_st_chip, 1);
+    lv_style_set_border_color(&ui3_st_chip, lv_color_hex(UI3_BORDER));
+    lv_style_set_border_opa(&ui3_st_chip, LV_OPA_COVER);
+    lv_style_set_radius(&ui3_st_chip, LV_RADIUS_CIRCLE);
+    lv_style_set_pad_hor(&ui3_st_chip, 16);
+    lv_style_set_pad_ver(&ui3_st_chip, 0);
+    lv_style_set_text_color(&ui3_st_chip, lv_color_hex(UI3_TEXT));
+    v3_flat(&ui3_st_chip);
+
+    lv_style_init(&ui3_st_btn);
+    lv_style_set_bg_color(&ui3_st_btn, lv_color_hex(UI3_SURFACE_2));
+    lv_style_set_bg_opa(&ui3_st_btn, LV_OPA_COVER);
+    lv_style_set_border_width(&ui3_st_btn, 1);
+    lv_style_set_border_color(&ui3_st_btn, lv_color_hex(UI3_BORDER));
+    lv_style_set_border_opa(&ui3_st_btn, LV_OPA_COVER);
+    lv_style_set_radius(&ui3_st_btn, 16);
+    lv_style_set_pad_all(&ui3_st_btn, 0);
+    lv_style_set_text_color(&ui3_st_btn, lv_color_hex(UI3_TEXT));
+    v3_flat(&ui3_st_btn);
+
+    lv_style_init(&ui3_st_pressed);
+    lv_style_set_bg_color(&ui3_st_pressed, lv_color_hex(UI3_SURFACE_3));
+    lv_style_set_bg_opa(&ui3_st_pressed, LV_OPA_COVER);
+
+    lv_style_init(&ui3_st_sel_ring);
+    lv_style_set_outline_width(&ui3_st_sel_ring, 2);
+    lv_style_set_outline_color(&ui3_st_sel_ring, lv_color_hex(UI3_TEXT));
+    lv_style_set_outline_opa(&ui3_st_sel_ring, LV_OPA_COVER);
+    lv_style_set_outline_pad(&ui3_st_sel_ring, 2);
+
+    lv_style_init(&ui3_st_caps);
+    lv_style_set_text_font(&ui3_st_caps, &lv_font_montserrat_14);
+    lv_style_set_text_color(&ui3_st_caps, lv_color_hex(UI3_MUTED));
+    lv_style_set_text_letter_space(&ui3_st_caps, 1);
+
+    lv_style_init(&ui3_st_transparent);
+    lv_style_set_bg_opa(&ui3_st_transparent, LV_OPA_TRANSP);
+    lv_style_set_border_width(&ui3_st_transparent, 0);
+    lv_style_set_pad_all(&ui3_st_transparent, 0);
+    lv_style_set_radius(&ui3_st_transparent, 0);
+    lv_style_set_shadow_width(&ui3_st_transparent, 0);
+}
+
+/* A bare object: no theme styles, not scrollable, positioned and sized. */
+static lv_obj_t *ui3_base(lv_obj_t *parent, int x, int y, int w, int h)
+{
+    ui_theme_v3_init();
+    lv_obj_t *obj = lv_obj_create(parent);
+    lv_obj_remove_style_all(obj);
+    lv_obj_remove_flag(obj, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_pos(obj, x, y);
+    lv_obj_set_size(obj, w, h);
+    return obj;
+}
+
+lv_obj_t *ui3_panel(lv_obj_t *parent, int x, int y, int w, int h, int radius)
+{
+    lv_obj_t *panel = ui3_base(parent, x, y, w, h);
+    lv_obj_remove_flag(panel, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_style(panel, &ui3_st_panel, 0);
+    if (radius != 24) {
+        lv_obj_set_style_radius(panel, radius, 0);
+    }
+    return panel;
+}
+
+lv_obj_t *ui3_button(lv_obj_t *parent, int x, int y, int w, int h, int radius,
+                     const char *text, const lv_font_t *font,
+                     lv_obj_t **out_label)
+{
+    lv_obj_t *btn = ui3_base(parent, x, y, w, h);
+    lv_obj_add_flag(btn, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_style(btn, &ui3_st_btn, 0);
+    lv_obj_add_style(btn, &ui3_st_pressed, LV_STATE_PRESSED);
+    if (radius != 16) {
+        lv_obj_set_style_radius(btn, radius, 0);
+    }
+
+    lv_obj_t *label = NULL;
+    if (text != NULL) {
+        /* The text color is inherited from the button style. */
+        label = lv_label_create(btn);
+        lv_label_set_text(label, text);
+        if (font != NULL) {
+            lv_obj_set_style_text_font(label, font, 0);
+        }
+        lv_obj_center(label);
+    }
+    if (out_label != NULL) {
+        *out_label = label;
+    }
+    return btn;
+}
+
+lv_obj_t *ui3_label(lv_obj_t *parent, const char *text, const lv_font_t *font,
+                    uint32_t color, int x, int y)
+{
+    ui_theme_v3_init();
+    lv_obj_t *label = lv_label_create(parent);
+    lv_label_set_text(label, text != NULL ? text : "");
+    if (font != NULL) {
+        lv_obj_set_style_text_font(label, font, 0);
+    }
+    lv_obj_set_style_text_color(label, lv_color_hex(color), 0);
+    lv_obj_set_pos(label, x, y);
+    return label;
+}
+
+lv_obj_t *ui3_caps(lv_obj_t *parent, const char *text, int x, int y)
+{
+    ui_theme_v3_init();
+    lv_obj_t *label = lv_label_create(parent);
+    lv_label_set_text(label, text != NULL ? text : "");
+    lv_obj_add_style(label, &ui3_st_caps, 0);
+    lv_obj_set_pos(label, x, y);
+    return label;
+}
+
+void ui3_set_selected(lv_obj_t *obj, bool selected)
+{
+    if (obj == NULL) {
+        return;
+    }
+    ui_theme_v3_init();
+    /* Remove first so the style is never attached twice. */
+    lv_obj_remove_style(obj, &ui3_st_sel_ring, 0);
+    if (selected) {
+        lv_obj_add_style(obj, &ui3_st_sel_ring, 0);
     }
 }

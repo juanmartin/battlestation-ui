@@ -56,7 +56,53 @@ lv_obj_t *ui_theme_wifi_bars_create(lv_obj_t *parent, int x, int y);
 void ui_theme_wifi_bars_set(lv_obj_t *bars, bool connected, int rssi);
 
 /* Procedural per-panel light fixture orb (0 quincho, 1 living, 2 cuarto,
- * 3 DJ). */
+ * 3 DJ). Flat: no shadow or glow, so a recolor only repaints the orb. */
 lv_obj_t *ui_theme_fixture_icon_create(lv_obj_t *parent, int index, int x,
                                        int y, int size);
 void ui_theme_fixture_icon_set(lv_obj_t *orb, bool on, const uint8_t rgb[3]);
+
+/* ------------------------------------------------------------------------- */
+/* UI v3 (docs/UI_V3_SPEC.md section 3)                                      */
+/* ------------------------------------------------------------------------- */
+
+#define UI3_BG 0x0D0F12         /* screen background            */
+#define UI3_SURFACE 0x16191E    /* tiles, panels, chips          */
+#define UI3_SURFACE_2 0x1E2229  /* buttons inside panels         */
+#define UI3_SURFACE_3 0x262B33  /* selected row, slider track    */
+#define UI3_BORDER 0x2A2F37     /* 1 px borders                  */
+#define UI3_RING 0x4A505A       /* unselected radio / empty dot  */
+#define UI3_TEXT 0xF3F2EF       /* primary text, selection ring  */
+#define UI3_MUTED 0xA3A9B2      /* secondary text                */
+#define UI3_DIM 0x858C96        /* off-state text, chevrons      */
+#define UI3_OK 0x4ADE80
+#define UI3_WARN 0xFBBF24
+#define UI3_ERR 0xF87171
+#define UI3_ERR_BG 0x1C1416     /* offline card                  */
+#define UI3_ERR_BORDER 0x5B2A2E
+#define UI3_WARN_BG 0x2A2416    /* running timer chip            */
+
+/* Shared v3 styles. Initialised once by ui_theme_v3_init() and never freed;
+ * attach them with lv_obj_add_style() instead of per-object local styles. */
+extern lv_style_t ui3_st_panel;       /* surface, 1 px border, radius 24  */
+extern lv_style_t ui3_st_chip;        /* pill chip, pad hor 16            */
+extern lv_style_t ui3_st_btn;         /* surface 2 button, radius 16      */
+extern lv_style_t ui3_st_pressed;     /* add with LV_STATE_PRESSED        */
+extern lv_style_t ui3_st_sel_ring;    /* 2 px outline selection ring      */
+extern lv_style_t ui3_st_caps;        /* small caps label                 */
+extern lv_style_t ui3_st_transparent; /* invisible container              */
+
+/* Idempotent; the helpers below call it themselves. */
+void ui_theme_v3_init(void);
+
+/* v3 objects start from lv_obj_remove_style_all(): the default theme's card
+ * style (padding, border_post, scrollbars, transitions) never applies. All
+ * of them are non-scrollable. Panels are not clickable; buttons are. */
+lv_obj_t *ui3_panel(lv_obj_t *parent, int x, int y, int w, int h, int radius);
+lv_obj_t *ui3_button(lv_obj_t *parent, int x, int y, int w, int h, int radius,
+                     const char *text, const lv_font_t *font,
+                     lv_obj_t **out_label);
+lv_obj_t *ui3_label(lv_obj_t *parent, const char *text, const lv_font_t *font,
+                    uint32_t color, int x, int y);
+lv_obj_t *ui3_caps(lv_obj_t *parent, const char *text, int x, int y);
+/* Selection ring on/off. Call it only when the selection changes. */
+void ui3_set_selected(lv_obj_t *obj, bool selected);

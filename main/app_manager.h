@@ -18,7 +18,7 @@ typedef struct app_desc {
     void (*unmount)(void);
 } app_desc_t;
 
-/* Initialize the root screen and mount the launcher. */
+/* Initialize the root screen and mount the boot app (dashboard by default). */
 esp_err_t app_manager_start(lv_display_t *disp);
 
 /* Immediate switch. Prefer app_manager_request() from LVGL event callbacks so
