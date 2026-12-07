@@ -12,7 +12,7 @@
 #define AFX_TWO_PI 6.283185307179586476925286766559
 /* Rows per band for the banded scenes: dst and src of one band (2 x 64 KB
  * on the panel) stay in the 256 KB L2 cache while lines are drawn. */
-#define AFX_BAND_ROWS 32
+#define AFX_BAND_ROWS 16 /* two workers x (dst + src) bands stay in the 256 KB L2 */
 
 typedef struct {
     uint8_t at;
@@ -66,9 +66,11 @@ struct organism_audio_fx {
     int mode_m_q8;
     organism_trail_lut_t trail_prev; /* keep: weight of the previous frame */
     organism_trail_lut_t trail_cur;  /* 100 - keep: weight of the new frame */
-    uint16_t *line;   /* one physical row */
-    uint16_t *line2;  /* a second physical row */
-    uint16_t *blocks; /* one color per 4-pixel block of a logical row */
+    organism_parallel_t parallel;
+    /* Scratch per worker (see organism_parallel_t). */
+    uint16_t *line[ORGANISM_MAX_WORKERS];   /* one physical row */
+    uint16_t *line2[ORGANISM_MAX_WORKERS];  /* a second physical row */
+    uint16_t *blocks[ORGANISM_MAX_WORKERS]; /* a color per 4-pixel block */
     int16_t *osc_a;   /* cymatics: per block column terms */
     int16_t *osc_b;
     afx_point_t *points; /* 3D: AFX_3D_ROWS x AFX_HISTORY_COLS */
@@ -208,6 +210,38 @@ static void draw_grid(const organism_audio_fx_t *fx, uint16_t *dst,
     }
 }
 
+/* Rows y0..y1-1 of job index (AFX_BAND_ROWS each); returns the row count. */
+static int band_rows(const organism_audio_fx_t *fx, int index, int *y0)
+{
+    *y0 = index * AFX_BAND_ROWS;
+    const int left = fx->height - *y0;
+    return left < AFX_BAND_ROWS ? left : AFX_BAND_ROWS;
+}
+
+static int band_count(const organism_audio_fx_t *fx)
+{
+    return (fx->height + AFX_BAND_ROWS - 1) / AFX_BAND_ROWS;
+}
+
+typedef struct {
+    organism_audio_fx_t *fx;
+    uint16_t *dst;
+    const uint16_t *src;
+} afx_trail_job_t;
+
+static void trail_job(void *ctx, int index, int worker)
+{
+    (void)worker;
+    const afx_trail_job_t *job = ctx;
+    int y0;
+    const int rows = band_rows(job->fx, index, &y0);
+    /* Pixel-wise, so physical rows serve as well as logical ones. */
+    const size_t offset = (size_t)y0 * job->fx->width;
+    organism_trail_scale_run(job->dst + offset, job->src + offset,
+                             (size_t)rows * job->fx->width,
+                             &job->fx->trail_prev);
+}
+
 static void begin_frame(organism_audio_fx_t *fx, uint16_t *dst,
                         const uint16_t *src, int trail)
 {
@@ -219,8 +253,8 @@ static void begin_frame(organism_audio_fx_t *fx, uint16_t *dst,
     }
     /* Each channel keeps floor(c * keep / 100). */
     organism_trail_lut_set(&fx->trail_prev, trail);
-    organism_trail_scale_run(dst, src, (size_t)fx->width * fx->height,
-                             &fx->trail_prev);
+    afx_trail_job_t job = { .fx = fx, .dst = dst, .src = src };
+    organism_parallel_for(&fx->parallel, trail_job, &job, band_count(fx));
     ORGANISM_PROF_END(prof_start, ORGANISM_PROF_TRAIL);
 }
 
@@ -316,6 +350,66 @@ static void render_oscillogram(organism_audio_fx_t *fx,
     }
 }
 
+typedef struct {
+    organism_audio_fx_t *fx;
+    const organism_params_t *params;
+    const organism_touch_t *touch;
+    uint16_t *dst;
+    const uint16_t *src;
+    int horizon;   /* 3D */
+    bool trail;    /* 3D, cymatics */
+    int phase;     /* cymatics */
+    int sharpness;
+    int level_gain;
+    int bass_lift;
+} afx_job_t;
+
+/* One 4x4 block per history cell sample, written a block row at a time;
+ * the dotted grid (every 8th row) goes into a copy of the line. */
+static void spectrogram_job(void *ctx, int index, int worker)
+{
+    const afx_job_t *job = ctx;
+    const organism_audio_fx_t *fx = job->fx;
+    const int width = fx->width;
+    const int height = fx->height;
+    const int blocks = (width + AFX_BLOCK - 1) / AFX_BLOCK;
+    const size_t row_bytes = (size_t)width * sizeof(uint16_t);
+    uint16_t *block_colors = fx->blocks[worker];
+    uint16_t *line_buf = fx->line[worker];
+    uint16_t *grid_buf = fx->line2[worker];
+    int y0;
+    const int band = band_rows(fx, index, &y0);
+    for (int py = y0; py < y0 + band; py += AFX_BLOCK) {
+        int row = clamp_int(py * AFX_HISTORY_ROWS / height, 0,
+                            AFX_HISTORY_ROWS - 1);
+        const uint8_t *history = &fx->spectrogram[row * AFX_HISTORY_COLS];
+        int age = row * 55 / (AFX_HISTORY_ROWS - 1);
+        int fade = 100 - age * (100 - job->params->trail) / 100;
+        for (int bx = 0; bx < blocks; bx++) {
+            int col = clamp_int(bx * AFX_BLOCK * AFX_HISTORY_COLS / width, 0,
+                                AFX_HISTORY_COLS - 1);
+            int value = history[col] * fade / 100;
+            block_colors[bx] = fx->palette[0][clamp_int(value, 0, 255)];
+        }
+        organism_expand_blocks(line_buf, block_colors, width, fx->rotate_180);
+        const int rows = height - py < AFX_BLOCK ? height - py : AFX_BLOCK;
+        for (int r = 0; r < rows; r++) {
+            const int y = py + r;
+            const uint16_t *line = line_buf;
+            if (y % 8 == 0) {
+                memcpy(grid_buf, line_buf, row_bytes);
+                for (int col = 0; col <= 8; col++) {
+                    int x = col * (width - 1) / 8;
+                    grid_buf[fx->rotate_180 ? width - 1 - x : x] = 0x2104u;
+                }
+                line = grid_buf;
+            }
+            memcpy(organism_phys_row(job->dst, width, height, fx->rotate_180, y),
+                   line, row_bytes);
+        }
+    }
+}
+
 static void render_spectrogram(organism_audio_fx_t *fx,
                                const organism_audio_t *audio,
                                const organism_touch_t *touch,
@@ -329,41 +423,8 @@ static void render_spectrogram(organism_audio_fx_t *fx,
     scroll_rows(fx, fx->spectrogram, AFX_HISTORY_COLS, AFX_HISTORY_ROWS,
                 advance, audio, touch);
 
-    /* One 4x4 block per history cell sample, written a block row at a time;
-     * the dotted grid (every 8th row) goes into a copy of the line. */
-    const int width = fx->width;
-    const int height = fx->height;
-    const int blocks = (width + AFX_BLOCK - 1) / AFX_BLOCK;
-    const size_t row_bytes = (size_t)width * sizeof(uint16_t);
-    for (int py = 0; py < height; py += AFX_BLOCK) {
-        int row = clamp_int(py * AFX_HISTORY_ROWS / height, 0,
-                            AFX_HISTORY_ROWS - 1);
-        const uint8_t *history = &fx->spectrogram[row * AFX_HISTORY_COLS];
-        int age = row * 55 / (AFX_HISTORY_ROWS - 1);
-        int fade = 100 - age * (100 - params->trail) / 100;
-        for (int bx = 0; bx < blocks; bx++) {
-            int col = clamp_int(bx * AFX_BLOCK * AFX_HISTORY_COLS / width, 0,
-                                AFX_HISTORY_COLS - 1);
-            int value = history[col] * fade / 100;
-            fx->blocks[bx] = fx->palette[0][clamp_int(value, 0, 255)];
-        }
-        organism_expand_blocks(fx->line, fx->blocks, width, fx->rotate_180);
-        const int rows = height - py < AFX_BLOCK ? height - py : AFX_BLOCK;
-        for (int r = 0; r < rows; r++) {
-            const int y = py + r;
-            const uint16_t *line = fx->line;
-            if (y % 8 == 0) {
-                memcpy(fx->line2, fx->line, row_bytes);
-                for (int col = 0; col <= 8; col++) {
-                    int x = col * (width - 1) / 8;
-                    fx->line2[fx->rotate_180 ? width - 1 - x : x] = 0x2104u;
-                }
-                line = fx->line2;
-            }
-            memcpy(organism_phys_row(dst, width, height, fx->rotate_180, y),
-                   line, row_bytes);
-        }
-    }
+    afx_job_t job = { .fx = fx, .params = params, .dst = dst };
+    organism_parallel_for(&fx->parallel, spectrogram_job, &job, band_count(fx));
 }
 
 static inline void band_plot(const afx_band_t *band, int x, int y,
@@ -406,6 +467,13 @@ static void band_line(const afx_band_t *band, int x0, int y0, int x1, int y1,
     int dy = y1 > y0 ? y0 - y1 : y1 - y0;
     int sy = y0 < y1 ? 1 : -1;
     int error = dx + dy;
+    if (dx <= -dy) {
+        /* Steep: jump straight to the band's first row. */
+        const int skip = sy > 0 ? band->y0 - y0 : y0 - (band->y1 - 1);
+        if (skip > 0) {
+            organism_line_advance_steep(x0, y0, x1, y1, skip, &x0, &y0, &error);
+        }
+    }
     for (;;) {
         band_plot(band, x0, y0, color);
         if (x0 == x1 && y0 == y1) {
@@ -419,6 +487,96 @@ static void band_line(const afx_band_t *band, int x0, int y0, int x1, int y1,
         if (twice <= dx) {
             error += dx;
             y0 += sy;
+            /* y only moves one way: past the band, nothing is left. */
+            if (sy > 0 ? y0 >= band->y1 : y0 < band->y0) {
+                break;
+            }
+        }
+    }
+}
+
+/*
+ * One band: the background (sky gradient over the previous frame's trail)
+ * and every line clipped to the band, in the original drawing order, while
+ * the band is cache resident. Each line pixel is blended with the previous
+ * frame where it lands, which is what the full-frame trail pass after
+ * drawing produced.
+ */
+static void spectrogram_3d_job(void *ctx, int index, int worker)
+{
+    (void)worker;
+    const afx_job_t *job = ctx;
+    const organism_audio_fx_t *fx = job->fx;
+    const int width = fx->width;
+    const int height = fx->height;
+    const int horizon = job->horizon;
+    const bool trail = job->trail;
+    int y0;
+    const int rows = band_rows(fx, index, &y0);
+    const afx_band_t band = {
+        .dst = job->dst,
+        .src = job->src,
+        .prev = trail ? &fx->trail_prev : NULL,
+        .width = width,
+        .height = height,
+        .rotate = fx->rotate_180,
+        .y0 = y0,
+        .y1 = y0 + rows,
+    };
+    /* Bench: background time of worker 0 (the whole frame on one core). */
+    ORGANISM_PROF_BEGIN(prof_background);
+    for (int y = band.y0; y < band.y1; y++) {
+        uint16_t sky = 0;
+        int block_y = y - y % AFX_BLOCK;
+        if (block_y < horizon) {
+            int shade = 3 + block_y * 10 / (horizon > 0 ? horizon : 1);
+            sky = rgb565(1, shade / 2, shade);
+        }
+        uint16_t *out = organism_phys_row(job->dst, width, height,
+                                          fx->rotate_180, y);
+        if (!trail) {
+            organism_fill_run(out, sky, (size_t)width);
+            continue;
+        }
+        const uint16_t *in = organism_phys_row_const(job->src, width, height,
+                                                     fx->rotate_180, y);
+        if (sky == 0) {
+            organism_trail_scale_run(out, in, (size_t)width, &fx->trail_prev);
+        } else {
+            organism_trail_blend_const_run(
+                out, in, organism_trail_scale(&fx->trail_cur, sky),
+                (size_t)width, &fx->trail_prev);
+        }
+    }
+
+    if (worker == 0) {
+        ORGANISM_PROF_END(prof_background, ORGANISM_PROF_TRAIL);
+    }
+
+    const uint16_t line_color = trail ? organism_trail_scale(&fx->trail_cur, 0x18C3u)
+                                      : 0x18C3u;
+    band_line(&band, 0, horizon, width - 1, horizon, line_color);
+    for (int row = AFX_3D_ROWS - 1; row >= 0; row--) {
+        const afx_row_t *info = &fx->rows_3d[row];
+        if (info->baseline < band.y0 || info->min_y >= band.y1) {
+            continue;
+        }
+        const afx_point_t *points = &fx->points[row * AFX_HISTORY_COLS];
+        const uint16_t tick = trail ? organism_trail_scale(&fx->trail_cur,
+                                                           info->tick_color)
+                                    : info->tick_color;
+        for (int col = 0; col < AFX_HISTORY_COLS; col++) {
+            if (col > 0) {
+                const uint16_t color =
+                    trail ? organism_trail_scale(&fx->trail_cur, points[col].color)
+                          : points[col].color;
+                band_line(&band, points[col - 1].x, points[col - 1].top,
+                          points[col].x, points[col].top, color);
+            }
+            if (col % 16 == 0) {
+                band_line(&band, points[col].x, info->baseline,
+                          points[col].x, points[col].top, tick);
+            }
         }
     }
 }
@@ -470,83 +628,22 @@ static void render_spectrogram_3d(organism_audio_fx_t *fx,
         fx->rows_3d[row].tick_color = fx->palette[1][35 + depth / 2];
     }
 
-    /*
-     * Then band by band: the background (sky gradient over the previous
-     * frame's trail) and every line clipped to the band, in the original
-     * drawing order, while the band is cache resident. Each line pixel is
-     * blended with the previous frame where it lands, which is what the
-     * full-frame trail pass after drawing produced.
-     */
+    /* Then band by band (spectrogram_3d_job). */
     const int keep = params->trail / 2;
     const bool trail = src != NULL && keep > 0;
     if (trail) {
         organism_trail_lut_set(&fx->trail_prev, keep);
         organism_trail_lut_set(&fx->trail_cur, 100 - keep);
     }
-    afx_band_t band = {
+    afx_job_t job = {
+        .fx = fx,
         .dst = dst,
         .src = src,
-        .prev = trail ? &fx->trail_prev : NULL,
-        .width = width,
-        .height = height,
-        .rotate = fx->rotate_180,
+        .horizon = horizon,
+        .trail = trail,
     };
-    for (int y0 = 0; y0 < height; y0 += AFX_BAND_ROWS) {
-        band.y0 = y0;
-        band.y1 = y0 + AFX_BAND_ROWS < height ? y0 + AFX_BAND_ROWS : height;
-        ORGANISM_PROF_BEGIN(prof_clear);
-        for (int y = band.y0; y < band.y1; y++) {
-            uint16_t sky = 0;
-            int block_y = y - y % AFX_BLOCK;
-            if (block_y < horizon) {
-                int shade = 3 + block_y * 10 / (horizon > 0 ? horizon : 1);
-                sky = rgb565(1, shade / 2, shade);
-            }
-            uint16_t *out = organism_phys_row(dst, width, height,
-                                              fx->rotate_180, y);
-            if (!trail) {
-                organism_fill_run(out, sky, (size_t)width);
-                continue;
-            }
-            const uint16_t *in = organism_phys_row_const(src, width, height,
-                                                         fx->rotate_180, y);
-            if (sky == 0) {
-                organism_trail_scale_run(out, in, (size_t)width, &fx->trail_prev);
-            } else {
-                organism_trail_blend_const_run(
-                    out, in, organism_trail_scale(&fx->trail_cur, sky),
-                    (size_t)width, &fx->trail_prev);
-            }
-        }
-        ORGANISM_PROF_END(prof_clear, ORGANISM_PROF_TRAIL);
-
-        const uint16_t line_color = trail ? organism_trail_scale(&fx->trail_cur, 0x18C3u)
-                                          : 0x18C3u;
-        band_line(&band, 0, horizon, width - 1, horizon, line_color);
-        for (int row = AFX_3D_ROWS - 1; row >= 0; row--) {
-            const afx_row_t *info = &fx->rows_3d[row];
-            if (info->baseline < band.y0 || info->min_y >= band.y1) {
-                continue;
-            }
-            const afx_point_t *points = &fx->points[row * AFX_HISTORY_COLS];
-            const uint16_t tick = trail ? organism_trail_scale(&fx->trail_cur,
-                                                               info->tick_color)
-                                        : info->tick_color;
-            for (int col = 0; col < AFX_HISTORY_COLS; col++) {
-                if (col > 0) {
-                    const uint16_t color =
-                        trail ? organism_trail_scale(&fx->trail_cur, points[col].color)
-                              : points[col].color;
-                    band_line(&band, points[col - 1].x, points[col - 1].top,
-                              points[col].x, points[col].top, color);
-                }
-                if (col % 16 == 0) {
-                    band_line(&band, points[col].x, info->baseline,
-                              points[col].x, points[col].top, tick);
-                }
-            }
-        }
-    }
+    organism_parallel_for(&fx->parallel, spectrogram_3d_job, &job,
+                          band_count(fx));
 }
 
 static void render_vectorscope(organism_audio_fx_t *fx,
@@ -631,6 +728,64 @@ static int dominant_mode(float hz, int *n, int *m)
     return index;
 }
 
+static void cymatics_job(void *ctx, int index, int worker)
+{
+    const afx_job_t *job = ctx;
+    const organism_audio_fx_t *fx = job->fx;
+    const organism_touch_t *touch = job->touch;
+    const int width = fx->width;
+    const int height = fx->height;
+    const int blocks = (width + AFX_BLOCK - 1) / AFX_BLOCK;
+    const size_t row_bytes = (size_t)width * sizeof(uint16_t);
+    const int phase = job->phase;
+    const bool trail = job->trail;
+    uint16_t *block_colors = fx->blocks[worker];
+    uint16_t *line = fx->line[worker];
+    int y0;
+    const int band = band_rows(fx, index, &y0);
+    for (int y = y0; y < y0 + band; y += AFX_BLOCK) {
+        int ny = y * 512 / height;
+        int osc_ny = afx_sin(fx, ny * fx->mode_m_q8 / 256 - phase);
+        int osc_my = afx_sin(fx, ny * fx->mode_n_q8 / 256 - phase / 2);
+        for (int bx = 0; bx < blocks; bx++) {
+            int x = bx * AFX_BLOCK;
+            int pattern = (fx->osc_a[bx] * osc_ny / 32768 +
+                           fx->osc_b[bx] * osc_my / 32768) / 2;
+            pattern = pattern < 0 ? -pattern : pattern;
+            int value = 255 - pattern * job->sharpness / 32768;
+            value = value * job->level_gain / 225;
+            value += job->bass_lift;
+            if (touch->active) {
+                int dx = x - touch->x;
+                int dy = y - touch->y;
+                int distance = dx * dx + dy * dy;
+                if (distance < 220 * 220) {
+                    value += (220 * 220 - distance) / (220 * 6);
+                }
+            }
+            uint16_t color = sand_palette(fx, value);
+            /* With a trail the block color is pre-scaled by 100 - keep. */
+            block_colors[bx] = trail ? organism_trail_scale(&fx->trail_cur, color)
+                                     : color;
+        }
+        organism_expand_blocks(line, block_colors, width, fx->rotate_180);
+        const int rows = height - y < AFX_BLOCK ? height - y : AFX_BLOCK;
+        for (int r = 0; r < rows; r++) {
+            uint16_t *out = organism_phys_row(job->dst, width, height,
+                                              fx->rotate_180, y + r);
+            if (trail) {
+                organism_trail_blend_run(
+                    out,
+                    organism_phys_row_const(job->src, width, height,
+                                            fx->rotate_180, y + r),
+                    line, (size_t)width, &fx->trail_prev);
+            } else {
+                memcpy(out, line, row_bytes);
+            }
+        }
+    }
+}
+
 static void render_cymatics(organism_audio_fx_t *fx,
                             const organism_audio_t *audio,
                             const organism_touch_t *touch,
@@ -652,7 +807,6 @@ static void render_cymatics(organism_audio_fx_t *fx,
 
     int phase = (int)(fx->tick * (uint32_t)(8 + params->speed / 8));
     const int width = fx->width;
-    const int height = fx->height;
     const int blocks = (width + AFX_BLOCK - 1) / AFX_BLOCK;
     /* The pattern is a sum of x-only and y-only waves: tabulate the x terms
      * once per frame, the y terms once per block row. Per-frame constants
@@ -671,49 +825,18 @@ static void render_cymatics(organism_audio_fx_t *fx,
         organism_trail_lut_set(&fx->trail_prev, keep);
         organism_trail_lut_set(&fx->trail_cur, 100 - keep);
     }
-    const size_t row_bytes = (size_t)width * sizeof(uint16_t);
-
-    for (int y = 0; y < height; y += AFX_BLOCK) {
-        int ny = y * 512 / height;
-        int osc_ny = afx_sin(fx, ny * fx->mode_m_q8 / 256 - phase);
-        int osc_my = afx_sin(fx, ny * fx->mode_n_q8 / 256 - phase / 2);
-        for (int bx = 0; bx < blocks; bx++) {
-            int x = bx * AFX_BLOCK;
-            int pattern = (fx->osc_a[bx] * osc_ny / 32768 +
-                           fx->osc_b[bx] * osc_my / 32768) / 2;
-            pattern = pattern < 0 ? -pattern : pattern;
-            int value = 255 - pattern * sharpness / 32768;
-            value = value * level_gain / 225;
-            value += bass_lift;
-            if (touch->active) {
-                int dx = x - touch->x;
-                int dy = y - touch->y;
-                int distance = dx * dx + dy * dy;
-                if (distance < 220 * 220) {
-                    value += (220 * 220 - distance) / (220 * 6);
-                }
-            }
-            uint16_t color = sand_palette(fx, value);
-            /* With a trail the block color is pre-scaled by 100 - keep. */
-            fx->blocks[bx] = trail ? organism_trail_scale(&fx->trail_cur, color)
-                                   : color;
-        }
-        organism_expand_blocks(fx->line, fx->blocks, width, fx->rotate_180);
-        const int rows = height - y < AFX_BLOCK ? height - y : AFX_BLOCK;
-        for (int r = 0; r < rows; r++) {
-            uint16_t *out = organism_phys_row(dst, width, height, fx->rotate_180,
-                                              y + r);
-            if (trail) {
-                organism_trail_blend_run(
-                    out,
-                    organism_phys_row_const(src, width, height, fx->rotate_180,
-                                            y + r),
-                    fx->line, (size_t)width, &fx->trail_prev);
-            } else {
-                memcpy(out, fx->line, row_bytes);
-            }
-        }
-    }
+    afx_job_t job = {
+        .fx = fx,
+        .touch = touch,
+        .dst = dst,
+        .src = src,
+        .trail = trail,
+        .phase = phase,
+        .sharpness = sharpness,
+        .level_gain = level_gain,
+        .bass_lift = bass_lift,
+    };
+    organism_parallel_for(&fx->parallel, cymatics_job, &job, band_count(fx));
 }
 
 organism_audio_fx_t *organism_audio_fx_create(int width, int height,
@@ -736,14 +859,19 @@ organism_audio_fx_t *organism_audio_fx_create(int width, int height,
     fx->spectrogram = alloc(AFX_HISTORY_COLS * AFX_HISTORY_ROWS);
     fx->spectrogram_3d = alloc(AFX_HISTORY_COLS * AFX_3D_ROWS);
     const int blocks = (width + AFX_BLOCK - 1) / AFX_BLOCK;
-    fx->line = alloc((size_t)width * sizeof(uint16_t));
-    fx->line2 = alloc((size_t)width * sizeof(uint16_t));
-    fx->blocks = alloc((size_t)blocks * sizeof(uint16_t));
+    bool scratch_ok = true;
+    for (int w = 0; w < ORGANISM_MAX_WORKERS; w++) {
+        fx->line[w] = alloc((size_t)width * sizeof(uint16_t));
+        fx->line2[w] = alloc((size_t)width * sizeof(uint16_t));
+        fx->blocks[w] = alloc((size_t)blocks * sizeof(uint16_t));
+        scratch_ok = scratch_ok && fx->line[w] != NULL &&
+                     fx->line2[w] != NULL && fx->blocks[w] != NULL;
+    }
     fx->osc_a = alloc((size_t)blocks * sizeof(int16_t));
     fx->osc_b = alloc((size_t)blocks * sizeof(int16_t));
     fx->points = alloc((size_t)AFX_3D_ROWS * AFX_HISTORY_COLS * sizeof(afx_point_t));
     if (fx->spectrogram == NULL || fx->spectrogram_3d == NULL ||
-        fx->line == NULL || fx->line2 == NULL || fx->blocks == NULL ||
+        !scratch_ok ||
         fx->osc_a == NULL || fx->osc_b == NULL || fx->points == NULL) {
         organism_audio_fx_destroy(fx);
         return NULL;
@@ -768,13 +896,23 @@ void organism_audio_fx_destroy(organism_audio_fx_t *fx)
     organism_free_fn free_fn = fx->free_fn;
     free_fn(fx->spectrogram);
     free_fn(fx->spectrogram_3d);
-    free_fn(fx->line);
-    free_fn(fx->line2);
-    free_fn(fx->blocks);
+    for (int w = 0; w < ORGANISM_MAX_WORKERS; w++) {
+        free_fn(fx->line[w]);
+        free_fn(fx->line2[w]);
+        free_fn(fx->blocks[w]);
+    }
     free_fn(fx->osc_a);
     free_fn(fx->osc_b);
     free_fn(fx->points);
     free_fn(fx);
+}
+
+void organism_audio_fx_set_parallel(organism_audio_fx_t *fx,
+                                    const organism_parallel_t *parallel)
+{
+    if (fx != NULL) {
+        fx->parallel = parallel != NULL ? *parallel : (organism_parallel_t){ 0 };
+    }
 }
 
 void organism_audio_fx_reset(organism_audio_fx_t *fx, organism_visual_t visual)

@@ -55,7 +55,8 @@ add_executable(test_organism_golden
 )
 target_include_directories(test_organism_golden PRIVATE "${ENGINE_DIR}")
 target_compile_options(test_organism_golden PRIVATE -O2 -ffp-contract=off)
-target_link_libraries(test_organism_golden PRIVATE m)
+find_package(Threads REQUIRED)
+target_link_libraries(test_organism_golden PRIVATE m Threads::Threads)
 
 add_executable(test_organism_raster
     test_organism_raster.c

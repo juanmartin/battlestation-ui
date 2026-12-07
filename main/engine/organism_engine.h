@@ -27,6 +27,35 @@ typedef enum {
 typedef void *(*organism_alloc_fn)(size_t size);
 typedef void (*organism_free_fn)(void *ptr);
 
+/*
+ * Optional second core. A renderer splits a frame into independent jobs
+ * (disjoint rows of dst; shared state read-only) and hands them to run(),
+ * which calls job(ctx, index, worker) once for every index in [0, count),
+ * possibly on two cores at once, and returns when all calls have finished.
+ * worker (0 or 1) selects per-worker scratch. The output does not depend
+ * on how jobs are distributed. A zeroed organism_parallel_t runs them in
+ * order on the calling task.
+ */
+#define ORGANISM_MAX_WORKERS 2
+typedef void (*organism_job_fn)(void *ctx, int index, int worker);
+typedef struct {
+    void (*run)(void *user, organism_job_fn job, void *ctx, int count);
+    void *user;
+} organism_parallel_t;
+
+static inline void organism_parallel_for(const organism_parallel_t *parallel,
+                                         organism_job_fn job, void *ctx,
+                                         int count)
+{
+    if (parallel != NULL && parallel->run != NULL && count > 1) {
+        parallel->run(parallel->user, job, ctx, count);
+        return;
+    }
+    for (int i = 0; i < count; i++) {
+        job(ctx, i, 0);
+    }
+}
+
 typedef struct {
     int width;
     int height;
@@ -36,6 +65,7 @@ typedef struct {
     organism_free_fn free;
     uint32_t seed;
     bool rotate_180; /* render the panel's physical orientation (180°) */
+    organism_parallel_t parallel; /* optional; zeroed = single task */
 } organism_engine_config_t;
 
 typedef struct {

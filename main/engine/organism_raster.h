@@ -87,3 +87,28 @@ static inline const uint16_t *organism_phys_row_const(const uint16_t *frame,
  */
 void organism_expand_blocks(uint16_t *line, const uint16_t *colors, int width,
                             bool rotate);
+
+/*
+ * The renderers draw lines with the all-octant Bresenham loop
+ *
+ *   dx = |x1 - x0|, dy = -|y1 - y0|, err = dx + dy
+ *   loop: plot; e2 = 2 * err; if (e2 >= dy) { err += dy; x += sx; }
+ *                             if (e2 <= dx) { err += dx; y += sy; }
+ *
+ * For a steep line (dx <= -dy) every iteration steps y, so the state after
+ * n iterations has a closed form. This returns it, so a line clipped to a
+ * band of rows can start at the band instead of walking to it.
+ */
+static inline void organism_line_advance_steep(int x0, int y0, int x1, int y1,
+                                               int n, int *x, int *y, int *err)
+{
+    const int dx = x1 > x0 ? x1 - x0 : x0 - x1;
+    const int d = y1 > y0 ? y1 - y0 : y0 - y1; /* -dy, > 0 when n > 0 */
+    const int sx = x0 < x1 ? 1 : -1;
+    const int sy = y0 < y1 ? 1 : -1;
+    /* x steps taken in the first n iterations */
+    const int m = d > 0 ? (int)((2LL * dx * n + d) / (2LL * d)) : 0;
+    *x = x0 + sx * m;
+    *y = y0 + sy * n;
+    *err = dx - d + n * dx - m * d;
+}

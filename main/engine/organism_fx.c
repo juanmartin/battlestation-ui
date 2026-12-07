@@ -12,6 +12,7 @@
 #define FX_FIELD_MAX 1023
 #define FX_BLOBS 10
 #define FX_TWO_PI 6.283185307179586476925286766559
+#define FX_JOB_ROWS 32 /* rows per parallel job, a multiple of FX_BLOCK_SIZE */
 
 typedef struct {
     uint8_t at;
@@ -46,8 +47,10 @@ struct organism_fx {
     int16_t bands[ORGANISM_AUDIO_BANDS];
     fx_blob_t blobs[FX_BLOBS];
     uint16_t palettes[ORGANISM_VISUAL_SPECTRA + 1][256];
-    uint16_t *line;   /* one physical row */
-    uint16_t *blocks; /* one color per 4-pixel block of a logical row */
+    organism_parallel_t parallel;
+    /* Scratch per worker (see organism_parallel_t). */
+    uint16_t *line[ORGANISM_MAX_WORKERS];   /* one physical row */
+    uint16_t *blocks[ORGANISM_MAX_WORKERS]; /* a color per 4-pixel block */
     int32_t *columns; /* aurora: per block column and layer terms */
 };
 
@@ -157,15 +160,57 @@ static int sample_field(const organism_fx_t *fx, const int16_t *field,
 
 /* Writes one block row (4 logical rows, fewer at the bottom edge) of
  * block colors as whole physical rows. */
-static void write_block_row(const organism_fx_t *fx, uint16_t *dst, int y)
+static void write_block_row(const organism_fx_t *fx, uint16_t *dst, int y,
+                            int worker)
 {
-    organism_expand_blocks(fx->line, fx->blocks, fx->width, fx->rotate_180);
+    organism_expand_blocks(fx->line[worker], fx->blocks[worker], fx->width,
+                           fx->rotate_180);
     const int rows = fx->height - y < FX_BLOCK_SIZE ? fx->height - y
                                                     : FX_BLOCK_SIZE;
     for (int r = 0; r < rows; r++) {
         memcpy(organism_phys_row(dst, fx->width, fx->height, fx->rotate_180,
                                  y + r),
-               fx->line, (size_t)fx->width * sizeof(uint16_t));
+               fx->line[worker], (size_t)fx->width * sizeof(uint16_t));
+    }
+}
+
+static int job_count(const organism_fx_t *fx)
+{
+    return (fx->height + FX_JOB_ROWS - 1) / FX_JOB_ROWS;
+}
+
+/* Logical rows of job index: [*y0, return value). */
+static int job_rows(const organism_fx_t *fx, int index, int *y0)
+{
+    *y0 = index * FX_JOB_ROWS;
+    return *y0 + FX_JOB_ROWS < fx->height ? *y0 + FX_JOB_ROWS : fx->height;
+}
+
+typedef struct {
+    const organism_fx_t *fx;
+    const int16_t *field;
+    const uint16_t *palette;
+    int bias;
+    int divisor;
+    uint16_t *dst;
+} fx_field_job_t;
+
+static void field_job(void *ctx, int index, int worker)
+{
+    const fx_field_job_t *job = ctx;
+    const organism_fx_t *fx = job->fx;
+    const int blocks = (fx->width + FX_BLOCK_SIZE - 1) / FX_BLOCK_SIZE;
+    uint16_t *block_colors = fx->blocks[worker];
+    int y0;
+    const int y1 = job_rows(fx, index, &y0);
+    for (int y = y0; y < y1; y += FX_BLOCK_SIZE) {
+        for (int bx = 0; bx < blocks; bx++) {
+            int value = sample_field(fx, job->field, bx * FX_BLOCK_SIZE, y) /
+                            job->divisor +
+                        job->bias;
+            block_colors[bx] = job->palette[clamp_int(value, 0, 255)];
+        }
+        write_block_row(fx, job->dst, y, worker);
     }
 }
 
@@ -173,16 +218,15 @@ static void render_field(const organism_fx_t *fx, const int16_t *field,
                          organism_visual_t visual, int bias, int divisor,
                          uint16_t *dst)
 {
-    const uint16_t *palette = fx->palettes[visual];
-    const int blocks = (fx->width + FX_BLOCK_SIZE - 1) / FX_BLOCK_SIZE;
-    for (int y = 0; y < fx->height; y += FX_BLOCK_SIZE) {
-        for (int bx = 0; bx < blocks; bx++) {
-            int value = sample_field(fx, field, bx * FX_BLOCK_SIZE, y) / divisor +
-                        bias;
-            fx->blocks[bx] = palette[clamp_int(value, 0, 255)];
-        }
-        write_block_row(fx, dst, y);
-    }
+    fx_field_job_t job = {
+        .fx = fx,
+        .field = field,
+        .palette = fx->palettes[visual],
+        .bias = bias,
+        .divisor = divisor,
+        .dst = dst,
+    };
+    organism_parallel_for(&fx->parallel, field_job, &job, job_count(fx));
 }
 
 static void add_light(organism_fx_t *fx, int16_t *field, int cx, int cy,
@@ -351,6 +395,47 @@ static void render_ripple(organism_fx_t *fx, const organism_touch_t *touch,
     render_field(fx, fx->a, ORGANISM_VISUAL_RIPPLE, 128, 16, dst);
 }
 
+typedef struct {
+    const organism_fx_t *fx;
+    const uint8_t (*colors)[3];
+    uint16_t *dst;
+} fx_aurora_job_t;
+
+static void aurora_job(void *ctx, int index, int worker)
+{
+    const fx_aurora_job_t *job = ctx;
+    const organism_fx_t *fx = job->fx;
+    const uint8_t (*colors)[3] = job->colors;
+    const int blocks = (fx->width + FX_BLOCK_SIZE - 1) / FX_BLOCK_SIZE;
+    const int32_t *center_of = fx->columns;
+    const int32_t *rays_of = fx->columns + 3 * blocks;
+    uint16_t *block_colors = fx->blocks[worker];
+    int y0;
+    const int y1 = job_rows(fx, index, &y0);
+    for (int py = y0; py < y1; py += FX_BLOCK_SIZE) {
+        int ny = py * 256 / fx->height;
+        for (int bx = 0; bx < blocks; bx++) {
+            int r = 1;
+            int g = 2 + ny / 64;
+            int b = 8 + ny / 32;
+            for (int layer = 0; layer < 3; layer++) {
+                int distance = abs(ny - center_of[layer * blocks + bx]);
+                int intensity = 235 - distance * 4;
+                if (intensity <= 0) {
+                    continue;
+                }
+                intensity = intensity * rays_of[layer * blocks + bx] / 225;
+                r += colors[layer][0] * intensity / 255;
+                g += colors[layer][1] * intensity / 255;
+                b += colors[layer][2] * intensity / 255;
+            }
+            block_colors[bx] = rgb565(clamp_int(r, 0, 255), clamp_int(g, 0, 255),
+                                      clamp_int(b, 0, 255));
+        }
+        write_block_row(fx, job->dst, py, worker);
+    }
+}
+
 static void render_aurora(organism_fx_t *fx, const organism_touch_t *touch,
                           uint16_t *dst)
 {
@@ -389,28 +474,8 @@ static void render_aurora(organism_fx_t *fx, const organism_touch_t *touch,
         }
     }
 
-    for (int py = 0; py < fx->height; py += FX_BLOCK_SIZE) {
-        int ny = py * 256 / fx->height;
-        for (int bx = 0; bx < blocks; bx++) {
-            int r = 1;
-            int g = 2 + ny / 64;
-            int b = 8 + ny / 32;
-            for (int layer = 0; layer < 3; layer++) {
-                int distance = abs(ny - center_of[layer * blocks + bx]);
-                int intensity = 235 - distance * 4;
-                if (intensity <= 0) {
-                    continue;
-                }
-                intensity = intensity * rays_of[layer * blocks + bx] / 225;
-                r += colors[layer][0] * intensity / 255;
-                g += colors[layer][1] * intensity / 255;
-                b += colors[layer][2] * intensity / 255;
-            }
-            fx->blocks[bx] = rgb565(clamp_int(r, 0, 255), clamp_int(g, 0, 255),
-                                    clamp_int(b, 0, 255));
-        }
-        write_block_row(fx, dst, py);
-    }
+    fx_aurora_job_t job = { .fx = fx, .colors = colors, .dst = dst };
+    organism_parallel_for(&fx->parallel, aurora_job, &job, job_count(fx));
 }
 
 static void update_blob(organism_fx_t *fx, fx_blob_t *blob,
@@ -528,11 +593,15 @@ organism_fx_t *organism_fx_create(int width, int height, bool rotate_180,
     fx->b = alloc(bytes);
     fx->c = alloc(bytes);
     const int blocks = (width + FX_BLOCK_SIZE - 1) / FX_BLOCK_SIZE;
-    fx->line = alloc((size_t)width * sizeof(uint16_t));
-    fx->blocks = alloc((size_t)blocks * sizeof(uint16_t));
+    bool scratch_ok = true;
+    for (int w = 0; w < ORGANISM_MAX_WORKERS; w++) {
+        fx->line[w] = alloc((size_t)width * sizeof(uint16_t));
+        fx->blocks[w] = alloc((size_t)blocks * sizeof(uint16_t));
+        scratch_ok = scratch_ok && fx->line[w] != NULL && fx->blocks[w] != NULL;
+    }
     fx->columns = alloc((size_t)blocks * 6u * sizeof(int32_t));
-    if (fx->a == NULL || fx->b == NULL || fx->c == NULL || fx->line == NULL ||
-        fx->blocks == NULL || fx->columns == NULL) {
+    if (fx->a == NULL || fx->b == NULL || fx->c == NULL || !scratch_ok ||
+        fx->columns == NULL) {
         organism_fx_destroy(fx);
         return NULL;
     }
@@ -554,10 +623,20 @@ void organism_fx_destroy(organism_fx_t *fx)
     free_fn(fx->a);
     free_fn(fx->b);
     free_fn(fx->c);
-    free_fn(fx->line);
-    free_fn(fx->blocks);
+    for (int w = 0; w < ORGANISM_MAX_WORKERS; w++) {
+        free_fn(fx->line[w]);
+        free_fn(fx->blocks[w]);
+    }
     free_fn(fx->columns);
     free_fn(fx);
+}
+
+void organism_fx_set_parallel(organism_fx_t *fx,
+                              const organism_parallel_t *parallel)
+{
+    if (fx != NULL) {
+        fx->parallel = parallel != NULL ? *parallel : (organism_parallel_t){ 0 };
+    }
 }
 
 void organism_fx_reset(organism_fx_t *fx, organism_visual_t visual)

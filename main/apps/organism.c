@@ -40,6 +40,13 @@ static const char *TAG = "organism";
 #define ORGANISM_INPUT_PERIOD_MS 16
 #define ORGANISM_LOG_INTERVAL_US 5000000
 #define ORGANISM_TASK_STOP_TIMEOUT_MS 2000
+/* Second core for the row passes. Priority 1: below esp_hosted/SDIO,
+ * Wi-Fi, Home Assistant and every other app task on core 0, so it only
+ * soaks up idle time there. The engine task never waits on it for work
+ * it has not started (see helper_run). */
+#define ORGANISM_HELPER_CORE 0
+#define ORGANISM_HELPER_PRIORITY 1
+#define ORGANISM_HELPER_STACK 4096
 
 #define ORGANISM_BUFFER_BYTES \
     ((size_t)ORGANISM_WIDTH * (size_t)ORGANISM_HEIGHT * sizeof(uint16_t))
@@ -131,6 +138,27 @@ static TaskHandle_t s_task;
 static SemaphoreHandle_t s_task_exit;
 static audio_capture_reader_t s_capture;
 static organism_task_ctx_t s_task_ctx;
+
+/* One job at a time, published by the engine task under lock. */
+typedef struct {
+    portMUX_TYPE lock;
+    TaskHandle_t task;
+    SemaphoreHandle_t done;   /* the helper finished a job's last item */
+    SemaphoreHandle_t exited; /* the helper task is leaving */
+    volatile bool stop;
+    volatile bool enabled;    /* bench toggle; true in normal builds */
+    uint32_t generation;
+    organism_job_fn job;
+    void *ctx;
+    int count;
+    int next;
+    int finished;
+} organism_helper_t;
+
+static organism_helper_t s_helper = {
+    .lock = portMUX_INITIALIZER_UNLOCKED,
+    .enabled = true,
+};
 
 static portMUX_TYPE s_touch_lock = portMUX_INITIALIZER_UNLOCKED;
 static organism_touch_state_t s_touch;
@@ -266,6 +294,11 @@ void organism_bench_set_synthetic(bool audio, bool touch)
 {
     s_bench_audio = audio;
     s_bench_touch = touch;
+}
+
+void organism_bench_set_parallel(bool enabled)
+{
+    s_helper.enabled = enabled;
 }
 #endif
 
@@ -988,8 +1021,140 @@ static void engine_task(void *arg)
     vTaskDelete(NULL);
 }
 
+/* Claim the next item of job generation `generation`, if any is left. */
+static bool helper_claim(uint32_t generation, int *index)
+{
+    bool claimed = false;
+    portENTER_CRITICAL(&s_helper.lock);
+    if (s_helper.generation == generation && s_helper.job != NULL &&
+        s_helper.next < s_helper.count) {
+        *index = s_helper.next++;
+        claimed = true;
+    }
+    portEXIT_CRITICAL(&s_helper.lock);
+    return claimed;
+}
+
+/* Count one finished item; true for whoever finished the job's last one. */
+static bool helper_finish(void)
+{
+    portENTER_CRITICAL(&s_helper.lock);
+    const bool last = ++s_helper.finished == s_helper.count;
+    portEXIT_CRITICAL(&s_helper.lock);
+    return last;
+}
+
+static void helper_task(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        if (s_helper.stop) {
+            break;
+        }
+        portENTER_CRITICAL(&s_helper.lock);
+        const uint32_t generation = s_helper.generation;
+        const organism_job_fn job = s_helper.job;
+        void *ctx = s_helper.ctx;
+        portEXIT_CRITICAL(&s_helper.lock);
+        /* A late wake-up finds the job fully claimed (or a newer
+         * generation) and goes back to sleep. */
+        int index;
+        while (job != NULL && helper_claim(generation, &index)) {
+            job(ctx, index, 1);
+            if (helper_finish()) {
+                xSemaphoreGive(s_helper.done);
+            }
+        }
+    }
+    xSemaphoreGive(s_helper.exited);
+    vTaskDelete(NULL);
+}
+
+/*
+ * organism_parallel_t runner. The engine task claims items too, so if core
+ * 0 is busy it simply does the whole job itself; it only blocks for items
+ * the helper has already started.
+ */
+static void helper_run(void *user, organism_job_fn job, void *ctx, int count)
+{
+    (void)user;
+    if (!s_helper.enabled || s_helper.task == NULL || count < 2) {
+        for (int i = 0; i < count; i++) {
+            job(ctx, i, 0);
+        }
+        return;
+    }
+    portENTER_CRITICAL(&s_helper.lock);
+    const uint32_t generation = ++s_helper.generation;
+    s_helper.job = job;
+    s_helper.ctx = ctx;
+    s_helper.count = count;
+    s_helper.next = 0;
+    s_helper.finished = 0;
+    portEXIT_CRITICAL(&s_helper.lock);
+    xTaskNotifyGive(s_helper.task);
+
+    bool finished_last = false;
+    int index;
+    while (helper_claim(generation, &index)) {
+        job(ctx, index, 0);
+        finished_last = helper_finish();
+    }
+    if (!finished_last) {
+        xSemaphoreTake(s_helper.done, portMAX_DELAY);
+    }
+    portENTER_CRITICAL(&s_helper.lock);
+    s_helper.job = NULL;
+    portEXIT_CRITICAL(&s_helper.lock);
+}
+
+static void start_helper(void)
+{
+    s_helper.stop = false;
+    s_helper.job = NULL;
+    s_helper.done = xSemaphoreCreateBinary();
+    s_helper.exited = xSemaphoreCreateBinary();
+    if (s_helper.done == NULL || s_helper.exited == NULL ||
+        xTaskCreatePinnedToCore(helper_task, "organism_hlp",
+                                ORGANISM_HELPER_STACK, NULL,
+                                ORGANISM_HELPER_PRIORITY, &s_helper.task,
+                                ORGANISM_HELPER_CORE) != pdPASS) {
+        s_helper.task = NULL;
+        ESP_LOGW(TAG, "helper task unavailable; rendering on one core");
+    }
+}
+
+/* Only called with the engine task stopped (or never started), so the
+ * helper is idle; join it before anything it could touch is freed. */
+static void stop_helper(void)
+{
+    if (s_helper.task != NULL) {
+        s_helper.stop = true;
+        xTaskNotifyGive(s_helper.task);
+        const bool exited =
+            xSemaphoreTake(s_helper.exited,
+                           pdMS_TO_TICKS(ORGANISM_TASK_STOP_TIMEOUT_MS)) == pdTRUE;
+        s_helper.task = NULL;
+        if (!exited) {
+            ESP_LOGE(TAG, "helper task did not stop within %d ms; aborting",
+                     ORGANISM_TASK_STOP_TIMEOUT_MS);
+            abort();
+        }
+    }
+    if (s_helper.done != NULL) {
+        vSemaphoreDelete(s_helper.done);
+        s_helper.done = NULL;
+    }
+    if (s_helper.exited != NULL) {
+        vSemaphoreDelete(s_helper.exited);
+        s_helper.exited = NULL;
+    }
+}
+
 static void free_canvas(void)
 {
+    stop_helper();
     if (s_capture != NULL) {
         audio_service_capture_close(s_capture);
         s_capture = NULL;
@@ -1083,7 +1248,9 @@ static esp_err_t organism_mount_common(lv_obj_t *parent, bool screensaver)
         .free = organism_free,
         .seed = (uint32_t)esp_timer_get_time(),
         .rotate_180 = ORGANISM_ROTATE_180,
+        .parallel = { helper_run, NULL },
     };
+    start_helper();
     s_engine = organism_engine_create(&cfg);
     if (s_engine == NULL) {
         return mount_failed(parent, "Organism engine could not start",

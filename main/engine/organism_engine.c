@@ -22,7 +22,7 @@
 /* Logical rows per band in the DRIFT pass: the faded rows of one band
  * (2 x 64 KB with the source on the panel) stay cached while the particles
  * that land in them are drawn. */
-#define ORGANISM_BAND_ROWS 32
+#define ORGANISM_BAND_ROWS 16 /* two workers x (dst + src) bands stay in the 256 KB L2 */
 #define ORGANISM_DRAW_TAIL 0x8000u /* bin entry flag: the particle's tail */
 
 /*
@@ -77,6 +77,7 @@ struct organism_engine {
     organism_field_vec_t *field;
     organism_audio_fx_t *audio_fx;
     organism_fx_t *fx;
+    organism_parallel_t parallel;
     organism_visual_t visual;
     organism_params_t params;
     bool clear_history;
@@ -582,6 +583,9 @@ organism_engine_t *organism_engine_create(const organism_engine_config_t *cfg)
         cfg->free(engine);
         return NULL;
     }
+    engine->parallel = cfg->parallel;
+    organism_fx_set_parallel(engine->fx, &engine->parallel);
+    organism_audio_fx_set_parallel(engine->audio_fx, &engine->parallel);
     engine->visual = ORGANISM_VISUAL_DRIFT;
     engine->params.gain = 100;
     engine->params.speed = 100;
@@ -752,6 +756,64 @@ void organism_engine_set_touch(organism_engine_t *engine, const organism_touch_t
         engine->burst_x = x;
         engine->burst_y = y;
         engine->burst_age = 1;
+    }
+}
+
+typedef struct {
+    organism_engine_t *engine;
+    uint16_t *dst;
+    const uint16_t *src;
+    bool touch_active;
+    int touch_x;
+    int touch_y;
+    bool dense;
+} organism_drift_job_t;
+
+/* One band: fade copy, then the glow and the band's binned draws in particle
+ * order while the band is cache resident. Bands write disjoint rows. */
+static void drift_band_job(void *ctx, int b, int worker)
+{
+    (void)worker;
+    const organism_drift_job_t *job = ctx;
+    organism_engine_t *engine = job->engine;
+    uint16_t *dst = job->dst;
+    const uint16_t *start = engine->bin_start;
+    const size_t row_pixels = (size_t)engine->width;
+    const int row_begin = b * ORGANISM_BAND_ROWS;
+    const int row_end = row_begin + ORGANISM_BAND_ROWS < engine->height
+                            ? row_begin + ORGANISM_BAND_ROWS
+                            : engine->height;
+    /* The band's logical rows are one contiguous physical range. */
+    const int phys_first = engine->rotate_180 ? engine->height - row_end
+                                              : row_begin;
+    const size_t offset = (size_t)phys_first * row_pixels;
+    const size_t count = (size_t)(row_end - row_begin) * row_pixels;
+    /* Bench: fade time of worker 0 (the whole frame on one core). */
+    ORGANISM_PROF_BEGIN(prof_fade);
+    if (job->src != NULL) {
+        fade_copy(job->src + offset, dst + offset, count);
+    } else {
+        memset(dst + offset, 0, count * sizeof(uint16_t));
+    }
+    if (worker == 0) {
+        ORGANISM_PROF_END(prof_fade, ORGANISM_PROF_TRAIL);
+    }
+
+    if (job->touch_active) {
+        draw_touch_glow(engine, dst, job->touch_x, job->touch_y, row_begin,
+                        row_end);
+    }
+    const uint16_t first_entry = b == 0 ? 0 : start[b - 1];
+    for (uint16_t e = first_entry; e < start[b]; e++) {
+        const uint16_t entry = engine->bin_entries[e];
+        const organism_draw_t *d =
+            &engine->draws[entry & (uint16_t)~ORGANISM_DRAW_TAIL];
+        if ((entry & ORGANISM_DRAW_TAIL) != 0u) {
+            plot_band(engine, dst, d->tail_x, d->tail_y, d->halo, row_begin,
+                      row_end);
+        } else {
+            draw_particle(engine, dst, d, job->dense, row_begin, row_end);
+        }
     }
 }
 
@@ -1014,41 +1076,16 @@ static void render_frame(organism_engine_t *engine, uint16_t *dst, const uint16_
     }
     /* start[b] now ends band b; band b begins where band b - 1 ended. */
 
-    const size_t row_pixels = (size_t)engine->width;
-    for (int b = 0; b < bands; b++) {
-        const int row_begin = b * ORGANISM_BAND_ROWS;
-        const int row_end = row_begin + ORGANISM_BAND_ROWS < engine->height
-                                ? row_begin + ORGANISM_BAND_ROWS
-                                : engine->height;
-        ORGANISM_PROF_BEGIN(prof_fade);
-        /* The band's logical rows are one contiguous physical range. */
-        const int phys_first = engine->rotate_180 ? engine->height - row_end
-                                                  : row_begin;
-        const size_t offset = (size_t)phys_first * row_pixels;
-        const size_t count = (size_t)(row_end - row_begin) * row_pixels;
-        if (src != NULL) {
-            fade_copy(src + offset, dst + offset, count);
-        } else {
-            memset(dst + offset, 0, count * sizeof(uint16_t));
-        }
-        ORGANISM_PROF_END(prof_fade, ORGANISM_PROF_TRAIL);
-
-        if (touch_active) {
-            draw_touch_glow(engine, dst, touch_x, touch_y, row_begin, row_end);
-        }
-        const uint16_t first_entry = b == 0 ? 0 : start[b - 1];
-        for (uint16_t e = first_entry; e < start[b]; e++) {
-            const uint16_t entry = engine->bin_entries[e];
-            const organism_draw_t *d =
-                &engine->draws[entry & (uint16_t)~ORGANISM_DRAW_TAIL];
-            if ((entry & ORGANISM_DRAW_TAIL) != 0u) {
-                plot_band(engine, dst, d->tail_x, d->tail_y, d->halo, row_begin,
-                          row_end);
-            } else {
-                draw_particle(engine, dst, d, dense, row_begin, row_end);
-            }
-        }
-    }
+    organism_drift_job_t job = {
+        .engine = engine,
+        .dst = dst,
+        .src = src,
+        .touch_active = touch_active,
+        .touch_x = touch_x,
+        .touch_y = touch_y,
+        .dense = dense,
+    };
+    organism_parallel_for(&engine->parallel, drift_band_job, &job, bands);
 
     if (burst_active) {
         draw_burst(engine, dst);

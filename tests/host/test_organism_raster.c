@@ -124,6 +124,50 @@ static void test_runs(void)
     }
 }
 
+/* organism_line_advance_steep() against walking the loop, for every steep
+ * line in a 41 x 41 neighbourhood and every step count. */
+static void test_line_advance(void)
+{
+    int bad = 0;
+    for (int x1 = -20; x1 <= 20; x1++) {
+        for (int y1 = -20; y1 <= 20; y1++) {
+            const int dx = abs(x1);
+            const int dy = -abs(y1);
+            if (dx > -dy) {
+                continue;
+            }
+            const int sx = 0 < x1 ? 1 : -1;
+            const int sy = 0 < y1 ? 1 : -1;
+            int x = 7;
+            int y = -3;
+            int err = dx + dy;
+            for (int n = 0;; n++) {
+                int ax;
+                int ay;
+                int aerr;
+                organism_line_advance_steep(7, -3, 7 + x1, -3 + y1, n, &ax, &ay,
+                                            &aerr);
+                bad += ax != x || ay != y || aerr != err;
+                if (x == 7 + x1 && y == -3 + y1) {
+                    break;
+                }
+                const int e2 = 2 * err;
+                if (e2 >= dy) {
+                    err += dy;
+                    x += sx;
+                }
+                if (e2 <= dx) {
+                    err += dx;
+                    y += sy;
+                } else {
+                    bad++; /* a steep line must step y every iteration */
+                }
+            }
+        }
+    }
+    CHECK(bad == 0);
+}
+
 static void test_expand_blocks(void)
 {
     uint16_t colors[64];
@@ -149,6 +193,7 @@ int main(void)
     test_scale_exhaustive();
     test_mix_no_carry();
     test_runs();
+    test_line_advance();
     test_expand_blocks();
     return test_report("test_organism_raster");
 }

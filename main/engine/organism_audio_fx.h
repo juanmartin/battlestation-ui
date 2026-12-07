@@ -10,6 +10,9 @@ organism_audio_fx_t *organism_audio_fx_create(int width, int height,
                                               organism_alloc_fn alloc,
                                               organism_free_fn free);
 void organism_audio_fx_destroy(organism_audio_fx_t *fx);
+/* Copied; NULL or a zeroed runner renders on the calling task only. */
+void organism_audio_fx_set_parallel(organism_audio_fx_t *fx,
+                                    const organism_parallel_t *parallel);
 void organism_audio_fx_reset(organism_audio_fx_t *fx, organism_visual_t visual);
 void organism_audio_fx_render(organism_audio_fx_t *fx,
                               const organism_audio_t *audio,

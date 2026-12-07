@@ -19,6 +19,8 @@
 #include "organism_engine.h"
 
 #include <math.h>
+#include <pthread.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -170,7 +172,60 @@ static void draw_overlay(const golden_config_t *cfg, uint16_t *buf, int frame)
     }
 }
 
+/* Jobs in reverse order, alternating the worker: any dependency between
+ * jobs or on the order of the calls changes the frame. */
+static void run_reversed(void *user, organism_job_fn job, void *ctx, int count)
+{
+    (void)user;
+    for (int i = count - 1; i >= 0; i--) {
+        job(ctx, i, i & 1);
+    }
+}
+
+typedef struct {
+    organism_job_fn job;
+    void *ctx;
+    int count;
+    atomic_int next;
+} threaded_run_t;
+
+static void *threaded_worker(void *arg)
+{
+    threaded_run_t *run = arg;
+    int i;
+    while ((i = atomic_fetch_add(&run->next, 1)) < run->count) {
+        run->job(run->ctx, i, 1);
+    }
+    return NULL;
+}
+
+/* Two threads claiming jobs, like the firmware's second core. */
+static void run_threaded(void *user, organism_job_fn job, void *ctx, int count)
+{
+    (void)user;
+    threaded_run_t run = { .job = job, .ctx = ctx, .count = count };
+    atomic_init(&run.next, 0);
+    pthread_t helper;
+    const bool started = pthread_create(&helper, NULL, threaded_worker, &run) == 0;
+    int i;
+    while ((i = atomic_fetch_add(&run.next, 1)) < count) {
+        job(ctx, i, 0);
+    }
+    if (started) {
+        pthread_join(helper, NULL);
+    }
+}
+
+static const organism_parallel_t k_runners[] = {
+    { NULL, NULL },
+    { run_reversed, NULL },
+    { run_threaded, NULL },
+};
+static const char *const k_runner_names[] = { "serial", "reversed", "threaded" };
+#define GOLDEN_RUNNERS 3
+
 static bool render_scene(const golden_config_t *cfg, int scene,
+                         const organism_parallel_t *parallel,
                          uint64_t hashes[GOLDEN_FRAMES])
 {
     const size_t pixels = (size_t)cfg->width * (size_t)cfg->height;
@@ -185,6 +240,7 @@ static bool render_scene(const golden_config_t *cfg, int scene,
         .free = host_free,
         .seed = 0xC0FFEE00u + (uint32_t)scene,
         .rotate_180 = cfg->rotate_180,
+        .parallel = *parallel,
     };
     organism_engine_t *engine = organism_engine_create(&ecfg);
     if (engine == NULL || buf[0] == NULL || buf[1] == NULL) {
@@ -236,7 +292,7 @@ static int generate(void)
         printf("    { /* %s */\n", k_configs[c].name);
         for (int s = 0; s < GOLDEN_SCENES; s++) {
             uint64_t hashes[GOLDEN_FRAMES];
-            if (!render_scene(&k_configs[c], s, hashes)) {
+            if (!render_scene(&k_configs[c], s, &k_runners[0], hashes)) {
                 fprintf(stderr, "render failed\n");
                 return 1;
             }
@@ -261,26 +317,29 @@ int main(int argc, char **argv)
     if (argc > 1 && strcmp(argv[1], "--generate") == 0) {
         return generate();
     }
-    for (int c = 0; c < GOLDEN_CONFIGS; c++) {
-        for (int s = 0; s < GOLDEN_SCENES; s++) {
-            uint64_t hashes[GOLDEN_FRAMES];
-            bool ok = render_scene(&k_configs[c], s, hashes);
-            CHECK(ok);
-            if (!ok) {
-                continue;
-            }
-            int first_bad = -1;
-            for (int f = 0; f < GOLDEN_FRAMES; f++) {
-                if (hashes[f] != k_golden[c][s][f]) {
-                    first_bad = f;
-                    break;
+    for (int r = 0; r < GOLDEN_RUNNERS; r++) {
+        for (int c = 0; c < GOLDEN_CONFIGS; c++) {
+            for (int s = 0; s < GOLDEN_SCENES; s++) {
+                uint64_t hashes[GOLDEN_FRAMES];
+                bool ok = render_scene(&k_configs[c], s, &k_runners[r], hashes);
+                CHECK(ok);
+                if (!ok) {
+                    continue;
                 }
+                int first_bad = -1;
+                for (int f = 0; f < GOLDEN_FRAMES; f++) {
+                    if (hashes[f] != k_golden[c][s][f]) {
+                        first_bad = f;
+                        break;
+                    }
+                }
+                if (first_bad >= 0) {
+                    fprintf(stderr,
+                            "golden mismatch: runner=%s config=%s scene=%d first frame=%d\n",
+                            k_runner_names[r], k_configs[c].name, s, first_bad);
+                }
+                CHECK(first_bad < 0);
             }
-            if (first_bad >= 0) {
-                fprintf(stderr, "golden mismatch: config=%s scene=%d first frame=%d\n",
-                        k_configs[c].name, s, first_bad);
-            }
-            CHECK(first_bad < 0);
         }
     }
     return test_report("test_organism_golden");
