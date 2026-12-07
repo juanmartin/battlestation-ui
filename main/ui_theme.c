@@ -896,6 +896,23 @@ lv_obj_t *ui3_dot(lv_obj_t *parent, int x, int y, int size, uint32_t hex)
     return obj;
 }
 
+static void ui3_ext_draw_cb(lv_event_t *e)
+{
+    lv_event_set_ext_draw_size(e,
+                               (int32_t)(intptr_t)lv_event_get_user_data(e));
+}
+
+void ui3_overflow(lv_obj_t *obj, int extent)
+{
+    if (obj == NULL) {
+        return;
+    }
+    lv_obj_add_flag(obj, LV_OBJ_FLAG_OVERFLOW_VISIBLE);
+    lv_obj_add_event_cb(obj, ui3_ext_draw_cb, LV_EVENT_REFR_EXT_DRAW_SIZE,
+                        (void *)(intptr_t)extent);
+    lv_obj_refresh_ext_draw_size(obj);
+}
+
 lv_obj_t *ui3_chip(lv_obj_t *parent, lv_event_cb_t cb, void *user_data)
 {
     ui_theme_v3_init();

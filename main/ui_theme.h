@@ -116,6 +116,13 @@ lv_obj_t *ui3_dot(lv_obj_t *parent, int x, int y, int size, uint32_t hex);
 #define UI3_CHIP_H 52
 lv_obj_t *ui3_chip(lv_obj_t *parent, lv_event_cb_t cb, void *user_data);
 
+/* Let children draw up to `extent` px outside obj (selection rings,
+ * outlines). LVGL clips children to the parent's coords plus the parent's
+ * own ext draw size, so OVERFLOW_VISIBLE alone does nothing for a plain
+ * container; this sets both. */
+#define UI3_RING_EXTENT 6
+void ui3_overflow(lv_obj_t *obj, int extent);
+
 /* Change-only setters: each compares with the current value first, so a
  * repeated call never invalidates or allocates. */
 void ui3_show(lv_obj_t *obj, bool visible);

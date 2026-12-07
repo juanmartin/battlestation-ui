@@ -66,6 +66,7 @@ typedef struct {
     bool script_ok;
     bool script_running;
     bool bulb_active;
+    bool local_fx; /* a firmware FX runs (stoppable without HA) */
     uint8_t pct;
     uint8_t tab;
     uint8_t fx_row;
@@ -226,9 +227,9 @@ static void wrap_label(lv_obj_t *label, int width)
 static lv_obj_t *section(lv_obj_t *parent, int x, int y, int w, int h)
 {
     lv_obj_t *obj = ui3_plain(parent, x, y, w, h);
-    /* Selection rings and knobs may reach a few px outside the box; the
+    /* Selection rings and outlines reach up to 6 px outside the box; the
      * panel padding has room for them. */
-    lv_obj_add_flag(obj, LV_OBJ_FLAG_OVERFLOW_VISIBLE);
+    ui3_overflow(obj, UI3_RING_EXTENT);
     return obj;
 }
 
@@ -354,12 +355,22 @@ static int room_kmax(const light_ui_t *light)
     return light->max_color_temp_k > kmin ? light->max_color_temp_k : 6500;
 }
 
-/* Initial tab: Color for a saturated color, else White when supported. */
+/* A colour that may be a white. ha_client does not expose HA's color_mode,
+ * and HA's rgb_color for a very warm white (2000-2200 K) is as saturated as
+ * a real orange, so saturation alone cannot tell them apart: anything in the
+ * warm-white hue band counts as white, as does anything unsaturated. */
+static bool looks_white(int hue, int sat)
+{
+    return sat < 80 || (hue >= 15 && hue <= 45);
+}
+
+/* Initial tab: White whenever Kelvin is supported, unless the colour is
+ * clearly not a white; Color for RGB-only lights. */
 static uint8_t pick_tab(const light_ui_t *light)
 {
     const bool rgb_ok = light_supports_rgb(light);
     const bool temp_ok = light_supports_temp(light);
-    if (rgb_ok && (light->sat >= 80 || !temp_ok)) {
+    if (rgb_ok && (!temp_ok || !looks_white(light->hue, light->sat))) {
         return TAB_COLOR;
     }
     return temp_ok ? TAB_WHITE : TAB_NONE;
@@ -769,7 +780,7 @@ static void light_panel_build(lv_obj_t *root, int index)
     lv_obj_set_style_pad_hor(s_room.k_slider, KNOB_INSET, LV_PART_MAIN);
 
     lv_obj_t *presets = ui3_plain(s_room.white_sec, 0, 200 - 72, LP_W, 60);
-    lv_obj_add_flag(presets, LV_OBJ_FLAG_OVERFLOW_VISIBLE);
+    ui3_overflow(presets, UI3_RING_EXTENT);
     lv_obj_set_flex_flow(presets, LV_FLEX_FLOW_ROW);
     lv_obj_set_style_pad_column(presets, 10, 0);
     for (int i = 0; i < PRESET_COUNT; i++) {
@@ -1060,6 +1071,7 @@ static void view_build(const light_ui_t *light, room_view_t *v)
     v->script_running = light->script_running;
     v->script_mode = (uint8_t)light->script_mode;
     v->bulb_active = light_bulb_effect_active(light);
+    v->local_fx = light->local_fx != LOCAL_FX_NONE;
     if (light->on) {
         v->pct = (uint8_t)clampi((light->brightness * 100 + 127) / 255, 1, 100);
     }
@@ -1104,9 +1116,12 @@ static void render_header(const room_view_t *v, const room_view_t *old,
     }
     label_set_if_changed(s_room.sub, text);
 
-    if (first || old->online != v->online) {
-        ui3_set_opa(s_room.power, v->online ? LV_OPA_COVER : LV_OPA_50);
-        ui3_set_clickable(s_room.power, v->online);
+    if (first || old->online != v->online || old->local_fx != v->local_fx) {
+        /* Offline, the pill still turns the room off while a firmware FX
+         * runs: stopping it needs no HA (the blocker covers the body). */
+        const bool power_ok = v->online || v->local_fx;
+        ui3_set_opa(s_room.power, power_ok ? LV_OPA_COVER : LV_OPA_50);
+        ui3_set_clickable(s_room.power, power_ok);
         ui3_show(s_room.blocker, !v->online);
     }
 
@@ -1376,8 +1391,10 @@ void room_render(int index)
     const uint32_t now = lv_tick_get();
     if (s_room.view_valid && light->local_fx != LOCAL_FX_NONE &&
         (uint32_t)(now - s_room.last_render_ms) < FX_RENDER_MIN_MS) {
+        /* The engine moves rgb and the hue derived from it together. */
         room_view_t same = v;
         same.rgb = s_room.view.rgb;
+        same.hue = s_room.view.hue;
         if (memcmp(&same, &s_room.view, sizeof(same)) == 0) {
             return; /* colour-only change during FX: wait for the next send */
         }

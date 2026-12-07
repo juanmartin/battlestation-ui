@@ -612,10 +612,17 @@ static void tile_style_online(tile_ui_t *t, bool online)
                      online ? UI3_BORDER : ui3_mix(UI3_BORDER, UI3_BG, 50));
     const lv_opa_t opa = online ? LV_OPA_COVER : LV_OPA_50;
     ui3_set_opa(t->header, opa);
-    ui3_set_opa(t->power, opa);
     ui3_set_opa(t->percent, opa);
     ui3_set_clickable(t->slider, online);
-    ui3_set_clickable(t->power, online);
+}
+
+/* Offline, power still turns the room off while a firmware FX runs:
+ * stopping it needs no HA. */
+static void tile_style_power(tile_ui_t *t, bool online, uint8_t fx)
+{
+    const bool power_ok = online || fx == FXV_CYCLE || fx == FXV_MIC;
+    ui3_set_opa(t->power, power_ok ? LV_OPA_COVER : LV_OPA_50);
+    ui3_set_clickable(t->power, power_ok);
 }
 
 static void scenes_ring_sync(void);
@@ -658,6 +665,9 @@ void home_tile_render(int index)
 
     if (first || old.online != v.online) {
         tile_style_online(t, v.online);
+    }
+    if (first || old.online != v.online || old.fx != v.fx) {
+        tile_style_power(t, v.online, v.fx);
     }
 
     /* Fill: 30 % light color over the surface; offline 10 %, then pre-mixed

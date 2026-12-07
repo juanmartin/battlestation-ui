@@ -696,14 +696,32 @@ static bool parse_name(const cJSON *attributes, char *out, size_t out_size)
     return true;
 }
 
+/* The running effect from a full attributes object. A missing or null
+ * "effect" (HA reports null once an effect ends) and the "none" / "off"
+ * values some integrations use all mean no effect: out becomes "" and the
+ * caller clears the stored effect. */
 static bool parse_effect(const cJSON *attributes, char *out, size_t out_size)
 {
     if (!cJSON_IsObject(attributes) || out == NULL || out_size == 0) {
         return false;
     }
+    out[0] = '\0';
     const cJSON *effect = cJSON_GetObjectItemCaseSensitive(attributes, "effect");
-    if (!cJSON_IsString(effect)) {
-        return false;
+    if (!cJSON_IsString(effect) || effect->valuestring == NULL) {
+        return true;
+    }
+    static const char *const k_no_effect[] = {"none", "off"};
+    for (size_t k = 0; k < sizeof(k_no_effect) / sizeof(k_no_effect[0]); k++) {
+        /* ASCII case-insensitive match against a lowercase word. */
+        const char *a = effect->valuestring;
+        const char *b = k_no_effect[k];
+        while (*a != '\0' && *b != '\0' && (char)(*a | 0x20) == *b) {
+            a++;
+            b++;
+        }
+        if (*a == '\0' && *b == '\0') {
+            return true;
+        }
     }
     strlcpy(out, effect->valuestring, out_size);
     return true;
@@ -1889,10 +1907,13 @@ static void rest_post_command(const ha_cmd_t *cmd)
             if (brightness > 0) {
                 light_state->brightness = brightness;
             }
+            /* A steady color or white replaces a running bulb effect. */
             if (cmd->light_cmd == HA_LIGHT_CMD_RGB) {
                 memcpy(light_state->rgb, cmd->rgb, sizeof(light_state->rgb));
+                light_state->effect[0] = '\0';
             } else if (cmd->light_cmd == HA_LIGHT_CMD_TEMP) {
                 light_state->color_temp_k = cmd->color_temp_k;
+                light_state->effect[0] = '\0';
             } else if (cmd->light_cmd == HA_LIGHT_CMD_EFFECT) {
                 strlcpy(light_state->effect, cmd->effect,
                         sizeof(light_state->effect));
