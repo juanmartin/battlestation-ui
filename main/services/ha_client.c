@@ -491,6 +491,48 @@ static bool parse_brightness(const cJSON *attributes, int *out)
     return false;
 }
 
+/* One HA color mode name -> its HA_COLOR_MODE_* bit (0 if unknown;
+ * "onoff" counts as brightness). */
+static uint32_t color_mode_bit(const char *mode)
+{
+    static const struct {
+        const char *name;
+        uint32_t bit;
+    } k_modes[] = {
+        {"brightness", HA_COLOR_MODE_BRIGHTNESS},
+        {"onoff", HA_COLOR_MODE_BRIGHTNESS},
+        {"color_temp", HA_COLOR_MODE_COLOR_TEMP},
+        {"hs", HA_COLOR_MODE_HS},
+        {"rgb", HA_COLOR_MODE_RGB},
+        {"xy", HA_COLOR_MODE_XY},
+        {"white", HA_COLOR_MODE_WHITE},
+        {"rgbw", HA_COLOR_MODE_RGBW},
+        {"rgbww", HA_COLOR_MODE_RGBWW},
+    };
+    for (size_t i = 0; i < sizeof(k_modes) / sizeof(k_modes[0]); i++) {
+        if (strcmp(mode, k_modes[i].name) == 0) {
+            return k_modes[i].bit;
+        }
+    }
+    return 0;
+}
+
+/* The current "color_mode"; false when absent, null (light off) or unknown,
+ * so the caller keeps the last known mode. */
+static bool parse_color_mode(const cJSON *attributes, uint32_t *out)
+{
+    const cJSON *mode = cJSON_GetObjectItemCaseSensitive(attributes, "color_mode");
+    if (!cJSON_IsString(mode) || mode->valuestring == NULL) {
+        return false;
+    }
+    const uint32_t bit = color_mode_bit(mode->valuestring);
+    if (bit == 0) {
+        return false;
+    }
+    *out = bit;
+    return true;
+}
+
 static bool parse_color_modes(const cJSON *attributes, uint32_t *out)
 {
     if (!cJSON_IsObject(attributes) || out == NULL) {
@@ -509,24 +551,7 @@ static bool parse_color_modes(const cJSON *attributes, uint32_t *out)
         if (!cJSON_IsString(item)) {
             continue;
         }
-        const char *mode = item->valuestring;
-        if (strcmp(mode, "brightness") == 0) {
-            mask |= HA_COLOR_MODE_BRIGHTNESS;
-        } else if (strcmp(mode, "color_temp") == 0) {
-            mask |= HA_COLOR_MODE_COLOR_TEMP;
-        } else if (strcmp(mode, "hs") == 0) {
-            mask |= HA_COLOR_MODE_HS;
-        } else if (strcmp(mode, "rgb") == 0) {
-            mask |= HA_COLOR_MODE_RGB;
-        } else if (strcmp(mode, "xy") == 0) {
-            mask |= HA_COLOR_MODE_XY;
-        } else if (strcmp(mode, "white") == 0) {
-            mask |= HA_COLOR_MODE_WHITE;
-        } else if (strcmp(mode, "rgbw") == 0) {
-            mask |= HA_COLOR_MODE_RGBW;
-        } else if (strcmp(mode, "rgbww") == 0) {
-            mask |= HA_COLOR_MODE_RGBWW;
-        }
+        mask |= color_mode_bit(item->valuestring);
     }
 
     *out = mask != 0 ? mask : HA_COLOR_MODE_BRIGHTNESS;
@@ -696,14 +721,32 @@ static bool parse_name(const cJSON *attributes, char *out, size_t out_size)
     return true;
 }
 
+/* The running effect from a full attributes object. A missing or null
+ * "effect" (HA reports null once an effect ends) and the "none" / "off"
+ * values some integrations use all mean no effect: out becomes "" and the
+ * caller clears the stored effect. */
 static bool parse_effect(const cJSON *attributes, char *out, size_t out_size)
 {
     if (!cJSON_IsObject(attributes) || out == NULL || out_size == 0) {
         return false;
     }
+    out[0] = '\0';
     const cJSON *effect = cJSON_GetObjectItemCaseSensitive(attributes, "effect");
-    if (!cJSON_IsString(effect)) {
-        return false;
+    if (!cJSON_IsString(effect) || effect->valuestring == NULL) {
+        return true;
+    }
+    static const char *const k_no_effect[] = {"none", "off"};
+    for (size_t k = 0; k < sizeof(k_no_effect) / sizeof(k_no_effect[0]); k++) {
+        /* ASCII case-insensitive match against a lowercase word. */
+        const char *a = effect->valuestring;
+        const char *b = k_no_effect[k];
+        while (*a != '\0' && *b != '\0' && (char)(*a | 0x20) == *b) {
+            a++;
+            b++;
+        }
+        if (*a == '\0' && *b == '\0') {
+            return true;
+        }
     }
     strlcpy(out, effect->valuestring, out_size);
     return true;
@@ -787,6 +830,8 @@ static void apply_light_json_to(ha_light_state_t *dst, light_off_track_t *track,
     bool have_name = false;
     uint32_t color_modes = 0;
     bool have_color_modes = false;
+    uint32_t color_mode = 0;
+    bool have_color_mode = false;
     int min_k = 0;
     int max_k = 0;
     bool have_min_k = false;
@@ -818,6 +863,7 @@ static void apply_light_json_to(ha_light_state_t *dst, light_off_track_t *track,
             have_brightness = parse_brightness(attributes, &brightness);
             have_name = parse_name(attributes, name, sizeof(name));
             have_color_modes = parse_color_modes(attributes, &color_modes);
+            have_color_mode = parse_color_mode(attributes, &color_mode);
 
             const cJSON *min_value =
                 cJSON_GetObjectItemCaseSensitive(attributes, "min_color_temp_kelvin");
@@ -840,8 +886,24 @@ static void apply_light_json_to(ha_light_state_t *dst, light_off_track_t *track,
 
     const int64_t now = esp_timer_get_time();
     bool external_off = false;
+    bool effect_changed = false;
+    char old_effect[HA_EFFECT_NAME_MAX] = {0};
 
     portENTER_CRITICAL(&s_lock);
+    /* A report from HA (never the optimistic update after a POST). */
+    dst->report_seq++;
+    if (available) {
+        ha_light_report_t *r = &dst->reported;
+        r->on = on;
+        r->brightness = have_brightness ? brightness : -1;
+        r->color_temp_k = have_color_temp ? color_temp_k : 0;
+        if (have_rgb) {
+            memcpy(r->rgb, rgb, sizeof(r->rgb));
+        } else {
+            memset(r->rgb, 0, sizeof(r->rgb));
+        }
+        strlcpy(r->effect, have_effect ? effect : "", sizeof(r->effect));
+    }
     if (available) {
         /* Count an on -> off edge in what HA reports, unless it is the echo
          * of an off the panel sent recently. */
@@ -880,6 +942,9 @@ static void apply_light_json_to(ha_light_state_t *dst, light_off_track_t *track,
         } else if (dst->color_modes == 0) {
             dst->color_modes = HA_COLOR_MODE_BRIGHTNESS;
         }
+        if (have_color_mode) {
+            dst->color_mode = color_mode;
+        }
         if (have_min_k) {
             dst->min_color_temp_k = (uint16_t)min_k;
         }
@@ -909,10 +974,20 @@ static void apply_light_json_to(ha_light_state_t *dst, light_off_track_t *track,
             dst->effect_count = effect_count;
         }
         if (have_effect) {
+            if (strcmp(dst->effect, effect) != 0) {
+                strlcpy(old_effect, dst->effect, sizeof(old_effect));
+                effect_changed = true;
+            }
             strlcpy(dst->effect, effect, sizeof(dst->effect));
         }
     }
     portEXIT_CRITICAL(&s_lock);
+
+    /* What the bulbs really report (a null effect arrives as ""). */
+    if (effect_changed) {
+        ESP_LOGI(TAG, "%s %d effect '%s' -> '%s'",
+                 is_sublight ? "sublight" : "light", index, old_effect, effect);
+    }
 
     if (available && changed) {
         ESP_LOGI(TAG, "%s %d: %s %d/255", is_sublight ? "sublight" : "light",
@@ -1492,6 +1567,8 @@ static void apply_script_json(int index, const cJSON *state_obj)
 
     portENTER_CRITICAL(&s_lock);
     ha_light_state_t *dst = &s_lights[index];
+    dst->script_report_seq++;
+    dst->reported.script_running = available && running;
     const bool changed =
         dst->script_available != available || dst->script_running != running;
     dst->script_available = available;
@@ -1889,10 +1966,15 @@ static void rest_post_command(const ha_cmd_t *cmd)
             if (brightness > 0) {
                 light_state->brightness = brightness;
             }
+            /* A steady color or white replaces a running bulb effect. */
             if (cmd->light_cmd == HA_LIGHT_CMD_RGB) {
                 memcpy(light_state->rgb, cmd->rgb, sizeof(light_state->rgb));
+                light_state->effect[0] = '\0';
+                light_state->color_mode = HA_COLOR_MODE_RGB;
             } else if (cmd->light_cmd == HA_LIGHT_CMD_TEMP) {
                 light_state->color_temp_k = cmd->color_temp_k;
+                light_state->effect[0] = '\0';
+                light_state->color_mode = HA_COLOR_MODE_COLOR_TEMP;
             } else if (cmd->light_cmd == HA_LIGHT_CMD_EFFECT) {
                 strlcpy(light_state->effect, cmd->effect,
                         sizeof(light_state->effect));

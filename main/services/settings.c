@@ -12,10 +12,12 @@
 static const char *TAG = "settings";
 #define SETTINGS_NAMESPACE "battlestation"
 #define SETTINGS_KEY "cfg"
+#define SETTINGS_ANIM_KEY "ui_anim" /* u8 0/1, outside the blob */
 
 static app_settings_t s_settings;
 static nvs_handle_t s_nvs;
 static bool s_ready;
+static bool s_animations = true;
 
 static void copy_string(char *dst, size_t size, const char *src)
 {
@@ -110,36 +112,55 @@ esp_err_t settings_init(void)
         return ESP_OK;
     }
 
+    uint8_t anim = 1;
+    const esp_err_t anim_err = nvs_get_u8(s_nvs, SETTINGS_ANIM_KEY, &anim);
+    if (anim_err != ESP_OK && anim_err != ESP_ERR_NVS_NOT_FOUND) {
+        ESP_LOGW(TAG, "animations key unreadable (%s); motion on",
+                 esp_err_to_name(anim_err));
+    }
+    s_animations = anim_err != ESP_OK || anim != 0;
+
     app_settings_t loaded;
     uint8_t blob[sizeof(settings_codec_header_t) + sizeof(app_settings_t) + 4u];
     size_t length = sizeof(blob);
     err = nvs_get_blob(s_nvs, SETTINGS_KEY, blob, &length);
-    bool have_blob = (err == ESP_OK &&
-                      settings_codec_deserialize(&loaded, blob, length));
+    const bool have_blob = (err == ESP_OK &&
+                            settings_codec_deserialize(&loaded, blob, length));
+    bool first_boot = false;
     if (have_blob) {
         s_settings = loaded;
         settings_codec_validate(&s_settings);
+    } else if (err == ESP_ERR_NVS_NOT_FOUND) {
+        first_boot = true;
+        fill_kconfig_defaults(&s_settings);
     } else {
-        if (err != ESP_ERR_NVS_NOT_FOUND) {
-            ESP_LOGW(TAG, "invalid settings blob (%s); using defaults",
-                     esp_err_to_name(err));
-        }
+        /* Written by a build with another codec (longer blob, newer
+         * version) or corrupt. Never overwrite it on boot: the build that
+         * wrote it must still find the owner's Wi-Fi and HA settings. */
+        ESP_LOGE(TAG,
+                 "stored settings unreadable (%s, %u bytes); using defaults "
+                 "in RAM, NVS left untouched",
+                 err == ESP_OK ? "unknown version, size or CRC"
+                               : esp_err_to_name(err),
+                 (unsigned)length);
         fill_kconfig_defaults(&s_settings);
     }
 
     s_ready = true;
-    if (!have_blob) {
+    if (first_boot) {
         (void)save_current();
     }
 
     ESP_LOGI(TAG, "ready: source=%s brightness=%d mic=%d volume=%d a4=%.1f "
-                  "ha=%s wifi=%s saver=%dmin off=%dmin",
-             have_blob ? "nvs" : "defaults", s_settings.brightness,
+                  "ha=%s wifi=%s saver=%dmin off=%dmin anim=%d",
+             have_blob ? "nvs" : first_boot ? "defaults" : "defaults (RAM)",
+             s_settings.brightness,
              s_settings.mic_gain_db, s_settings.output_volume,
              (double)s_settings.a4_hz,
              s_settings.ha_url[0] != '\0' ? "configured" : "empty",
              s_settings.wifi_ssid[0] != '\0' ? "configured" : "empty",
-             s_settings.screen_saver_minutes, s_settings.screen_off_minutes);
+             s_settings.screen_saver_minutes, s_settings.screen_off_minutes,
+             s_animations ? 1 : 0);
     return ESP_OK;
 }
 
@@ -175,5 +196,28 @@ esp_err_t settings_reset_defaults(void)
         return ESP_ERR_INVALID_STATE;
     }
     fill_kconfig_defaults(&s_settings);
-    return save_current();
+    const esp_err_t err = save_current();
+    const esp_err_t anim_err = settings_set_animations(true);
+    return err != ESP_OK ? err : anim_err;
+}
+
+bool settings_animations(void)
+{
+    return s_animations;
+}
+
+esp_err_t settings_set_animations(bool on)
+{
+    s_animations = on;
+    if (!s_ready || s_nvs == 0) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    esp_err_t err = nvs_set_u8(s_nvs, SETTINGS_ANIM_KEY, on ? 1u : 0u);
+    if (err == ESP_OK) {
+        err = nvs_commit(s_nvs);
+    }
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "saving animations failed: %s", esp_err_to_name(err));
+    }
+    return err;
 }

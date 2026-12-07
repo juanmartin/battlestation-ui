@@ -28,6 +28,8 @@ set(main_srcs
     "lv_mem_psram.c"
     "apps/launcher.c"
     "apps/dashboard.c"
+    "apps/dashboard_home.c"
+    "apps/dashboard_room.c"
     "apps/organism.c"
     "apps/tuner.c"
     "apps/settings.c"

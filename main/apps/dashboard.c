@@ -1,10 +1,12 @@
 #include "apps.h"
+#include "dashboard_internal.h"
 
 #include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <strings.h>
 #include <time.h>
 
 #include "audio_analysis.h"
@@ -19,6 +21,7 @@
 #include "freertos/task.h"
 #include "ha_client.h"
 #include "sdkconfig.h"
+#include "settings.h"
 #include "time_service.h"
 #include "ui_theme.h"
 #include "wifi_probe.h"
@@ -53,15 +56,9 @@ static const char *TAG = "dashboard";
 #define CYCLE_MASK_DEFAULT 0xB5u
 /* Color-cycle fade duration (one color-to-color transition) in ms. */
 #define CYCLE_FADE_MS_DEFAULT 2500
-#define CYCLE_FADE_MS_MIN 500
-#define CYCLE_FADE_MS_MAX 5000
-/* The first two quick swatches drive the bulb's white (color-temperature)
- * channel instead of RGB, which is far brighter than mixing RGB to white. */
-#define QUICK_SWATCH_WARM_K 2700
-#define QUICK_SWATCH_WHITE_K 4000
 
-/* One-tap color row on every compact light card. */
-#define CARD_QUICK_COLORS 8
+/* Eight quick colors: the Color cycle / Mic rhythm palette (light colours,
+ * not theme; CARD_QUICK_COLORS is in dashboard_internal.h). */
 static const uint8_t k_quick_palette[CARD_QUICK_COLORS][3] = {
     {255, 180, 107}, /* Warm Amber */
     {255, 244, 229}, /* Pure White */
@@ -73,39 +70,20 @@ static const uint8_t k_quick_palette[CARD_QUICK_COLORS][3] = {
     {210, 60, 255},  /* Purple     */
 };
 
-/* Free-choice 16-color matrix in the light detail view. */
-#define LIGHT_PALETTE_COUNT 16
-static const uint8_t k_full_palette[LIGHT_PALETTE_COUNT][3] = {
-    /* Row 0: vivid spectrum */
-    {255, 32, 32},   {255, 115, 20},  {255, 195, 20},  {130, 245, 30},
-    {24, 225, 85},   {24, 220, 240},  {45, 105, 255},  {120, 60, 255},
-    /* Row 1: purples, pinks & whites */
-    {190, 50, 255},  {250, 50, 200},  {255, 65, 125},  {255, 140, 120},
-    {255, 180, 107}, {255, 244, 229}, {201, 226, 255}, {150, 210, 255},
+/* Room tiles: fixed names (the HA friendly names can be long) and the member
+ * line under each name. */
+static const char *const k_room_names[HA_LIGHT_COUNT] = {
+    "Quincho", "Living", "Cuarto", "DJ",
 };
-
-static const char *k_member_names[HA_LIGHT_COUNT] = {
-    "4 BONDIS", "2 LAMPS", "SINGLE", "STUDIO",
+static const char *const k_room_members[HA_LIGHT_COUNT] = {
+    "4 bondis", "2 veladores", "Bedroom", "Living room",
 };
-
-/* Pack a light index and a small value (preset/effect/script) into the button
- * user_data pointer. */
-#define LIGHT_CTX(index, value) \
-    ((void *)(intptr_t)((((uint32_t)(index)) << 8) | ((uint32_t)(value) & 0xffu)))
-#define LIGHT_CTX_INDEX(value) ((int)(intptr_t)(value) >> 8)
-#define LIGHT_CTX_VALUE(value) ((int)(intptr_t)(value) & 0xff)
 
 /* Quick timer button context: an action id plus a signed minute/second value. */
 #define TIMER_CTX(kind, value) \
     ((void *)(intptr_t)((((uint32_t)(kind)) << 8) | ((uint32_t)(uint8_t)(value))))
 #define TIMER_CTX_KIND(value) ((int)(intptr_t)(value) >> 8)
 #define TIMER_CTX_VALUE(value) ((int)(int8_t)((int)(intptr_t)(value) & 0xff))
-
-typedef enum {
-    LOCAL_FX_NONE = 0,
-    LOCAL_FX_MIC_RHYTHM, /* ES7210 mic beats -> chosen cycle palette */
-    LOCAL_FX_RAINBOW,    /* COLOR CYCLE: smooth multi-color crossfade */
-} local_fx_mode_t;
 
 #define KITCHEN_TIMER_DEFAULT_SEC 300
 #define KITCHEN_TIMER_MIN_SEC 10
@@ -125,61 +103,11 @@ typedef struct {
     uint32_t alarm_phase;
 } kitchen_timer_t;
 
-typedef struct {
-    bool running;
-    bool ringing;
-    int duration_sec;
-    int remaining_sec;
-} kitchen_timer_view_t;
-
 #define TIMER_PERIOD_MS 100
 /* Audio stays at 10 Hz. HA pushes should reach the labels in well under 1 s;
  * clock and Wi-Fi do not need to run that often. */
 #define HA_TICK_DIVIDER 5u
 #define SLOW_TICK_DIVIDER 10u
-
-enum {
-    CARD_CLOCK = 0,
-    CARD_WEATHER,
-    CARD_STATUS,
-    CARD_LIGHT_0,
-    CARD_LIGHT_1,
-    CARD_LIGHT_2,
-    CARD_LIGHT_3,
-    /* Individual bulb screens for the two grouped panels. */
-    CARD_LIGHT_SUBGROUP_0,
-    CARD_LIGHT_SUBGROUP_1,
-};
-
-typedef struct {
-    lv_obj_t *card;
-    lv_obj_t *time;
-    lv_obj_t *seconds;
-    lv_obj_t *bar;
-    lv_obj_t *date;
-    lv_obj_t *sync_pill;
-    lv_obj_t *sync_label;
-    lv_obj_t *timer_pill;
-    lv_obj_t *timer_label;
-} clock_ui_t;
-
-typedef struct {
-    lv_obj_t *icon;
-    lv_obj_t *value;
-    lv_obj_t *condition;
-    lv_obj_t *entity;
-    lv_obj_t *pill;
-    lv_obj_t *pill_label;
-    lv_obj_t *meta;
-} weather_ui_t;
-
-typedef struct {
-    lv_obj_t *wifi;
-    lv_obj_t *ip;
-    lv_obj_t *bars;
-    lv_obj_t *bar;
-    lv_obj_t *dbfs;
-} status_ui_t;
 
 typedef struct {
     lv_obj_t *time;
@@ -196,6 +124,7 @@ typedef struct {
     lv_obj_t *timer_reset_btn;
     lv_obj_t *timer_vol_slider;
     lv_obj_t *timer_vol_label;
+    lv_obj_t *timer_test_btn;
 } clock_detail_ui_t;
 
 typedef struct {
@@ -236,147 +165,9 @@ typedef struct {
 } status_detail_ui_t;
 
 typedef struct {
-    int index;
-    lv_obj_t *card;
-    lv_obj_t *ambient;
-    lv_obj_t *title;
-    lv_obj_t *state;
-    lv_obj_t *state_pill;
-    lv_obj_t *power_label;
-    lv_obj_t *power_btn;
-    lv_obj_t *power_icon;
-    lv_obj_t *accent;
-    lv_obj_t *orb;
-    lv_obj_t *fx_pill;
-    lv_obj_t *fx_label;
-    lv_obj_t *slider;
-    lv_obj_t *brightness_label;
-    lv_obj_t *hint;
-    lv_obj_t *color_dot;
-
-    lv_obj_t *detail_state;
-    lv_obj_t *detail_state_pill;
-    lv_obj_t *detail_power_label;
-    lv_obj_t *detail_power_btn;
-    lv_obj_t *detail_orb;
-    lv_obj_t *detail_pct;
-    lv_obj_t *detail_slider;
-    lv_obj_t *detail_brightness_label;
-    lv_obj_t *detail_hint;
-
-    lv_obj_t *detail_color_temp;
-    lv_obj_t *detail_temp_value;
-    lv_obj_t *detail_temp_slider;
-    lv_obj_t *detail_color_section;
-    lv_obj_t *detail_effect_section;
-    lv_obj_t *detail_effect_status;
-    lv_obj_t *detail_effect_labels[HA_EFFECT_COUNT];
-    lv_obj_t *detail_script_section;
-    lv_obj_t *detail_scene_label;
-    lv_obj_t *detail_scene_btn;
-    lv_obj_t *detail_script_status;
-    lv_obj_t *detail_mic_btn;
-    lv_obj_t *detail_mic_label;
-    lv_obj_t *detail_cycle_btn;
-    lv_obj_t *detail_cycle_label;
-    lv_obj_t *detail_cycle_chips[CARD_QUICK_COLORS];
-    lv_obj_t *detail_fx_title;      /* "MIC SENSITIVITY" or "FADE TIME" */
-    lv_obj_t *detail_fx_slider;     /* mic sensitivity (MIC) or fade ms (CYCLE) */
-    lv_obj_t *detail_fx_value_label;
-
-    /* Free-choice color picker in the detail view. */
-    lv_obj_t *detail_rgb_hex;
-    lv_obj_t *detail_hue_slider;
-    lv_obj_t *detail_sat_slider;
-    lv_obj_t *detail_color_preview;
-    lv_obj_t *detail_palette_tiles[LIGHT_PALETTE_COUNT];
-
-    lv_obj_t *detail_title;
-    uint32_t accent_color;
-    uint32_t dot_color;
-    uint32_t applied_color;
-    bool applied_valid;
-    bool applied_on;
-    int hue;
-    int sat;
-
-    bool on;
-    int brightness;
-    uint32_t color_modes;
-    uint16_t min_color_temp_k;
-    uint16_t max_color_temp_k;
-    int color_temp_k;
-    uint8_t rgb[3];
-    char name[HA_LIGHT_NAME_MAX];
-    char effect[HA_EFFECT_NAME_MAX];
-    char effects[HA_EFFECT_COUNT][HA_EFFECT_NAME_MAX];
-    int effect_count;
-    bool script_available;
-    bool script_running;
-    ha_script_mode_t script_mode;
-    bool remote_valid;
-    bool remote_on;
-    bool pending;
-    uint32_t pending_until_ms;
-    uint32_t last_realtime_send_ms;
-    bool applying;
-
-    /* Firmware-driven animations (independent of the HA scripts). */
-    local_fx_mode_t local_fx;
-    uint32_t last_fx_send_ms;
-    uint32_t last_beat_ms;
-    float mic_env;
-    float mic_ref_db;
-    uint8_t cycle_mask;
-    int cycle_step;
-    int mic_sensitivity;
-    int cycle_fade_ms;            /* COLOR CYCLE: per-transition fade duration */
-    uint8_t cycle_from_rgb[3];    /* fade start color */
-    uint8_t cycle_to_rgb[3];      /* fade target color */
-    uint32_t cycle_fade_start_ms; /* when the current fade began */
-} light_ui_t;
-
-/* One column of the Individual Bulbs screen (Quincho 4 / Living 2). */
-typedef struct {
-    int sub_index;
-    lv_obj_t *panel;
-    lv_obj_t *name;
-    lv_obj_t *state_pill;
-    lv_obj_t *state_label;
-    lv_obj_t *power_btn;
-    lv_obj_t *power_icon;
-    lv_obj_t *orb;
-    lv_obj_t *brightness_slider;
-    lv_obj_t *brightness_label;
-    lv_obj_t *temp_slider;
-    lv_obj_t *temp_label;
-    lv_obj_t *hue_slider;
-    lv_obj_t *hue_label;
-    lv_obj_t *swatches[CARD_QUICK_COLORS];
-
-    bool on;
-    int brightness;
-    int color_temp_k;
-    int hue;
-    uint8_t rgb[3];
-    bool pending;
-    uint32_t pending_until_ms;
-    uint32_t last_send_ms;
-    bool applying;
-} sublight_ui_t;
-
-typedef struct {
-    lv_obj_t *dash;
-    lv_obj_t *grid;
+    lv_obj_t *dash;   /* dashboard root: home, Apps sheet, toast, details */
     lv_obj_t *detail;
-    int detail_kind;
-    lv_obj_t *header_date;
-    lv_obj_t *ha_pill;
-    lv_obj_t *ha_label;
-
-    clock_ui_t clock;
-    weather_ui_t weather;
-    status_ui_t status;
+    screen_id_t screen; /* SCREEN_HOME while no screen is open */
 
     clock_detail_ui_t clock_detail;
     weather_detail_ui_t weather_detail;
@@ -385,11 +176,11 @@ typedef struct {
 
 static dashboard_ui_t s_ui;
 static light_ui_t s_lights[HA_LIGHT_COUNT];
-static sublight_ui_t s_sublight_ui[HA_SUBLIGHT_COUNT];
-/* group_index of the Individual Bulbs screen currently built, or -1. */
-static int s_sublight_group = -1;
+static sublight_t s_sublights[HA_SUBLIGHT_COUNT];
 static lv_timer_t *s_timer;
 static uint32_t s_ticks;
+/* The display is off with the dashboard mounted (dash_ui_paused). */
+static bool s_ui_paused;
 static char s_weather_condition[32] = "cloudy";
 /* Last condition rendered in each mini forecast icon; the icons are only
  * redrawn when the condition changes instead of twice a second. */
@@ -414,13 +205,12 @@ static kitchen_timer_t s_kitchen_timer = {
     .alarm_volume_pct = 90,
 };
 static bool s_kitchen_task_started;
-static bool s_alarm_pulse_on;
 
-static void detail_request_open(int kind);
-static void detail_request_close(void);
-static void detail_request_replace(int kind);
-static void light_refresh(light_ui_t *light);
-static void light_update_fx_pill(light_ui_t *light);
+/* Scene ring (section 5.3): the scene applied last, until a manual change.
+ * Purely visual; nothing is persisted. */
+static int s_active_scene = -1;
+static bool s_scene_applying;
+
 
 static int dbfs_to_percent(float dbfs)
 {
@@ -477,7 +267,7 @@ static uint32_t wifi_state_color(wifi_probe_state_t state)
 /* lv_label_set_text() always reallocates and re-lays-out, even for identical
  * text. The forecast view refreshes dozens of labels twice a second, so only
  * write when the text actually changes. */
-static void label_set_if_changed(lv_obj_t *label, const char *text)
+void label_set_if_changed(lv_obj_t *label, const char *text)
 {
     if (label == NULL || text == NULL) {
         return;
@@ -555,6 +345,15 @@ static lv_obj_t *make_slider(lv_obj_t *parent, int x, int y, int w, int h,
     return slider;
 }
 
+/* ui_theme_card() without its shadow (U6): the shadow cache is off, so
+ * every shadow costs a 2-3 KB blur buffer on each redraw. */
+static lv_obj_t *dash_card(lv_obj_t *parent, int x, int y, int w, int h)
+{
+    lv_obj_t *card = ui_theme_card(parent, x, y, w, h);
+    lv_obj_set_style_shadow_width(card, 0, 0);
+    return card;
+}
+
 static lv_obj_t *make_panel(lv_obj_t *parent, int x, int y, int w, int h,
                             uint32_t bg)
 {
@@ -571,69 +370,9 @@ static lv_obj_t *make_panel(lv_obj_t *parent, int x, int y, int w, int h,
     lv_obj_set_style_border_width(panel, 1, 0);
     lv_obj_set_style_border_color(panel, lv_color_hex(UI_COLOR_BORDER), 0);
     lv_obj_set_style_radius(panel, 10, 0);
+    lv_obj_set_style_shadow_width(panel, 0, 0); /* U6 */
     lv_obj_set_style_pad_all(panel, 0, 0);
     return panel;
-}
-
-/* Top ambient glow strip inside a light card. Created transparent; the accent
- * code lights it up in the active light color. */
-static lv_obj_t *make_ambient_glow(lv_obj_t *parent, int x, int y, int w, int h)
-{
-    lv_obj_t *glow = lv_obj_create(parent);
-    lv_obj_set_pos(glow, x, y);
-    lv_obj_set_size(glow, w, h);
-    lv_obj_remove_flag(glow, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_remove_flag(glow, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_add_flag(glow, LV_OBJ_FLAG_EVENT_BUBBLE);
-    lv_obj_set_style_bg_color(glow, lv_color_hex(UI_COLOR_CARD), 0);
-    lv_obj_set_style_bg_grad_color(glow, lv_color_hex(0x121821), 0);
-    lv_obj_set_style_bg_grad_dir(glow, LV_GRAD_DIR_VER, 0);
-    lv_obj_set_style_bg_opa(glow, LV_OPA_TRANSP, 0);
-    lv_obj_set_style_border_width(glow, 0, 0);
-    lv_obj_set_style_radius(glow, 15, 0);
-    lv_obj_set_style_pad_all(glow, 0, 0);
-    return glow;
-}
-
-static lv_obj_t *make_color_swatch(lv_obj_t *parent, int x, int y, int w,
-                                   int h, int radius, const uint8_t rgb[3],
-                                   int border_width, uint32_t border_hex,
-                                   lv_event_cb_t cb, void *user_data)
-{
-    lv_obj_t *swatch = lv_obj_create(parent);
-    lv_obj_set_pos(swatch, x, y);
-    lv_obj_set_size(swatch, w, h);
-    lv_obj_remove_flag(swatch, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_add_flag(swatch, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_set_style_bg_color(swatch,
-                              lv_color_make(rgb[0], rgb[1], rgb[2]), 0);
-    lv_obj_set_style_bg_opa(swatch, LV_OPA_COVER, 0);
-    lv_obj_set_style_border_width(swatch, border_width, 0);
-    lv_obj_set_style_border_color(swatch, lv_color_hex(border_hex), 0);
-    lv_obj_set_style_radius(swatch, radius, 0);
-    lv_obj_set_style_pad_all(swatch, 0, 0);
-    if (cb != NULL) {
-        lv_obj_add_event_cb(swatch, cb, LV_EVENT_CLICKED, user_data);
-    }
-    return swatch;
-}
-
-/* Horizontal two-stop color strip (rainbow hue bar segments). */
-static void make_gradient_strip(lv_obj_t *parent, int x, int y, int w, int h,
-                                uint32_t from_hex, uint32_t to_hex)
-{
-    lv_obj_t *strip = lv_obj_create(parent);
-    lv_obj_set_pos(strip, x, y);
-    lv_obj_set_size(strip, w, h);
-    lv_obj_remove_flag(strip, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_remove_flag(strip, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_set_style_bg_color(strip, lv_color_hex(from_hex), 0);
-    lv_obj_set_style_bg_grad_color(strip, lv_color_hex(to_hex), 0);
-    lv_obj_set_style_bg_grad_dir(strip, LV_GRAD_DIR_HOR, 0);
-    lv_obj_set_style_bg_opa(strip, LV_OPA_COVER, 0);
-    lv_obj_set_style_border_width(strip, 0, 0);
-    lv_obj_set_style_radius(strip, 2, 0);
-    lv_obj_set_style_pad_all(strip, 0, 0);
 }
 
 static lv_obj_t *make_meter(lv_obj_t *parent, int x, int y, int w, int h,
@@ -657,7 +396,7 @@ static lv_obj_t *make_meter(lv_obj_t *parent, int x, int y, int w, int h,
 /* Quick timer & audible speaker alarm                                       */
 /* ------------------------------------------------------------------------- */
 
-static void format_countdown(int seconds, char *out, size_t size)
+void format_countdown(int seconds, char *out, size_t size)
 {
     if (seconds < 0) {
         seconds = 0;
@@ -670,7 +409,7 @@ static void format_countdown(int seconds, char *out, size_t size)
     }
 }
 
-static void kitchen_timer_snapshot(kitchen_timer_view_t *out)
+void kitchen_timer_snapshot(kitchen_timer_view_t *out)
 {
     portENTER_CRITICAL(&s_kitchen_lock);
     out->running = s_kitchen_timer.running;
@@ -786,14 +525,14 @@ static void kitchen_timer_clear(void)
     portEXIT_CRITICAL(&s_kitchen_lock);
 }
 
-static void kitchen_timer_stop_alarm(void)
+void kitchen_timer_stop_alarm(void)
 {
     portENTER_CRITICAL(&s_kitchen_lock);
     s_kitchen_timer.ringing = false;
     portEXIT_CRITICAL(&s_kitchen_lock);
 }
 
-/* Live timer status on the CLOCK card and in the Clock + Timer detail view. */
+/* Live timer status on the top-bar chip and in the Clock + Timer detail. */
 static int s_timer_action_state = -1;
 
 static void update_kitchen_timer_ui(void)
@@ -801,54 +540,8 @@ static void update_kitchen_timer_ui(void)
     kitchen_timer_view_t view;
     kitchen_timer_snapshot(&view);
 
-    char text[40];
-    uint32_t color;
-    if (view.ringing) {
-        strlcpy(text, "ALARM! TAP TO STOP", sizeof(text));
-        color = COLOR_RED;
-    } else if (view.running) {
-        char countdown[16];
-        format_countdown(view.remaining_sec, countdown, sizeof(countdown));
-        snprintf(text, sizeof(text), "TIMER %s", countdown);
-        color = COLOR_AMBER;
-    } else {
-        strlcpy(text, LV_SYMBOL_BELL "  Timer: tap to set", sizeof(text));
-        color = COLOR_MUTED;
-    }
-
-    if (s_ui.clock.timer_pill != NULL) {
-        const char *current =
-            s_ui.clock.timer_label != NULL ? lv_label_get_text(s_ui.clock.timer_label)
-                                           : NULL;
-        if (current == NULL || strcmp(current, text) != 0) {
-            ui_theme_pill_set(s_ui.clock.timer_pill, s_ui.clock.timer_label, text,
-                              tint(color, 6), color, color);
-        }
-    }
-
-    if (s_ui.clock.card != NULL) {
-        if (view.ringing) {
-            if (!s_alarm_pulse_on) {
-                s_alarm_pulse_on = true;
-                lv_obj_set_style_border_width(s_ui.clock.card, 2, 0);
-                lv_obj_set_style_shadow_width(s_ui.clock.card, 22, 0);
-                lv_obj_set_style_shadow_color(s_ui.clock.card,
-                                              lv_color_hex(COLOR_RED), 0);
-            }
-            const bool bright = ((s_ticks / 5u) & 1u) != 0;
-            lv_obj_set_style_border_color(
-                s_ui.clock.card,
-                lv_color_hex(bright ? COLOR_RED : UI_COLOR_BORDER_HI), 0);
-        } else if (s_alarm_pulse_on) {
-            s_alarm_pulse_on = false;
-            lv_obj_set_style_border_width(s_ui.clock.card, 1, 0);
-            lv_obj_set_style_border_color(s_ui.clock.card,
-                                          lv_color_hex(UI_COLOR_BORDER), 0);
-            lv_obj_set_style_shadow_width(s_ui.clock.card, 14, 0);
-            lv_obj_set_style_shadow_color(s_ui.clock.card, lv_color_hex(0x000000),
-                                          0);
-        }
-    }
+    /* Top-bar timer chip (its text changes at most once a second). */
+    home_update_timer(&view);
 
     if (s_ui.clock_detail.timer_display != NULL) {
         char display[16];
@@ -910,6 +603,12 @@ static void update_kitchen_timer_ui(void)
                     lv_color_hex(UI_COLOR_BG), 0);
             }
         }
+        /* F11: TEST BELL only while the timer is idle. */
+        if (s_ui.clock_detail.timer_test_btn != NULL) {
+            ui3_set_clickable(s_ui.clock_detail.timer_test_btn, action == 0);
+            ui3_set_opa(s_ui.clock_detail.timer_test_btn,
+                        action == 0 ? LV_OPA_COVER : LV_OPA_50);
+        }
     }
 }
 
@@ -917,8 +616,9 @@ static void update_kitchen_timer_ui(void)
 #define KITCHEN_ALARM_TWO_PI 6.2831853f
 #define KITCHEN_ALARM_PERIOD_MS 1800u
 #define KITCHEN_ALARM_BEEP_MS 140u
-/* -2.7 dBFS peak; ~6.7x louder than the old 3600.0f (-19 dBFS) bell. */
-#define KITCHEN_ALARM_AMPLITUDE 24000.0f
+/* About -6 dBFS peak (the soft-clipped tone peaks near 0.92) at the lane's
+ * unity gain. 24000 with the old +6 dB lane gain hard-clipped (U4). */
+#define KITCHEN_ALARM_AMPLITUDE 16000.0f
 
 static void kitchen_timer_alarm(void)
 {
@@ -948,7 +648,7 @@ static void kitchen_timer_alarm(void)
         .priority = AUDIO_PRIO_NOTIFICATION,
         .ring_ms = 80,
         .channels = 1,
-        .gain_db = 6.0f,
+        .gain_db = 0.0f,
     };
     audio_playback_source_t src = NULL;
     if (audio_service_playback_open(&cfg, &src) != ESP_OK) {
@@ -1098,8 +798,10 @@ static void kitchen_timer_ensure_task(void)
     if (s_kitchen_task_started) {
         return;
     }
-    if (xTaskCreatePinnedToCore(kitchen_timer_task, "kitchen_timer", 4096, NULL,
-                                2, NULL, 1) == pdPASS) {
+    /* U3: 8 KB for the alarm synth's frame buffer and logging; priority 5
+     * is above the Organism task and still below audio. */
+    if (xTaskCreatePinnedToCore(kitchen_timer_task, "kitchen_timer", 8192, NULL,
+                                5, NULL, 1) == pdPASS) {
         s_kitchen_task_started = true;
     } else {
         ESP_LOGE(TAG, "kitchen timer task creation failed");
@@ -1171,13 +873,19 @@ static void timer_vol_slider_cb(lv_event_t *e)
     if (s_ui.clock_detail.timer_vol_label != NULL) {
         lv_label_set_text_fmt(s_ui.clock_detail.timer_vol_label, "%d%%", value);
     }
-    /* Audible immediately, so the level can be set without waiting a timer. */
-    (void)audio_service_set_output_volume(value);
+    /* F10: only the alarm level is stored; the speaker volume stays. TEST
+     * BELL is how to hear it. */
 }
 
+/* F11: disabled while the timer runs or rings (it would end the countdown). */
 static void timer_test_bell_cb(lv_event_t *e)
 {
     (void)e;
+    kitchen_timer_view_t view;
+    kitchen_timer_snapshot(&view);
+    if (view.running || view.ringing) {
+        return;
+    }
     kitchen_timer_ensure_task();
     portENTER_CRITICAL(&s_kitchen_lock);
     s_kitchen_timer.running = false;
@@ -1187,126 +895,28 @@ static void timer_test_bell_cb(lv_event_t *e)
     update_kitchen_timer_ui();
 }
 
-static void card_clicked_cb(lv_event_t *e)
-{
-    if (s_ui.detail != NULL) {
-        return;
-    }
-    const int kind = (int)(intptr_t)lv_event_get_user_data(e);
-    /* A ringing alarm is dismissed by the first tap, which then opens the
-     * timer view so the countdown can be re-armed. */
-    if (kind == CARD_CLOCK && kitchen_timer_is_ringing()) {
-        kitchen_timer_stop_alarm();
-        update_kitchen_timer_ui();
-    }
-    detail_request_open(kind);
-}
-
-static void make_card_clickable(lv_obj_t *card, int kind)
-{
-    lv_obj_add_flag(card, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_set_style_bg_color(card, lv_color_hex(UI_COLOR_ELEVATED),
-                              LV_STATE_PRESSED);
-    lv_obj_add_event_cb(card, card_clicked_cb, LV_EVENT_CLICKED,
-                        (void *)(intptr_t)kind);
-}
-
 /* ------------------------------------------------------------------------- */
 /* Header, clock, weather and status                                         */
 /* ------------------------------------------------------------------------- */
 
 static void update_header(void)
 {
-    char buf[64];
-    struct tm now;
-
-    if (time_service_get_local(&now)) {
-        char date[32];
-        strftime(date, sizeof(date), "%a, %d %b %Y", &now);
-        snprintf(buf, sizeof(buf), "Card grid  /  %s", date);
-    } else {
-        snprintf(buf, sizeof(buf), "Card grid  /  clock not synced");
-    }
-
-    if (s_ui.header_date != NULL) {
-        lv_label_set_text(s_ui.header_date, buf);
-    }
-
-    const ha_state_t state = ha_client_state();
-    const char *text;
-    uint32_t color;
-    if (state == HA_CONNECTED) {
-        text = "HA CONNECTED";
-        color = COLOR_GREEN;
-    } else if (state == HA_CONNECTING) {
-        text = "HA CONNECTING";
-        color = COLOR_AMBER;
-    } else {
-        text = "HA OFFLINE";
-        color = COLOR_RED;
-    }
-    ui_theme_pill_set(s_ui.ha_pill, s_ui.ha_label, text, tint(color, 5), color,
-                      color);
+    home_update_header();
 }
 
 static void update_clock(void)
 {
     struct tm now;
     const bool synced = time_service_get_local(&now);
-    char time_text[16];
-    char seconds_text[8];
-    char date_text[40];
     char full_date[64];
     char detail_time[16];
 
     if (synced) {
-        strftime(time_text, sizeof(time_text), "%H:%M", &now);
-        snprintf(seconds_text, sizeof(seconds_text), ":%02d", now.tm_sec);
-        strftime(date_text, sizeof(date_text), "%a, %d %b", &now);
         strftime(full_date, sizeof(full_date), "%A, %d %B %Y", &now);
         strftime(detail_time, sizeof(detail_time), "%H:%M:%S", &now);
     } else {
-        snprintf(time_text, sizeof(time_text), "--:--");
-        snprintf(seconds_text, sizeof(seconds_text), ":--");
-        snprintf(date_text, sizeof(date_text), "waiting for NTP");
         snprintf(full_date, sizeof(full_date), "waiting for NTP");
         snprintf(detail_time, sizeof(detail_time), "--:--:--");
-    }
-
-    if (s_ui.clock.time != NULL) {
-        lv_label_set_text(s_ui.clock.time, time_text);
-    }
-    if (s_ui.clock.seconds != NULL) {
-        lv_label_set_text(s_ui.clock.seconds, seconds_text);
-    }
-    if (s_ui.clock.bar != NULL) {
-        kitchen_timer_view_t timer;
-        kitchen_timer_snapshot(&timer);
-        if (timer.running && timer.duration_sec > 0) {
-            /* While a timer counts down the clock bar doubles as its progress
-             * bar instead of the seconds sweep. */
-            int elapsed = timer.duration_sec - timer.remaining_sec;
-            if (elapsed < 0) {
-                elapsed = 0;
-            } else if (elapsed > timer.duration_sec) {
-                elapsed = timer.duration_sec;
-            }
-            lv_bar_set_range(s_ui.clock.bar, 0, timer.duration_sec);
-            lv_bar_set_value(s_ui.clock.bar, elapsed, LV_ANIM_OFF);
-        } else {
-            lv_bar_set_range(s_ui.clock.bar, 0, 59);
-            lv_bar_set_value(s_ui.clock.bar, synced ? now.tm_sec : 0,
-                             LV_ANIM_OFF);
-        }
-    }
-    if (s_ui.clock.date != NULL) {
-        lv_label_set_text(s_ui.clock.date, date_text);
-    }
-    if (s_ui.clock.sync_pill != NULL) {
-        const uint32_t color = synced ? COLOR_GREEN : COLOR_AMBER;
-        ui_theme_pill_set(s_ui.clock.sync_pill, s_ui.clock.sync_label,
-                          synced ? "NTP SYNCED" : "WAIT NTP", tint(color, 5),
-                          color, color);
     }
 
     if (s_ui.clock_detail.time != NULL) {
@@ -1326,8 +936,6 @@ static void update_clock(void)
                           synced ? "NTP SYNCED" : "WAIT NTP", tint(color, 5),
                           color, color);
     }
-
-    update_kitchen_timer_ui();
 }
 
 static bool weather_configured(const char **entity_out)
@@ -1425,42 +1033,12 @@ static void update_weather(void)
         pill_color = COLOR_RED;
     }
 
-    if (s_ui.weather.value != NULL) {
-        lv_label_set_text(s_ui.weather.value, value);
-    }
-    if (s_ui.weather.condition != NULL) {
-        lv_label_set_text(s_ui.weather.condition, condition);
-    }
-    if (s_ui.weather.entity != NULL) {
-        lv_label_set_text(s_ui.weather.entity, entity);
-    }
-    if (s_ui.weather.pill != NULL) {
-        ui_theme_pill_set(s_ui.weather.pill, s_ui.weather.pill_label, pill_text,
-                          tint(pill_color, 5), pill_color, pill_color);
-    }
-    if (s_ui.weather.meta != NULL) {
-        char meta[96];
-        if (available &&
-            (weather.humidity_pct >= 0 || weather.wind_speed >= 0.0f)) {
-            char hum[32];
-            char wind[32];
-            if (weather.humidity_pct >= 0) {
-                snprintf(hum, sizeof(hum), "Humidity %d%%",
-                         weather.humidity_pct);
-            } else {
-                strlcpy(hum, "Humidity --", sizeof(hum));
-            }
-            if (weather.wind_speed >= 0.0f) {
-                snprintf(wind, sizeof(wind), "Wind %.0f km/h",
-                         weather.wind_speed);
-            } else {
-                strlcpy(wind, "Wind --", sizeof(wind));
-            }
-            snprintf(meta, sizeof(meta), "%s  |  %s", hum, wind);
-        } else {
-            strlcpy(meta, "Tap for today & 7-day forecast", sizeof(meta));
-        }
-        label_set_if_changed(s_ui.weather.meta, meta);
+    home_update_weather(configured, available, &weather);
+    /* 14.2: the hero loops with lv_anim; set() re-arms only on a change of
+     * condition or motion gate (R4), so calling it every refresh is free. */
+    if (s_ui.weather_detail.icon != NULL) {
+        ui_theme_weather_icon_set(s_ui.weather_detail.icon,
+                                  s_weather_condition, ui3_motion_on());
     }
 
     if (s_ui.weather_detail.value != NULL) {
@@ -1545,7 +1123,7 @@ static void update_weather(void)
             strcmp(s_hourly_cond[i], condition) != 0) {
             strlcpy(s_hourly_cond[i], condition, sizeof(s_hourly_cond[i]));
             ui_theme_weather_icon_set(s_ui.weather_detail.hourly_icon[i],
-                                      condition, s_ticks);
+                                      condition, false);
         }
     }
 
@@ -1583,24 +1161,7 @@ static void update_weather(void)
             strcmp(s_daily_cond[i], condition) != 0) {
             strlcpy(s_daily_cond[i], condition, sizeof(s_daily_cond[i]));
             ui_theme_weather_icon_set(s_ui.weather_detail.daily_icon[i],
-                                      condition, s_ticks);
-        }
-    }
-}
-
-static void update_weather_animation(void)
-{
-    /* Only the hero icon that is actually on screen is animated: the mini
-     * forecast glyphs are static and repainted on condition change only. */
-    if (s_ui.detail == NULL) {
-        if (s_ui.weather.icon != NULL) {
-            ui_theme_weather_icon_set(s_ui.weather.icon, s_weather_condition,
-                                      s_ticks);
-        }
-    } else if (s_ui.detail_kind == CARD_WEATHER) {
-        if (s_ui.weather_detail.icon != NULL) {
-            ui_theme_weather_icon_set(s_ui.weather_detail.icon,
-                                      s_weather_condition, s_ticks);
+                                      condition, false);
         }
     }
 }
@@ -1614,18 +1175,7 @@ static void update_status_network(void)
     const uint32_t color = wifi_state_color(w.state);
     const int rssi = w.state == WIFI_PROBE_CONNECTED ? w.rssi : 0;
 
-    if (s_ui.status.wifi != NULL) {
-        lv_label_set_text(s_ui.status.wifi, state);
-        lv_obj_set_style_text_color(s_ui.status.wifi, lv_color_hex(color), 0);
-    }
-    if (s_ui.status.ip != NULL) {
-        lv_label_set_text_fmt(s_ui.status.ip, "IP: %s  |  %d dBm",
-                              w.ip[0] ? w.ip : "---", rssi);
-    }
-    if (s_ui.status.bars != NULL) {
-        ui_theme_wifi_bars_set(s_ui.status.bars,
-                               w.state == WIFI_PROBE_CONNECTED, rssi);
-    }
+    home_update_network(w.state == WIFI_PROBE_CONNECTED, rssi);
 
     if (s_ui.status_detail.wifi != NULL) {
         lv_label_set_text(s_ui.status_detail.wifi, state);
@@ -1671,25 +1221,13 @@ static void update_status_network(void)
 
 static void update_status_audio(void)
 {
+    /* Only the status detail shows audio levels; skip the copy otherwise. */
+    if (s_ui.status_detail.bar_l == NULL) {
+        return;
+    }
+
     audio_levels_t a = {0};
     const bool running = (audio_analysis_get_levels(&a) == ESP_OK) && a.running;
-    int percent = 0;
-    char text[24];
-
-    if (running) {
-        percent = dbfs_to_percent(a.dbfs_avg);
-        snprintf(text, sizeof(text), "%.1f dBFS", a.dbfs_avg);
-    } else {
-        snprintf(text, sizeof(text), "no signal");
-    }
-
-    if (s_ui.status.bar != NULL) {
-        lv_bar_set_value(s_ui.status.bar, percent, LV_ANIM_OFF);
-    }
-    if (s_ui.status.dbfs != NULL) {
-        lv_label_set_text(s_ui.status.dbfs, text);
-    }
-
     if (s_ui.status_detail.bar_l != NULL) {
         lv_bar_set_value(s_ui.status_detail.bar_l,
                          running ? dbfs_to_percent(a.dbfs_l) : 0, LV_ANIM_OFF);
@@ -1736,123 +1274,28 @@ static void update_status_audio(void)
 /* Lights                                                                    */
 /* ------------------------------------------------------------------------- */
 
-static bool light_entity_configured(const light_ui_t *light)
-{
-    const char *entity = ha_client_light_entity(light->index);
-    return entity != NULL && entity[0] != '\0';
-}
-
-static const char *light_state_text(const light_ui_t *light)
-{
-    if (!light_entity_configured(light) || !ha_client_configured()) {
-        return "UNSET";
-    }
-
-    const ha_state_t state = ha_client_state();
-    if (state == HA_OFFLINE) {
-        return "OFFLINE";
-    }
-    if (light->pending) {
-        return "PENDING";
-    }
-    if (light->remote_valid) {
-        return light->remote_on ? "ON" : "OFF";
-    }
-    if (state == HA_CONNECTED) {
-        return "SYNCING";
-    }
-    return "CONNECTING";
-}
-
-static uint32_t light_state_color(const char *state_text)
-{
-    if (strcmp(state_text, "ON") == 0) {
-        return COLOR_GREEN;
-    }
-    if (strcmp(state_text, "OFF") == 0) {
-        return COLOR_MUTED;
-    }
-    if (strcmp(state_text, "OFFLINE") == 0) {
-        return COLOR_RED;
-    }
-    if (strcmp(state_text, "UNSET") == 0) {
-        return COLOR_DIM;
-    }
-    return COLOR_AMBER;
-}
-
-static const char *light_hint_text(const light_ui_t *light)
-{
-    if (!ha_client_configured()) {
-        return "HA offline - local preview";
-    }
-    if (!light_entity_configured(light)) {
-        return "entity not configured";
-    }
-
-    const ha_state_t state = ha_client_state();
-    if (state == HA_OFFLINE) {
-        return "HA offline - local preview";
-    }
-    if (light->pending) {
-        return "sent - waiting for HA";
-    }
-    if (state == HA_CONNECTED) {
-        return light->remote_valid ? "HA connected" : "HA syncing";
-    }
-    return "HA connecting - local preview";
-}
-
-static bool light_supports_rgb(const light_ui_t *light)
+bool light_supports_rgb(const light_ui_t *light)
 {
     return (light->color_modes &
             (HA_COLOR_MODE_HS | HA_COLOR_MODE_RGB | HA_COLOR_MODE_XY |
              HA_COLOR_MODE_RGBW | HA_COLOR_MODE_RGBWW)) != 0;
 }
 
-static bool light_supports_temp(const light_ui_t *light)
+bool light_supports_temp(const light_ui_t *light)
 {
     return (light->color_modes & HA_COLOR_MODE_COLOR_TEMP) != 0 &&
            light->max_color_temp_k > light->min_color_temp_k;
 }
 
-/* The first two quick swatches (Warm Amber, Pure White) are white-temperature
- * presets, not RGB: the bulb's dedicated white channel is much brighter than
- * mixing RGB to white, which otherwise looks dim. */
-static bool quick_swatch_is_white(int swatch)
+void light_active_rgb(const light_ui_t *light, uint8_t out_rgb[3])
 {
-    return swatch == 0 || swatch == 1;
-}
-
-static int quick_swatch_kelvin(int swatch)
-{
-    return swatch == 0 ? QUICK_SWATCH_WARM_K : QUICK_SWATCH_WHITE_K;
-}
-
-static void section_show(lv_obj_t *section, bool show)
-{
-    if (section == NULL) {
+    /* A light in color_temp mode shows its Kelvin, as the White tab does
+     * (HA's rgb_color for it, or a stale colour, would not). */
+    if (light->color_mode == HA_COLOR_MODE_COLOR_TEMP &&
+        light_supports_temp(light)) {
+        ui_theme_kelvin_to_rgb(light->color_temp_k, out_rgb);
         return;
     }
-    if (show) {
-        lv_obj_remove_flag(section, LV_OBJ_FLAG_HIDDEN);
-    } else {
-        lv_obj_add_flag(section, LV_OBJ_FLAG_HIDDEN);
-    }
-}
-
-static const char *light_display_name(const light_ui_t *light, char *buf,
-                                      size_t size)
-{
-    if (light->name[0] != '\0') {
-        return light->name;
-    }
-    snprintf(buf, size, "LIGHT %d", light->index);
-    return buf;
-}
-
-static void light_active_rgb(const light_ui_t *light, uint8_t out_rgb[3])
-{
     const bool rgb_set =
         light_supports_rgb(light) &&
         (light->rgb[0] > 8 || light->rgb[1] > 8 || light->rgb[2] > 8);
@@ -1870,49 +1313,26 @@ static void light_active_rgb(const light_ui_t *light, uint8_t out_rgb[3])
     out_rgb[2] = 180;
 }
 
-static uint32_t light_active_color(const light_ui_t *light, uint32_t tick)
+/* The names bulbs report for "no effect" (ha_client already maps none,
+ * off and null to ""). */
+static bool effect_is_none(const char *effect)
 {
-    if (light->script_running && light->script_mode == HA_SCRIPT_ANIMATE) {
-        const lv_color_t c =
-            lv_color_hsv_to_rgb((uint16_t)((tick * 6u) % 360u), 100, 100);
-        return ((uint32_t)c.red << 16) | ((uint32_t)c.green << 8) | c.blue;
+    if (effect[0] == '\0') {
+        return true;
     }
-    if (!light->on) {
-        return UI_COLOR_BORDER;
-    }
-
-    uint8_t rgb[3];
-    light_active_rgb(light, rgb);
-    return ((uint32_t)rgb[0] << 16) | ((uint32_t)rgb[1] << 8) | rgb[2];
-}
-
-static uint32_t light_preview_color(const light_ui_t *light)
-{
-    uint8_t rgb[3];
-    light_active_rgb(light, rgb);
-    return ((uint32_t)rgb[0] << 16) | ((uint32_t)rgb[1] << 8) | rgb[2];
-}
-
-static int palette_match_index(uint32_t color)
-{
-    const int r = (int)((color >> 16) & 0xffu);
-    const int g = (int)((color >> 8) & 0xffu);
-    const int b = (int)(color & 0xffu);
-    int best = -1;
-    int best_dist = 1 << 30;
-
-    for (int i = 0; i < LIGHT_PALETTE_COUNT; i++) {
-        const int dr = r - (int)k_full_palette[i][0];
-        const int dg = g - (int)k_full_palette[i][1];
-        const int db = b - (int)k_full_palette[i][2];
-        const int dist = dr * dr + dg * dg + db * db;
-        if (dist < best_dist) {
-            best_dist = dist;
-            best = i;
+    static const char *const k_none[] = {"none", "off", "null", "solid",
+                                         "unknown"};
+    for (size_t i = 0; i < sizeof(k_none) / sizeof(k_none[0]); i++) {
+        if (strcasecmp(effect, k_none[i]) == 0) {
+            return true;
         }
     }
-    /* Only show a selection ring when the color is visually close. */
-    return best_dist <= (16 * 16 * 3) ? best : -1;
+    return false;
+}
+
+bool light_bulb_effect_active(const light_ui_t *light)
+{
+    return light->on && !effect_is_none(light->effect);
 }
 
 static void rgb_to_hsv(const uint8_t rgb[3], int *hue, int *sat)
@@ -1945,169 +1365,7 @@ static void rgb_to_hsv(const uint8_t rgb[3], int *hue, int *sat)
     }
 }
 
-static void light_style_power_button(lv_obj_t *btn, lv_obj_t *label,
-                                     const light_ui_t *light, uint32_t color)
-{
-    if (btn != NULL) {
-        if (light->on) {
-            lv_obj_set_style_bg_color(btn, lv_color_hex(color), 0);
-            lv_obj_set_style_bg_grad_color(btn, lv_color_hex(color), 0);
-            lv_obj_set_style_bg_opa(btn, LV_OPA_COVER, 0);
-            lv_obj_set_style_border_color(btn, lv_color_hex(0xFFFFFF), 0);
-            lv_obj_set_style_shadow_width(btn, 18, 0);
-            lv_obj_set_style_shadow_ofs_x(btn, 0, 0);
-            lv_obj_set_style_shadow_ofs_y(btn, 0, 0);
-            lv_obj_set_style_shadow_color(btn, lv_color_hex(color), 0);
-            lv_obj_set_style_shadow_opa(btn, LV_OPA_60, 0);
-        } else {
-            lv_obj_set_style_bg_color(btn, lv_color_hex(UI_COLOR_ELEVATED), 0);
-            lv_obj_set_style_bg_grad_color(btn,
-                                           lv_color_hex(UI_COLOR_ELEVATED), 0);
-            lv_obj_set_style_border_color(btn,
-                                          lv_color_hex(UI_COLOR_BORDER_HI), 0);
-            lv_obj_set_style_shadow_width(btn, 0, 0);
-            lv_obj_set_style_shadow_opa(btn, LV_OPA_TRANSP, 0);
-        }
-    }
-    if (label != NULL) {
-        lv_obj_set_style_text_color(
-            label, lv_color_hex(light->on ? UI_COLOR_BG : COLOR_MUTED), 0);
-    }
-}
-
-/* One place for every runtime color: accent bar, card border, ambient glow,
- * power buttons, slider indicators and the free-choice picker preview. */
-static void light_apply_styles(light_ui_t *light, uint32_t color)
-{
-    if (light->applied_valid && light->applied_color == color &&
-        light->applied_on == light->on) {
-        return;
-    }
-    light->applied_valid = true;
-    light->applied_color = color;
-    light->applied_on = light->on;
-
-    const bool on = light->on;
-    const uint32_t accent = on ? color : UI_COLOR_BORDER;
-
-    if (light->accent != NULL) {
-        lv_obj_set_style_bg_color(light->accent, lv_color_hex(accent), 0);
-        light->accent_color = accent;
-    }
-    if (light->color_dot != NULL) {
-        const uint32_t dot = on ? color : UI_COLOR_DIM;
-        lv_obj_set_style_bg_color(light->color_dot, lv_color_hex(dot), 0);
-        light->dot_color = dot;
-    }
-    if (light->card != NULL) {
-        lv_obj_set_style_border_color(light->card, lv_color_hex(accent), 0);
-    }
-    if (light->ambient != NULL) {
-        lv_obj_set_style_bg_color(light->ambient, lv_color_hex(color), 0);
-        lv_obj_set_style_bg_opa(
-            light->ambient, on ? LV_OPA_20 : LV_OPA_TRANSP, 0);
-    }
-    if (light->slider != NULL) {
-        lv_obj_set_style_bg_color(
-            light->slider, lv_color_hex(on ? color : UI_COLOR_CYAN),
-            LV_PART_INDICATOR);
-    }
-    if (light->detail_slider != NULL) {
-        lv_obj_set_style_bg_color(
-            light->detail_slider, lv_color_hex(on ? color : UI_COLOR_CYAN),
-            LV_PART_INDICATOR);
-    }
-    light_style_power_button(light->power_btn, light->power_icon, light, color);
-    light_style_power_button(light->detail_power_btn,
-                             light->detail_power_label, light, color);
-
-    const uint32_t preview = light_preview_color(light);
-    if (light->detail_color_preview != NULL) {
-        lv_obj_set_style_bg_color(light->detail_color_preview,
-                                  lv_color_hex(preview), 0);
-        lv_obj_set_style_shadow_color(light->detail_color_preview,
-                                      lv_color_hex(preview), 0);
-    }
-    if (light->detail_rgb_hex != NULL) {
-        char hex[8];
-        snprintf(hex, sizeof(hex), "#%02X%02X%02X",
-                 (unsigned)((preview >> 16) & 0xffu),
-                 (unsigned)((preview >> 8) & 0xffu),
-                 (unsigned)(preview & 0xffu));
-        lv_label_set_text(light->detail_rgb_hex, hex);
-    }
-    if (light->detail_sat_slider != NULL) {
-        lv_obj_set_style_bg_grad_color(light->detail_sat_slider,
-                                       lv_color_hex(preview), LV_PART_MAIN);
-    }
-
-    const int match = palette_match_index(preview);
-    for (int i = 0; i < LIGHT_PALETTE_COUNT; i++) {
-        if (light->detail_palette_tiles[i] == NULL) {
-            continue;
-        }
-        lv_obj_set_style_border_color(
-            light->detail_palette_tiles[i],
-            lv_color_hex(i == match ? 0xFFFFFF : UI_COLOR_BORDER), 0);
-    }
-
-    /* Keep the continuous hue/saturation sliders in sync unless the user is
-     * currently dragging them. */
-    if (light->detail_hue_slider != NULL &&
-        light->detail_sat_slider != NULL &&
-        !lv_obj_has_state(light->detail_hue_slider, LV_STATE_PRESSED) &&
-        !lv_obj_has_state(light->detail_sat_slider, LV_STATE_PRESSED)) {
-        uint8_t rgb[3];
-        int hue = 0;
-        int sat = 0;
-        light_active_rgb(light, rgb);
-        rgb_to_hsv(rgb, &hue, &sat);
-        light->hue = hue;
-        light->sat = sat;
-        const bool applying = light->applying;
-        light->applying = true;
-        lv_slider_set_value(light->detail_hue_slider, hue, LV_ANIM_OFF);
-        lv_slider_set_value(light->detail_sat_slider, sat, LV_ANIM_OFF);
-        light->applying = applying;
-    }
-}
-
-static void light_update_accent(light_ui_t *light, uint32_t tick)
-{
-    light_apply_styles(light, light_active_color(light, tick));
-}
-
-static void light_style_fx_button(lv_obj_t *btn, lv_obj_t *label, bool active,
-                                  uint32_t color)
-{
-    if (btn == NULL) {
-        return;
-    }
-    lv_obj_set_style_bg_color(btn,
-                              lv_color_hex(active ? color : UI_COLOR_ELEVATED),
-                              0);
-    lv_obj_set_style_border_color(
-        btn, lv_color_hex(active ? color : UI_COLOR_BORDER_HI), 0);
-    if (label != NULL) {
-        lv_obj_set_style_text_color(
-            label, lv_color_hex(active ? UI_COLOR_BG : COLOR_TEXT), 0);
-    }
-}
-
-static void light_style_state_pill(light_ui_t *light, const char *text,
-                                   uint32_t color)
-{
-    if (light->state_pill != NULL) {
-        ui_theme_pill_set(light->state_pill, light->state, text, tint(color, 5),
-                          color, color);
-    }
-    if (light->detail_state_pill != NULL) {
-        ui_theme_pill_set(light->detail_state_pill, light->detail_state, text,
-                          tint(color, 5), color, color);
-    }
-}
-
-static int cycle_mask_count(uint8_t mask)
+int cycle_mask_count(uint8_t mask)
 {
     int count = 0;
     for (int i = 0; i < CARD_QUICK_COLORS; i++) {
@@ -2133,245 +1391,270 @@ static int cycle_next_index(uint8_t mask, int from)
     return from;
 }
 
-static void light_refresh(light_ui_t *light)
+void light_refresh(light_ui_t *light)
 {
-    const char *state_text = light_state_text(light);
-    const uint32_t state_color = light_state_color(state_text);
-    const char *hint = light_hint_text(light);
-    char name_buf[16];
-    const int pct = light->brightness * 100 / 255;
+    home_tile_render(light->index);
+    room_render(light->index);
+}
 
-    if (light->title != NULL) {
-        lv_label_set_text(light->title,
-                          light_display_name(light, name_buf, sizeof(name_buf)));
-    }
-    if (light->detail_title != NULL) {
-        lv_label_set_text(light->detail_title,
-                          light_display_name(light, name_buf, sizeof(name_buf)));
-    }
-    light_style_state_pill(light, state_text, state_color);
+/* ---- Pending fields (F5) -------------------------------------------------- */
 
-    if (light->power_label != NULL) {
-        lv_label_set_text(light->power_label, light->on ? "TURN OFF" : "TURN ON");
-    }
-    if (light->brightness_label != NULL) {
-        lv_label_set_text_fmt(light->brightness_label, "%d (%d%%)",
-                              light->brightness, pct);
-    }
-    if (light->hint != NULL) {
-        lv_label_set_text(light->hint, hint);
-    }
+#define PEND_WINDOW_MS 5000u
+/* A realtime drag send keeps its window (F4). */
+#define PEND_REALTIME_MS 2500u
+/* A no-op command (HA already reported the sent value, so it sends no
+ * event) clears this long after the last send. */
+#define PEND_SETTLE_MS 600u
 
-    if (light->orb != NULL) {
-        uint8_t rgb[3];
-        light_active_rgb(light, rgb);
-        ui_theme_fixture_icon_set(light->orb, light->on, rgb);
-    }
-    if (light->detail_orb != NULL) {
-        uint8_t rgb[3];
-        light_active_rgb(light, rgb);
-        ui_theme_fixture_icon_set(light->detail_orb, light->on, rgb);
-    }
-    if (light->detail_pct != NULL) {
-        lv_label_set_text_fmt(light->detail_pct, "%d%%", pct);
-    }
+static int iabs(int v)
+{
+    return v < 0 ? -v : v;
+}
 
-    if (light->fx_pill != NULL) {
-        light_update_fx_pill(light);
-    }
-
-    if (light->detail_power_label != NULL) {
-        lv_label_set_text(light->detail_power_label,
-                          light->on ? "TURN OFF" : "TURN ON");
-    }
-    if (light->detail_brightness_label != NULL) {
-        lv_label_set_text_fmt(light->detail_brightness_label, "%d (%d%%)",
-                              light->brightness, pct);
-    }
-    if (light->detail_hint != NULL) {
-        lv_label_set_text(light->detail_hint, hint);
-    }
-
-    const bool supports_temp = light_supports_temp(light);
-    const bool supports_rgb = light_supports_rgb(light);
-    const bool supports_effect = light->effect_count > 0;
-    const bool supports_script = light->script_available;
-
-    section_show(light->detail_color_temp, supports_temp);
-    section_show(light->detail_color_section, supports_rgb);
-    /* The firmware animations need RGB; the Tuya panel holds effects and the
-     * HA scene script. */
-    section_show(light->detail_script_section, supports_rgb);
-    section_show(light->detail_effect_section,
-                 supports_effect || supports_script);
-
-    light->applying = true;
-    if (light->slider != NULL &&
-        !lv_obj_has_state(light->slider, LV_STATE_PRESSED)) {
-        lv_slider_set_value(light->slider, light->brightness, LV_ANIM_OFF);
-    }
-    if (light->detail_slider != NULL &&
-        !lv_obj_has_state(light->detail_slider, LV_STATE_PRESSED)) {
-        lv_slider_set_value(light->detail_slider, light->brightness,
-                            LV_ANIM_OFF);
-    }
-
-    if (supports_temp) {
-        int min_k = light->min_color_temp_k > 0 ? light->min_color_temp_k : 2700;
-        int max_k = light->max_color_temp_k > min_k ? light->max_color_temp_k
-                                                    : 6500;
-        int value = light->color_temp_k;
-        if (value < min_k) {
-            value = min_k;
-        } else if (value > max_k) {
-            value = max_k;
-        }
-        if (light->detail_temp_slider != NULL) {
-            lv_slider_set_range(light->detail_temp_slider, min_k, max_k);
-            if (!lv_obj_has_state(light->detail_temp_slider,
-                                  LV_STATE_PRESSED)) {
-                lv_slider_set_value(light->detail_temp_slider, value,
-                                    LV_ANIM_OFF);
-            }
-        }
-        if (light->detail_temp_value != NULL) {
-            lv_label_set_text_fmt(light->detail_temp_value, "%dK", value);
+/* HA reports rgb_color at full value, so colours compare at full value. */
+static bool rgb_close(const uint8_t a[3], const uint8_t b[3])
+{
+    const int ma = a[0] > a[1] ? (a[0] > a[2] ? a[0] : a[2])
+                               : (a[1] > a[2] ? a[1] : a[2]);
+    const int mb = b[0] > b[1] ? (b[0] > b[2] ? b[0] : b[2])
+                               : (b[1] > b[2] ? b[1] : b[2]);
+    for (int c = 0; c < 3; c++) {
+        const int fa = ma > 0 ? a[c] * 255 / ma : 0;
+        const int fb = mb > 0 ? b[c] * 255 / mb : 0;
+        if (iabs(fa - fb) > 8) {
+            return false;
         }
     }
-    light->applying = false;
+    return true;
+}
 
-    for (int i = 0; i < HA_EFFECT_COUNT; i++) {
-        if (light->detail_effect_labels[i] == NULL) {
-            continue;
-        }
-        if (i < light->effect_count && light->effects[i][0] != '\0') {
-            lv_label_set_text(light->detail_effect_labels[i], light->effects[i]);
-            lv_obj_remove_flag(lv_obj_get_parent(light->detail_effect_labels[i]),
-                               LV_OBJ_FLAG_HIDDEN);
-        } else {
-            lv_obj_add_flag(lv_obj_get_parent(light->detail_effect_labels[i]),
-                            LV_OBJ_FLAG_HIDDEN);
-        }
+static void pend_arm(pend_t *p, uint8_t bits, uint32_t window_ms)
+{
+    const uint32_t now = lv_tick_get();
+    const uint32_t until = now + window_ms;
+    if (p->mask == 0 || (int32_t)(until - p->until_ms) > 0) {
+        p->until_ms = until;
     }
-    if (light->detail_effect_status != NULL) {
-        lv_label_set_text_fmt(light->detail_effect_status, "Effect: %s",
-                              light->effect[0] ? light->effect : "off");
-    }
+    p->mask |= bits;
+    p->sent_ms = now;
+}
 
-    const bool scene_active =
-        light->script_running && light->script_mode == HA_SCRIPT_SCENE;
-    if (light->detail_scene_label != NULL) {
-        lv_label_set_text(light->detail_scene_label,
-                          scene_active ? "STOP SCENE" : "SCENE");
+/* The bits whose sent value HA's report `r` carries. */
+static uint8_t pend_matches(const pend_t *p, const ha_light_report_t *r)
+{
+    uint8_t ok = 0;
+    if (r->on == p->on) {
+        ok |= PEND_POWER;
     }
-    light_style_fx_button(light->detail_scene_btn, light->detail_scene_label,
-                          scene_active, COLOR_AMBER);
+    if (r->on && r->brightness >= 0 &&
+        iabs(r->brightness - p->brightness) <= 3) {
+        ok |= PEND_BRI;
+    }
+    if (r->color_temp_k > 0 && iabs(r->color_temp_k - p->kelvin) <= 100) {
+        ok |= PEND_TEMP;
+    }
+    if (rgb_close(r->rgb, p->rgb)) {
+        ok |= PEND_RGB;
+    }
+    if (strcasecmp(r->effect, p->effect) == 0 ||
+        (effect_is_none(r->effect) && effect_is_none(p->effect))) {
+        ok |= PEND_EFFECT;
+    }
+    if (r->script_running == p->script) {
+        ok |= PEND_SCRIPT;
+    }
+    return ok;
+}
 
-    /* Smart FX toggles follow the firmware animation mode. */
-    light_style_fx_button(light->detail_mic_btn, light->detail_mic_label,
-                          light->local_fx == LOCAL_FX_MIC_RHYTHM,
-                          UI_COLOR_PURPLE);
-    light_style_fx_button(light->detail_cycle_btn, light->detail_cycle_label,
-                          light->local_fx == LOCAL_FX_RAINBOW, UI_COLOR_CYAN);
+static uint32_t pend_report_seq(const ha_light_state_t *s, int bit)
+{
+    return (1u << bit) == PEND_SCRIPT ? s->script_report_seq : s->report_seq;
+}
 
-    /* Chosen cycle colors read as a thick white selection ring. */
-    for (int i = 0; i < CARD_QUICK_COLORS; i++) {
-        if (light->detail_cycle_chips[i] == NULL) {
-            continue;
-        }
-        const bool chosen = (light->cycle_mask & (1u << i)) != 0;
-        lv_obj_set_style_border_width(light->detail_cycle_chips[i],
-                                      chosen ? 3 : 1, 0);
-        lv_obj_set_style_border_color(
-            light->detail_cycle_chips[i],
-            lv_color_hex(chosen ? 0xFFFFFF : UI_COLOR_BORDER), 0);
-    }
-    /* The Smart FX slider is dual-purpose: mic sensitivity for MIC RHYTHM and
-     * the per-transition fade duration for COLOR CYCLE. */
-    if (light->detail_fx_title != NULL) {
-        lv_label_set_text(light->detail_fx_title,
-                          light->local_fx == LOCAL_FX_RAINBOW
-                              ? "FADE TIME"
-                              : "MIC SENSITIVITY");
-    }
-    if (light->detail_fx_slider != NULL) {
-        const bool cycle = light->local_fx == LOCAL_FX_RAINBOW;
-        const bool was_applying = light->applying;
-        light->applying = true;
-        if (cycle) {
-            lv_slider_set_range(light->detail_fx_slider, CYCLE_FADE_MS_MIN,
-                                CYCLE_FADE_MS_MAX);
-            if (!lv_obj_has_state(light->detail_fx_slider, LV_STATE_PRESSED)) {
-                lv_slider_set_value(light->detail_fx_slider,
-                                    light->cycle_fade_ms, LV_ANIM_OFF);
-            }
-        } else {
-            lv_slider_set_range(light->detail_fx_slider, 10, 100);
-            if (!lv_obj_has_state(light->detail_fx_slider, LV_STATE_PRESSED)) {
-                lv_slider_set_value(light->detail_fx_slider,
-                                    light->mic_sensitivity, LV_ANIM_OFF);
-            }
-        }
-        light->applying = was_applying;
-    }
-    if (light->detail_fx_value_label != NULL) {
-        if (light->local_fx == LOCAL_FX_RAINBOW) {
-            lv_label_set_text_fmt(light->detail_fx_value_label, "%d.%ds",
-                                  light->cycle_fade_ms / 1000,
-                                  (light->cycle_fade_ms % 1000) / 100);
-        } else {
-            lv_label_set_text_fmt(light->detail_fx_value_label, "%d%%",
-                                  light->mic_sensitivity);
+/* Stamp the bits about to be sent with HA's report counters now (only a
+ * later report confirms them) and keep `noop` for each: every send of the
+ * bit in this pending episode carried the value HA last reported. */
+static void pend_stamp(pend_t *p, uint8_t bits, const ha_light_state_t *s)
+{
+    const uint8_t was = p->mask;
+    const uint8_t same = pend_matches(p, &s->reported);
+    p->noop = (uint8_t)((p->noop & was & ~bits) |
+                        (p->noop & was & bits & same) |
+                        (bits & ~was & same));
+    for (int b = 0; b < PEND_BIT_COUNT; b++) {
+        if ((bits & (1u << b)) != 0) {
+            p->seq[b] = pend_report_seq(s, b);
         }
     }
+}
 
-    if (light->detail_script_status != NULL) {
-        char status[96];
-        uint32_t color = COLOR_MUTED;
-        switch (light->local_fx) {
-        case LOCAL_FX_MIC_RHYTHM:
-            snprintf(status, sizeof(status),
-                     "MIC RHYTHM - sens %d%% - beats step the chosen colors",
-                     light->mic_sensitivity);
-            color = UI_COLOR_PURPLE;
-            break;
-        case LOCAL_FX_RAINBOW:
-            snprintf(status, sizeof(status),
-                     "COLOR CYCLE - %d colors, %d.%ds fade",
-                     cycle_mask_count(light->cycle_mask),
-                     light->cycle_fade_ms / 1000,
-                     (light->cycle_fade_ms % 1000) / 100);
-            color = UI_COLOR_CYAN;
-            break;
-        default:
-            if (light->script_running) {
-                strlcpy(status,
-                        light->script_mode == HA_SCRIPT_SCENE
-                            ? "HA scene running - tap SCENE to stop"
-                            : "HA animation running - tap SCENE to stop",
-                        sizeof(status));
-                color = UI_COLOR_PURPLE;
-            } else {
-                strlcpy(status,
-                        "Pick cycle colors, then tap MIC RHYTHM or COLOR CYCLE",
-                        sizeof(status));
-            }
-            break;
-        }
-        label_set_if_changed(light->detail_script_status, status);
-        lv_obj_set_style_text_color(light->detail_script_status,
-                                    lv_color_hex(color), 0);
+/* Clear the bits HA confirms, or all of them once the window ran out.
+ * Only HA's own reports count (s->reported, s->report_seq), never the
+ * optimistic values ha_client writes after a POST:
+ *   - a report after the bit's send that carries the sent value clears it;
+ *   - a report after the send with another value is a stale echo (an
+ *     earlier drag position): the bit stays and the pull does not adopt it;
+ *   - a no-op bit (HA already had the value, so it sends no event) clears
+ *     PEND_SETTLE_MS after the last send if HA still reports that value.
+ * A scene script runs and ends on its own, possibly between two pulls: any
+ * report of the script after its start settles that bit. */
+static void pend_settle(pend_t *p, const ha_light_state_t *s, uint32_t now)
+{
+    if (p->mask == 0) {
+        return;
     }
+    if ((int32_t)(now - p->until_ms) >= 0) {
+        p->mask = 0;
+        return;
+    }
+    const uint8_t match = pend_matches(p, &s->reported);
+    uint8_t fresh = 0;
+    for (int b = 0; b < PEND_BIT_COUNT; b++) {
+        if ((p->mask & (1u << b)) != 0 && pend_report_seq(s, b) != p->seq[b]) {
+            fresh |= (uint8_t)(1u << b);
+        }
+    }
+    uint8_t ok = match & fresh;
+    if (p->script && p->script_mode == (uint8_t)HA_SCRIPT_SCENE) {
+        ok |= fresh & PEND_SCRIPT;
+    }
+    if ((uint32_t)(now - p->sent_ms) >= PEND_SETTLE_MS) {
+        ok |= match & p->noop;
+    }
+    p->mask &= (uint8_t)~ok;
+}
 
-    light_update_accent(light, s_ticks);
+/* Record what a command sent (the caller already set the optimistic state). */
+static void light_pend(light_ui_t *light, uint8_t bits, uint32_t window_ms)
+{
+    pend_t *p = &light->pend;
+    ha_light_state_t state;
+    memset(&state, 0, sizeof(state));
+    (void)ha_client_get_light(light->index, &state);
+    /* A report already in (the echo of the previous send) confirms what
+     * it matches first: restamping would wait for a newer one that an
+     * unchanged value never gets. */
+    pend_settle(p, &state, lv_tick_get());
+    if ((bits & PEND_POWER) != 0) {
+        p->on = light->on;
+    }
+    if ((bits & PEND_BRI) != 0) {
+        p->brightness = light->brightness;
+    }
+    if ((bits & PEND_TEMP) != 0) {
+        p->kelvin = light->color_temp_k;
+    }
+    if ((bits & PEND_RGB) != 0) {
+        memcpy(p->rgb, light->rgb, sizeof(p->rgb));
+    }
+    if ((bits & PEND_EFFECT) != 0) {
+        strlcpy(p->effect, light->effect, sizeof(p->effect));
+    }
+    if ((bits & PEND_SCRIPT) != 0) {
+        p->script = light->script_running;
+        p->script_mode = (uint8_t)light->script_mode;
+    }
+    pend_stamp(p, bits, &state);
+    if ((bits & PEND_BRI) != 0) {
+        light->bri_restore = false; /* the user's level went out */
+    }
+    pend_arm(p, bits, window_ms);
+    light->pending = true;
+}
+
+/* Any manual color action leaves the firmware animation. The bulb is left
+ * at the FX's last level (Mic rhythm pulses it, and ha_client keeps that as
+ * the light's brightness), so the next command restores the user's level
+ * explicitly (bri_restore). */
+static void light_stop_local_fx(light_ui_t *light)
+{
+    if (light->local_fx == LOCAL_FX_NONE) {
+        return;
+    }
+    light->local_fx = LOCAL_FX_NONE;
+    light->mic_env = 0.0f;
+    light->mic_ref_db = 0.0f;
+    light->bri_restore = true;
+}
+
+/* White / colour commands: with the user's level after a local FX
+ * (bri_restore, PEND_BRI), else at the light's current level. */
+static esp_err_t light_send_temp(const light_ui_t *light, int kelvin)
+{
+    return light->bri_restore
+               ? ha_client_set_light_temp_brightness(light->index, kelvin,
+                                                     light->brightness)
+               : ha_client_set_light_temp(light->index, kelvin);
+}
+
+static esp_err_t light_send_rgb(const light_ui_t *light)
+{
+    return light->bri_restore
+               ? ha_client_set_light_rgb_brightness(
+                     light->index, light->rgb[0], light->rgb[1],
+                     light->rgb[2], light->brightness)
+               : ha_client_set_light_rgb(light->index, light->rgb[0],
+                                         light->rgb[1], light->rgb[2]);
+}
+
+static uint8_t light_restore_bits(const light_ui_t *light)
+{
+    return light->bri_restore ? PEND_BRI : 0;
+}
+
+bool light_fx_drives(const light_ui_t *light)
+{
+    return light->local_fx != LOCAL_FX_NONE || light->script_running ||
+           light_bulb_effect_active(light);
+}
+
+/* Switch a running HA fx script off (optimistic, PEND_SCRIPT). */
+static void light_script_off(light_ui_t *light)
+{
+    if (light->script_running &&
+        ha_client_stop_script(light->index) == ESP_OK) {
+        light->script_running = false;
+        light_pend(light, PEND_SCRIPT, PEND_WINDOW_MS);
+    }
+}
+
+/* F6: a manual White/Color change or a bulb effect leaves every running
+ * animation, the firmware FX and the HA script. */
+static void light_leave_fx(light_ui_t *light)
+{
+    light_stop_local_fx(light);
+    light_script_off(light);
+}
+
+/* F3: HA saw the light go off from outside (wall switch, HA, another app).
+ * The FX engine re-sends on=true every 120-300 ms, faster than the pull, so
+ * only this counter can tell; the off is adopted even over a pending on. */
+static void light_external_off(light_ui_t *light)
+{
+    light_stop_local_fx(light);
+    light->on = false;
+    light->pend.mask &= (uint8_t)~(PEND_POWER | PEND_BRI);
 }
 
 static void light_pull(light_ui_t *light)
 {
     ha_light_state_t state;
     const uint32_t now = lv_tick_get();
+    const bool got = ha_client_get_light(light->index, &state);
 
-    if (ha_client_get_light(light->index, &state) && state.available) {
+    if (got) {
+        if (light->off_seq_valid && state.external_off_seq != light->off_seq) {
+            light_external_off(light);
+        }
+        light->off_seq = state.external_off_seq;
+        light->off_seq_valid = true;
+        if (!state.available) {
+            /* F3: an unavailable light cannot follow the animation. */
+            light_stop_local_fx(light);
+        }
+    }
+
+    if (got && state.available) {
         light->remote_valid = true;
         light->remote_on = state.on;
 
@@ -2390,64 +1673,63 @@ static void light_pull(light_ui_t *light)
         light->effect_count = state.effect_count;
         memcpy(light->effects, state.effects, sizeof(light->effects));
         light->script_available = state.script_available;
-        light->script_running = state.script_running;
-        light->script_mode = state.script_mode;
 
-        if (light->pending) {
-            const bool matches = (state.on == light->on) &&
-                                 (!state.on || state.brightness == light->brightness);
-            const bool expired = (int32_t)(now - light->pending_until_ms) >= 0;
-            if (matches || expired) {
-                light->pending = false;
-            }
+        pend_settle(&light->pend, &state, now);
+        const uint8_t mask = light->pend.mask;
+        if ((mask & PEND_SCRIPT) == 0) {
+            light->script_running = state.script_running;
+            light->script_mode = state.script_mode;
         }
 
-        const bool dragging =
-            (light->slider != NULL &&
-             lv_obj_has_state(light->slider, LV_STATE_PRESSED)) ||
-            (light->detail_slider != NULL &&
-             lv_obj_has_state(light->detail_slider, LV_STATE_PRESSED)) ||
-            (light->detail_temp_slider != NULL &&
-             lv_obj_has_state(light->detail_temp_slider, LV_STATE_PRESSED)) ||
-            (light->detail_hue_slider != NULL &&
-             lv_obj_has_state(light->detail_hue_slider, LV_STATE_PRESSED)) ||
-            (light->detail_sat_slider != NULL &&
-             lv_obj_has_state(light->detail_sat_slider, LV_STATE_PRESSED));
-        if (!light->pending && !dragging &&
-            light->local_fx == LOCAL_FX_NONE) {
-            light->on = state.on;
-            light->brightness = state.brightness;
-            if (state.color_temp_k > 0) {
+        /* Per field (F5); nothing while a finger drags or the firmware FX
+         * owns the colour and level. */
+        if (!light->dragging && light->local_fx == LOCAL_FX_NONE) {
+            if ((mask & PEND_POWER) == 0) {
+                light->on = state.on;
+            }
+            /* After a local FX the light's level in HA is the FX's last
+             * one; while the panel has it off, keep the user's level for
+             * the next power-on (bri_restore). */
+            if ((mask & PEND_BRI) == 0 &&
+                !(light->bri_restore && !light->on)) {
+                light->brightness = state.brightness;
+            }
+            if ((mask & PEND_TEMP) == 0 && state.color_temp_k > 0) {
                 light->color_temp_k = state.color_temp_k;
             }
-            memcpy(light->rgb, state.rgb, sizeof(light->rgb));
-            strlcpy(light->effect, state.effect, sizeof(light->effect));
+            if ((mask & PEND_RGB) == 0) {
+                memcpy(light->rgb, state.rgb, sizeof(light->rgb));
+                /* hue/sat follow the adopted color (moved here from the
+                 * v2.3 detail styling, section 8.1). */
+                rgb_to_hsv(light->rgb, &light->hue, &light->sat);
+            }
+            if ((mask & (PEND_TEMP | PEND_RGB)) == 0 && state.color_mode != 0) {
+                light->color_mode = state.color_mode;
+            }
+            if ((mask & PEND_EFFECT) == 0) {
+                strlcpy(light->effect, state.effect, sizeof(light->effect));
+            }
         }
     } else {
         light->remote_valid = false;
-        if (light->pending && (int32_t)(now - light->pending_until_ms) >= 0) {
-            light->pending = false;
+        if ((int32_t)(now - light->pend.until_ms) >= 0) {
+            light->pend.mask = 0;
         }
     }
+    light->pending = light->pend.mask != 0;
 }
 
-static void light_command_queued(light_ui_t *light, esp_err_t err)
+/* A command went to the HA queue: its bits stay pending for the window. */
+static void light_command_queued(light_ui_t *light, esp_err_t err,
+                                 uint8_t bits)
 {
-    light->pending = (err == ESP_OK);
-    if (light->pending) {
-        light->pending_until_ms = lv_tick_get() + 5000;
+    if (err == ESP_OK) {
+        light_pend(light, bits, PEND_WINDOW_MS);
     }
-}
-
-/* Any manual color action leaves the firmware animation. */
-static void light_stop_local_fx(light_ui_t *light)
-{
-    if (light->local_fx == LOCAL_FX_NONE) {
-        return;
+    /* Any manual light change clears the scene selection ring (8.5). */
+    if (!s_scene_applying) {
+        s_active_scene = -1;
     }
-    light->local_fx = LOCAL_FX_NONE;
-    light->mic_env = 0.0f;
-    light->mic_ref_db = 0.0f;
 }
 
 /* Throttled live slider update: at most one command every 130 ms while the
@@ -2460,388 +1742,347 @@ static bool light_realtime_due(light_ui_t *light)
         return false;
     }
     light->last_realtime_send_ms = now;
-    light->pending = false;
-    /* Stale WebSocket echoes from an earlier position must not jump the
-     * slider or color backwards while the drag lasts. */
-    light->pending_until_ms = now + 2500u;
     return true;
 }
 
-static void light_power_cb(lv_event_t *e)
+/* F4: a drag send stays pending for 2.5 s, so stale WebSocket echoes from
+ * an earlier position cannot jump the slider or color backwards. */
+static void light_realtime_sent(light_ui_t *light, esp_err_t err,
+                                uint8_t bits)
 {
-    light_ui_t *light = (light_ui_t *)lv_event_get_user_data(e);
-    if (light == NULL) {
-        return;
+    if (err == ESP_OK) {
+        light_pend(light, bits, PEND_REALTIME_MS);
     }
+}
 
+void light_toggle_power(light_ui_t *light)
+{
     light->on = !light->on;
     if (!light->on) {
-        light_stop_local_fx(light);
+        /* As All off (F1): an animation would only switch it back on. */
+        light_leave_fx(light);
+    } else if (light->brightness * 100 < 5 * 255) {
+        /* A tile dragged to the bottom keeps a near-zero level; power on
+         * at a usable 60 % instead of an invisible glow. */
+        light->brightness = 153;
     }
     /* Queued by the HA client; this call never performs HTTP on the LVGL task. */
-    light_command_queued(light, ha_client_set_light(light->index, light->on,
-                                                     light->brightness));
-    light_refresh(light);
-}
-
-static void light_slider_cb(lv_event_t *e)
-{
-    light_ui_t *light = (light_ui_t *)lv_event_get_user_data(e);
-    if (light == NULL || light->applying) {
-        return;
-    }
-
-    lv_obj_t *slider = lv_event_get_target(e);
-    light->brightness = (int)lv_slider_get_value(slider);
-
-    if (lv_event_get_code(e) == LV_EVENT_RELEASED) {
-        const bool turn_on = light->on || light->brightness > 0;
-        light->on = turn_on;
-        light->last_realtime_send_ms = lv_tick_get();
-        light_command_queued(light, ha_client_set_light(light->index, turn_on,
-                                                         light->brightness));
-    } else if (light_realtime_due(light)) {
-        /* Realtime brightness while the finger moves. */
-        light->on = light->on || light->brightness > 0;
-        (void)ha_client_set_light(light->index, light->on, light->brightness);
-    }
-    light_refresh(light);
-}
-
-static void light_temp_cb(lv_event_t *e)
-{
-    light_ui_t *light = (light_ui_t *)lv_event_get_user_data(e);
-    if (light == NULL || light->applying) {
-        return;
-    }
-
-    lv_obj_t *slider = lv_event_get_target(e);
-    light->color_temp_k = (int)lv_slider_get_value(slider);
-
-    if (lv_event_get_code(e) == LV_EVENT_RELEASED) {
-        light->on = true;
-        light->last_realtime_send_ms = lv_tick_get();
-        light_command_queued(
-            light, ha_client_set_light_temp(light->index, light->color_temp_k));
-    } else if (light_realtime_due(light)) {
-        light->on = true;
-        light_stop_local_fx(light);
-        (void)ha_client_set_light_temp(light->index, light->color_temp_k);
-    }
-    light_refresh(light);
-}
-
-static void light_brightness_preset_cb(lv_event_t *e)
-{
-    const int packed = (int)(intptr_t)lv_event_get_user_data(e);
-    const int index = LIGHT_CTX_INDEX(packed);
-    const int percent = LIGHT_CTX_VALUE(packed);
-    if (index < 0 || index >= HA_LIGHT_COUNT) {
-        return;
-    }
-
-    light_ui_t *light = &s_lights[index];
-    light->brightness = percent * 255 / 100;
-    light->on = true;
-    light_command_queued(light, ha_client_set_light(index, true,
-                                                     light->brightness));
-    light_refresh(light);
-}
-
-static void light_quick_color_cb(lv_event_t *e)
-{
-    const int packed = (int)(intptr_t)lv_event_get_user_data(e);
-    const int index = LIGHT_CTX_INDEX(packed);
-    const int swatch = LIGHT_CTX_VALUE(packed);
-    if (index < 0 || index >= HA_LIGHT_COUNT || swatch < 0 ||
-        swatch >= CARD_QUICK_COLORS) {
-        return;
-    }
-
-    light_ui_t *light = &s_lights[index];
-    light_stop_local_fx(light);
-    if (quick_swatch_is_white(swatch)) {
-        /* Use the dedicated white channel for a bright, dim-free white. */
-        light->color_temp_k = quick_swatch_kelvin(swatch);
-        ui_theme_kelvin_to_rgb(light->color_temp_k, light->rgb);
-        light->on = true;
-        light_command_queued(
-            light, ha_client_set_light_temp(index, light->color_temp_k));
-    } else {
-        memcpy(light->rgb, k_quick_palette[swatch], sizeof(light->rgb));
-        light->on = true;
-        light_command_queued(light,
-                             ha_client_set_light_rgb(index, light->rgb[0],
-                                                     light->rgb[1],
-                                                     light->rgb[2]));
-    }
-    light_refresh(light);
-}
-
-static void light_palette_cb(lv_event_t *e)
-{
-    const int packed = (int)(intptr_t)lv_event_get_user_data(e);
-    const int index = LIGHT_CTX_INDEX(packed);
-    const int tile = LIGHT_CTX_VALUE(packed);
-    if (index < 0 || index >= HA_LIGHT_COUNT || tile < 0 ||
-        tile >= LIGHT_PALETTE_COUNT) {
-        return;
-    }
-
-    light_ui_t *light = &s_lights[index];
-    light_stop_local_fx(light);
-    memcpy(light->rgb, k_full_palette[tile], sizeof(light->rgb));
-    light->on = true;
     light_command_queued(light,
-                         ha_client_set_light_rgb(index, light->rgb[0],
-                                                 light->rgb[1],
-                                                 light->rgb[2]));
-    light_refresh(light);
+                         ha_client_set_light(light->index, light->on,
+                                             light->brightness),
+                         light->on ? PEND_POWER | PEND_BRI : PEND_POWER);
 }
 
-static void light_hsv_slider_cb(lv_event_t *e)
+void light_set_brightness_pct(light_ui_t *light, int pct, bool commit)
 {
-    light_ui_t *light = (light_ui_t *)lv_event_get_user_data(e);
-    if (light == NULL || light->applying) {
+    if (pct < 0) {
+        pct = 0;
+    } else if (pct > 100) {
+        pct = 100;
+    }
+
+    const bool on = pct > 0;
+    if (on) {
+        const int level = pct * 255 / 100;
+        light->brightness = level < 1 ? 1 : level;
+    } else {
+        /* 0 means off (F2). The last level is kept for the next power-on;
+         * an animation would only switch the bulb back on. */
+        light_leave_fx(light);
+    }
+    light->on = on;
+
+    if (on && light->local_fx != LOCAL_FX_NONE) {
+        /* Brightness never stops a running FX: the slider sets its base,
+         * which the engine uses from its next step. The FX owns the level
+         * HA reports (Mic rhythm pulses it), so nothing goes pending; the
+         * base is sent once now so a quiet room still sees the change. */
+        const bool due = commit || light_realtime_due(light);
+        if (commit) {
+            light->last_realtime_send_ms = lv_tick_get();
+        }
+        if (due) {
+            (void)ha_client_set_light(light->index, true, light->brightness);
+        }
+        if (!s_scene_applying) {
+            s_active_scene = -1;
+        }
         return;
     }
 
-    int hue = light->hue;
-    int sat = light->sat;
-    if (light->detail_hue_slider != NULL) {
-        hue = (int)lv_slider_get_value(light->detail_hue_slider);
+    const int bri = on ? light->brightness : 0;
+    const uint8_t bits = on ? PEND_POWER | PEND_BRI : PEND_POWER;
+    if (commit) {
+        light->last_realtime_send_ms = lv_tick_get();
+        light_command_queued(light, ha_client_set_light(light->index, on, bri),
+                             bits);
+    } else if (light_realtime_due(light)) {
+        light_realtime_sent(light, ha_client_set_light(light->index, on, bri),
+                            bits);
     }
-    if (light->detail_sat_slider != NULL) {
-        sat = (int)lv_slider_get_value(light->detail_sat_slider);
+}
+
+/* White at a Kelvin value (moved from the v2.3 temperature slider). */
+void light_set_kelvin(light_ui_t *light, int kelvin, bool commit)
+{
+    const int min_k =
+        light->min_color_temp_k > 0 ? light->min_color_temp_k : 2700;
+    const int max_k =
+        light->max_color_temp_k > min_k ? light->max_color_temp_k : 6500;
+    if (kelvin < min_k) {
+        kelvin = min_k;
+    } else if (kelvin > max_k) {
+        kelvin = max_k;
     }
+
+    light_leave_fx(light);
+    light->color_temp_k = kelvin;
+    light->color_mode = HA_COLOR_MODE_COLOR_TEMP;
+    ui_theme_kelvin_to_rgb(kelvin, light->rgb);
+    /* hue/sat follow, or the Color tab and pick_tab() read a stale hue. */
+    rgb_to_hsv(light->rgb, &light->hue, &light->sat);
+    light->effect[0] = '\0';
+    light->on = true;
+    const uint8_t bits =
+        PEND_POWER | PEND_TEMP | PEND_EFFECT | light_restore_bits(light);
+    if (commit) {
+        light->last_realtime_send_ms = lv_tick_get();
+        light_command_queued(light, light_send_temp(light, kelvin), bits);
+    } else if (light_realtime_due(light)) {
+        light_realtime_sent(light, light_send_temp(light, kelvin), bits);
+    }
+}
+
+/* Full-saturation color at a hue (moved from the v2.3 HSV sliders). */
+void light_set_hue(light_ui_t *light, int hue, bool commit)
+{
     if (hue < 0) {
         hue = 0;
     } else if (hue > 359) {
         hue = 359;
     }
-    if (sat < 0) {
-        sat = 0;
-    } else if (sat > 100) {
-        sat = 100;
-    }
 
+    light_leave_fx(light);
     light->hue = hue;
-    light->sat = sat;
-    const lv_color_t c = lv_color_hsv_to_rgb((uint16_t)hue, (uint8_t)sat, 100);
+    light->sat = 100;
+    const lv_color_t c = lv_color_hsv_to_rgb((uint16_t)hue, 100, 100);
     light->rgb[0] = c.red;
     light->rgb[1] = c.green;
     light->rgb[2] = c.blue;
+    light->color_mode = HA_COLOR_MODE_RGB;
+    light->effect[0] = '\0';
     light->on = true;
-
-    if (lv_event_get_code(e) == LV_EVENT_RELEASED) {
-        /* Always commit the final finger position. */
+    const uint8_t bits =
+        PEND_POWER | PEND_RGB | PEND_EFFECT | light_restore_bits(light);
+    if (commit) {
         light->last_realtime_send_ms = lv_tick_get();
-        light_command_queued(light,
-                             ha_client_set_light_rgb(light->index, light->rgb[0],
-                                                     light->rgb[1],
-                                                     light->rgb[2]));
+        light_command_queued(light, light_send_rgb(light), bits);
     } else if (light_realtime_due(light)) {
-        light_stop_local_fx(light);
-        (void)ha_client_set_light_rgb(light->index, light->rgb[0],
-                                      light->rgb[1], light->rgb[2]);
+        light_realtime_sent(light, light_send_rgb(light), bits);
     }
-    light_refresh(light);
 }
 
-static void light_effect_cb(lv_event_t *e)
+/* Built-in bulb effect (moved from the v2.3 EFFECT buttons). No "none"
+ * effect name is portable, so ending one sends the steady state instead.
+ * PEND_EFFECT keeps the old effect name from flashing back for a tick. */
+void light_bulb_effect(light_ui_t *light, const char *effect, bool white)
 {
-    const int packed = (int)(intptr_t)lv_event_get_user_data(e);
-    const int index = LIGHT_CTX_INDEX(packed);
-    const int effect = LIGHT_CTX_VALUE(packed);
-    if (index < 0 || index >= HA_LIGHT_COUNT || effect < 0 ||
-        effect >= HA_EFFECT_COUNT) {
-        return;
-    }
-
-    light_ui_t *light = &s_lights[index];
-    if (effect >= light->effect_count || light->effects[effect][0] == '\0') {
-        return;
-    }
-    light_stop_local_fx(light);
-    strlcpy(light->effect, light->effects[effect], sizeof(light->effect));
+    light_leave_fx(light);
     light->on = true;
-    light_command_queued(light, ha_client_set_light_effect(index, light->effect));
-    light_refresh(light);
-}
-
-static void light_script_cb(lv_event_t *e)
-{
-    const int packed = (int)(intptr_t)lv_event_get_user_data(e);
-    const int index = LIGHT_CTX_INDEX(packed);
-    const ha_script_mode_t mode = (ha_script_mode_t)LIGHT_CTX_VALUE(packed);
-    if (index < 0 || index >= HA_LIGHT_COUNT) {
+    if (effect != NULL && effect[0] != '\0') {
+        if (light->bri_restore) {
+            /* The effect command takes the light's current level, so the
+             * user's level goes first (one slot ahead in the queue). */
+            light_command_queued(light,
+                                 ha_client_set_light(light->index, true,
+                                                     light->brightness),
+                                 PEND_POWER | PEND_BRI);
+        }
+        strlcpy(light->effect, effect, sizeof(light->effect));
+        light_command_queued(
+            light, ha_client_set_light_effect(light->index, light->effect),
+            PEND_POWER | PEND_EFFECT);
         return;
     }
 
-    light_ui_t *light = &s_lights[index];
+    light->effect[0] = '\0';
+    if (white && light_supports_temp(light)) {
+        light->color_mode = HA_COLOR_MODE_COLOR_TEMP;
+        light_command_queued(light,
+                             light_send_temp(light, light->color_temp_k),
+                             PEND_POWER | PEND_TEMP | PEND_EFFECT |
+                                 light_restore_bits(light));
+    } else if (light_supports_rgb(light)) {
+        light->color_mode = HA_COLOR_MODE_RGB;
+        light_command_queued(light, light_send_rgb(light),
+                             PEND_POWER | PEND_RGB | PEND_EFFECT |
+                                 light_restore_bits(light));
+    } else {
+        light_command_queued(light,
+                             ha_client_set_light(light->index, true,
+                                                 light->brightness),
+                             PEND_POWER | PEND_BRI);
+    }
+}
+
+/* HA fx script (moved from the v2.3 SCENE button). PEND_SCRIPT keeps the
+ * optimistic state until HA reports it (F7). */
+void light_script_start(light_ui_t *light, ha_script_mode_t mode)
+{
     light_stop_local_fx(light);
-    esp_err_t err;
+    s_active_scene = -1;
     if (light->script_running && light->script_mode == mode) {
-        err = ha_client_stop_script(index);
-        if (err == ESP_OK) {
-            light->script_running = false;
+        return;
+    }
+    if (ha_client_run_script(light->index, mode) == ESP_OK) {
+        light->script_running = true;
+        light->script_mode = mode;
+        light_pend(light, PEND_SCRIPT, PEND_WINDOW_MS);
+    }
+}
+
+void light_script_stop(light_ui_t *light)
+{
+    s_active_scene = -1;
+    light_script_off(light);
+}
+
+/* Start a firmware animation (shared by the FX buttons and the scenes). The
+ * user's brightness stays; only a light that is off or at 0 starts at 200. */
+static void light_start_local_fx(light_ui_t *light, local_fx_mode_t mode)
+{
+    /* The engine owns colour and level from now on (the pull adopts
+     * neither during an FX): a bit armed just before (a scene's colour)
+     * could never match and would hide the FX pill behind "Sending...". */
+    light->pend.mask &= (uint8_t)~(PEND_BRI | PEND_TEMP | PEND_RGB |
+                                   PEND_EFFECT);
+    light->pending = light->pend.mask != 0;
+    if (!light->on || light->brightness <= 0) {
+        light->brightness = 200;
+    }
+    light->local_fx = mode;
+    light->on = true;
+    light->color_mode = HA_COLOR_MODE_RGB;
+    light->effect[0] = '\0';
+    light->mic_env = 0.0f;
+    light->mic_ref_db = 0.0f;
+    light->last_fx_send_ms = 0;
+    light->last_beat_ms = 0;
+    if (light->cycle_fade_ms <= 0) {
+        light->cycle_fade_ms = CYCLE_FADE_MS_DEFAULT;
+    }
+    if (mode == LOCAL_FX_RAINBOW) {
+        memcpy(light->cycle_from_rgb, light->rgb, sizeof(light->rgb));
+        light->cycle_step = cycle_next_index(light->cycle_mask, -1);
+        memcpy(light->cycle_to_rgb, k_quick_palette[light->cycle_step],
+               sizeof(light->cycle_to_rgb));
+        light->cycle_fade_start_ms = lv_tick_get();
+    }
+    /* A running HA fx script would fight the local animation for the same
+     * bulb, so switch it off first. */
+    light_script_off(light);
+}
+
+fx_row_t light_fx_row(const light_ui_t *light)
+{
+    if (light->local_fx == LOCAL_FX_RAINBOW) {
+        return FX_ROW_CYCLE;
+    }
+    if (light->local_fx == LOCAL_FX_MIC_RHYTHM) {
+        return FX_ROW_MIC;
+    }
+    if (light->script_running) {
+        return FX_ROW_HA;
+    }
+    if (light_bulb_effect_active(light)) {
+        return FX_ROW_BULB;
+    }
+    return FX_ROW_OFF;
+}
+
+/* Effects panel rows, like the v2.3 SMART FX / SCENE / EFFECT buttons. */
+void light_fx_select(light_ui_t *light, fx_row_t row, bool white)
+{
+    s_active_scene = -1;
+    switch (row) {
+    case FX_ROW_CYCLE:
+    case FX_ROW_MIC: {
+        const local_fx_mode_t mode =
+            row == FX_ROW_CYCLE ? LOCAL_FX_RAINBOW : LOCAL_FX_MIC_RHYTHM;
+        if (light->local_fx != mode) {
+            light_start_local_fx(light, mode);
         }
-    } else {
-        err = ha_client_run_script(index, mode);
-        if (err == ESP_OK) {
-            light->script_running = true;
-            light->script_mode = mode;
+        break;
+    }
+    case FX_ROW_HA:
+        if (!light->script_running) {
+            light_script_start(light, HA_SCRIPT_SCENE);
         }
-    }
-    light_refresh(light);
-}
-
-static const char *local_fx_pill_text(const light_ui_t *light)
-{
-    switch (light->local_fx) {
-    case LOCAL_FX_MIC_RHYTHM:
-        return "FX: MIC";
-    case LOCAL_FX_RAINBOW:
-        return "FX: CYCLE";
+        break;
+    case FX_ROW_BULB:
+        if (!light_bulb_effect_active(light) && light->effect_count > 0 &&
+            light->effects[0][0] != '\0') {
+            light_bulb_effect(light, light->effects[0], white);
+        }
+        break;
     default:
-        return NULL;
-    }
-}
-
-static uint32_t local_fx_color(local_fx_mode_t mode)
-{
-    switch (mode) {
-    case LOCAL_FX_MIC_RHYTHM:
-        return UI_COLOR_PURPLE;
-    case LOCAL_FX_RAINBOW:
-        return UI_COLOR_CYAN;
-    default:
-        return UI_COLOR_PURPLE;
-    }
-}
-
-/* Compact card pill: firmware animation first, then the HA script state. */
-static void light_update_fx_pill(light_ui_t *light)
-{
-    if (light->fx_pill == NULL) {
-        return;
-    }
-    const char *text = local_fx_pill_text(light);
-    if (text == NULL && light->script_running) {
-        text = light->script_mode == HA_SCRIPT_ANIMATE ? "FX: ANIM"
-                                                       : "FX: SCENE";
-    }
-    if (text == NULL) {
-        lv_obj_add_flag(light->fx_pill, LV_OBJ_FLAG_HIDDEN);
-        return;
-    }
-    lv_obj_remove_flag(light->fx_pill, LV_OBJ_FLAG_HIDDEN);
-
-    const char *current =
-        light->fx_label != NULL ? lv_label_get_text(light->fx_label) : NULL;
-    if (current != NULL && strcmp(current, text) == 0) {
-        return;
-    }
-    const uint32_t color = light->local_fx != LOCAL_FX_NONE
-                               ? local_fx_color(light->local_fx)
-                               : UI_COLOR_PURPLE;
-    ui_theme_pill_set(light->fx_pill, light->fx_label, text, tint(color, 6),
-                      color, color);
-}
-
-static void light_local_fx_cb(lv_event_t *e)
-{
-    const int packed = (int)(intptr_t)lv_event_get_user_data(e);
-    const int index = LIGHT_CTX_INDEX(packed);
-    const local_fx_mode_t mode = (local_fx_mode_t)LIGHT_CTX_VALUE(packed);
-    if (index < 0 || index >= HA_LIGHT_COUNT) {
-        return;
-    }
-
-    light_ui_t *light = &s_lights[index];
-    if (light->local_fx == mode) {
         light_stop_local_fx(light);
-    } else {
-        light->local_fx = mode;
-        light->on = true;
-        light->mic_env = 0.0f;
-        light->mic_ref_db = 0.0f;
-        light->last_fx_send_ms = 0;
-        light->last_beat_ms = 0;
-        if (light->cycle_fade_ms <= 0) {
-            light->cycle_fade_ms = CYCLE_FADE_MS_DEFAULT;
+        light_script_stop(light);
+        /* Off on a light that is on always sends the steady White/Color
+         * state: some integrations report effect null while an effect
+         * still runs, and the command is idempotent. */
+        if (light->on) {
+            light_bulb_effect(light, NULL, white);
         }
-        if (mode == LOCAL_FX_RAINBOW) {
-            memcpy(light->cycle_from_rgb, light->rgb, sizeof(light->rgb));
-            light->cycle_step = cycle_next_index(light->cycle_mask, -1);
-            memcpy(light->cycle_to_rgb, k_quick_palette[light->cycle_step],
-                   sizeof(light->cycle_to_rgb));
-            light->cycle_fade_start_ms = lv_tick_get();
-        }
-        if (light->brightness < 60) {
-            light->brightness = 120;
-        }
-        /* A running HA fx script would fight the local animation for the same
-         * bulb, so switch it off first. */
-        if (light->script_running &&
-            ha_client_stop_script(index) == ESP_OK) {
-            light->script_running = false;
-        }
+        break;
     }
-    light_refresh(light);
 }
 
 /* Toggle one palette color in/out of the cycle (minimum two remain). */
-static void light_cycle_chip_cb(lv_event_t *e)
+bool light_cycle_toggle(light_ui_t *light, int chip)
 {
-    const int packed = (int)(intptr_t)lv_event_get_user_data(e);
-    const int index = LIGHT_CTX_INDEX(packed);
-    const int chip = LIGHT_CTX_VALUE(packed);
-    if (index < 0 || index >= HA_LIGHT_COUNT || chip < 0 ||
-        chip >= CARD_QUICK_COLORS) {
-        return;
+    if (chip < 0 || chip >= CARD_QUICK_COLORS) {
+        return false;
     }
-
-    light_ui_t *light = &s_lights[index];
     const uint8_t bit = (uint8_t)(1u << chip);
     if ((light->cycle_mask & bit) != 0) {
         if (cycle_mask_count(light->cycle_mask) <= 2) {
-            return; /* at least two colors must stay selected */
+            return false; /* at least two colors must stay selected */
         }
         light->cycle_mask &= (uint8_t)~bit;
     } else {
         light->cycle_mask |= bit;
     }
     light->cycle_step = cycle_next_index(light->cycle_mask, -1);
-    light_refresh(light);
+    return true;
 }
 
-static void light_fx_slider_cb(lv_event_t *e)
+void light_set_cycle_fade(light_ui_t *light, int ms)
 {
-    light_ui_t *light = (light_ui_t *)lv_event_get_user_data(e);
-    if (light == NULL || light->applying) {
-        return;
+    if (ms < CYCLE_FADE_MS_MIN) {
+        ms = CYCLE_FADE_MS_MIN;
+    } else if (ms > CYCLE_FADE_MS_MAX) {
+        ms = CYCLE_FADE_MS_MAX;
     }
-    lv_obj_t *slider = lv_event_get_target(e);
-    int value = (int)lv_slider_get_value(slider);
-    if (light->local_fx == LOCAL_FX_RAINBOW) {
-        /* COLOR CYCLE active: this slider is the fade duration. */
-        if (value < CYCLE_FADE_MS_MIN) {
-            value = CYCLE_FADE_MS_MIN;
-        } else if (value > CYCLE_FADE_MS_MAX) {
-            value = CYCLE_FADE_MS_MAX;
-        }
-        light->cycle_fade_ms = value;
-    } else {
-        /* MIC RHYTHM (or idle): this slider is the mic sensitivity. */
-        if (value < 10) {
-            value = 10;
-        } else if (value > 100) {
-            value = 100;
-        }
-        light->mic_sensitivity = value;
+    light->cycle_fade_ms = ms;
+}
+
+void light_set_mic_sensitivity(light_ui_t *light, int pct)
+{
+    if (pct < MIC_SENSITIVITY_MIN) {
+        pct = MIC_SENSITIVITY_MIN;
+    } else if (pct > MIC_SENSITIVITY_MAX) {
+        pct = MIC_SENSITIVITY_MAX;
     }
-    light_refresh(light);
+    light->mic_sensitivity = pct;
+}
+
+const uint8_t *dash_cycle_rgb(int i)
+{
+    if (i < 0 || i >= CARD_QUICK_COLORS) {
+        i = 0;
+    }
+    return k_quick_palette[i];
 }
 
 /* -55 .. -12 dBFS -> 0 .. 1 loudness for color and brightness mapping. */
@@ -2856,10 +2097,20 @@ static float dbfs_to_loudness(float dbfs)
     return level;
 }
 
-/* 10 Hz preview, throttled HA writes. Runs from the dashboard LVGL timer. */
-static void update_local_light_fx(uint32_t tick)
+/* MIC RHYTHM pulses around the user's level (0.6x quiet .. 1.4x loud)
+ * instead of replacing it, so the brightness slider still sets how bright
+ * the room is. While a finger drags it, base already is the dragged value. */
+static int mic_level(int base, float loudness)
 {
-    static audio_features_t features;
+    const int level = (int)((float)base * (0.6f + 0.8f * loudness) + 0.5f);
+    return level < 1 ? 1 : level > 255 ? 255 : level;
+}
+
+/* 10 Hz preview, throttled HA writes. Runs from the dashboard LVGL timer. */
+static void update_local_light_fx(void)
+{
+    /* U5: only the levels snapshot, not the 2.2 KB feature struct. */
+    audio_levels_t levels;
 
     bool any_mic = false;
     for (int i = 0; i < HA_LIGHT_COUNT; i++) {
@@ -2868,9 +2119,9 @@ static void update_local_light_fx(uint32_t tick)
             break;
         }
     }
-    const bool have_audio =
-        any_mic && audio_analysis_get_features(&features) == ESP_OK &&
-        features.levels.running;
+    const bool have_audio = any_mic &&
+                            audio_analysis_get_levels(&levels) == ESP_OK &&
+                            levels.running;
 
     for (int i = 0; i < HA_LIGHT_COUNT; i++) {
         light_ui_t *light = &s_lights[i];
@@ -2879,9 +2130,10 @@ static void update_local_light_fx(uint32_t tick)
         }
 
         const uint32_t now = lv_tick_get();
+        bool sent = false;
 
         if (light->local_fx == LOCAL_FX_MIC_RHYTHM) {
-            const float avg = have_audio ? features.levels.dbfs_avg : -96.0f;
+            const float avg = have_audio ? levels.dbfs_avg : -96.0f;
             if (light->mic_ref_db == 0.0f) {
                 light->mic_ref_db = avg;
             }
@@ -2909,14 +2161,16 @@ static void update_local_light_fx(uint32_t tick)
                 memcpy(light->rgb, k_quick_palette[light->cycle_step],
                        sizeof(light->rgb));
                 rgb_to_hsv(light->rgb, &light->hue, &light->sat);
-                light->brightness =
-                    90 + (int)(dbfs_to_loudness(light->mic_env) * 165.0f);
                 if ((uint32_t)(now - light->last_fx_send_ms) >=
                     LOCAL_FX_MIC_SEND_MS) {
                     light->last_fx_send_ms = now;
                     (void)ha_client_set_light_rgb_transition(
                         light->index, light->rgb[0], light->rgb[1],
-                        light->rgb[2], light->brightness, 1);
+                        light->rgb[2],
+                        mic_level(light->brightness,
+                                  dbfs_to_loudness(light->mic_env)),
+                        1);
+                    sent = true;
                 }
             }
             light->mic_ref_db += (avg - light->mic_ref_db) * 0.1f;
@@ -2957,12 +2211,11 @@ static void update_local_light_fx(uint32_t tick)
             if ((uint32_t)(now - light->last_fx_send_ms) >=
                 LOCAL_FX_CYCLE_STEP_MS) {
                 light->last_fx_send_ms = now;
-                if (light->brightness < 120) {
-                    light->brightness = 200;
-                }
+                /* The user's level, unchanged (no floor). */
                 (void)ha_client_set_light_rgb_transition(
                     light->index, light->rgb[0], light->rgb[1], light->rgb[2],
                     light->brightness, 0);
+                sent = true;
             }
         }
 
@@ -2970,16 +2223,14 @@ static void update_local_light_fx(uint32_t tick)
 
         /* 10 Hz local preview; the HA echo is ignored while the animation is
          * active (see light_pull()). */
-        light_update_accent(light, tick);
-        if (light->orb != NULL) {
-            ui_theme_fixture_icon_set(light->orb, true, light->rgb);
+        if (sent) {
+            home_tile_render(i);
+            room_render(i);
         }
-        if (light->detail_orb != NULL) {
-            ui_theme_fixture_icon_set(light->detail_orb, true, light->rgb);
-        }
-        light_update_fx_pill(light);
     }
 }
+
+static void sublight_pull(sublight_t *sub);
 
 static void update_lights(void)
 {
@@ -2987,33 +2238,168 @@ static void update_lights(void)
         light_pull(&s_lights[i]);
         light_refresh(&s_lights[i]);
     }
-}
-
-static void all_on_cb(lv_event_t *e)
-{
-    (void)e;
-    for (int i = 0; i < HA_LIGHT_COUNT; i++) {
-        light_ui_t *light = &s_lights[i];
-        light->on = true;
-        if (light->brightness <= 0) {
-            light->brightness = 200;
-        }
-        light_command_queued(light,
-                             ha_client_set_light(i, true, light->brightness));
-        light_refresh(light);
+    for (int i = 0; i < HA_SUBLIGHT_COUNT; i++) {
+        sublight_pull(&s_sublights[i]);
+        room_render_bulb(i);
     }
 }
 
-static void all_off_cb(lv_event_t *e)
+/* F1: everything that would switch a light back on stops first, the
+ * firmware FX and a running HA script. */
+void dash_all_off(void)
 {
-    (void)e;
     for (int i = 0; i < HA_LIGHT_COUNT; i++) {
         light_ui_t *light = &s_lights[i];
+        light_leave_fx(light);
         light->on = false;
         light_command_queued(light,
-                             ha_client_set_light(i, false, light->brightness));
+                             ha_client_set_light(i, false, light->brightness),
+                             PEND_POWER);
         light_refresh(light);
     }
+}
+
+/* ------------------------------------------------------------------------- */
+/* Scenes (docs/UI_V3_SPEC.md section 7)                                     */
+/* ------------------------------------------------------------------------- */
+
+/* USER-EDITABLE: the five home scenes. Rooms in tile order (Quincho, Living,
+ * Cuarto, DJ). Per room: on, brightness %, Kelvin (white) or 0 + hue (full
+ * saturation color), and an optional firmware animation started after the
+ * color. The names must stay short enough for a 185 px button. */
+#define SCENE_OFF {false, 0, 0, 0, LOCAL_FX_NONE}
+#define SCENE_WHITE(pct, k) {true, (pct), (k), 0, LOCAL_FX_NONE}
+#define SCENE_HUE(pct, h) {true, (pct), 0, (h), LOCAL_FX_NONE}
+#define SCENE_HUE_FX(pct, h, fx) {true, (pct), 0, (h), (fx)}
+
+static const dash_scene_t k_scenes[DASH_SCENE_COUNT] = {
+    {"Bright",
+     {SCENE_WHITE(100, 4000), SCENE_WHITE(100, 4000), SCENE_WHITE(100, 4000),
+      SCENE_WHITE(100, 4000)}},
+    {"Asado",
+     {SCENE_WHITE(100, 2700), SCENE_WHITE(50, 2700), SCENE_OFF, SCENE_OFF}},
+    {"Movie",
+     {SCENE_OFF, SCENE_WHITE(15, 2700), SCENE_OFF, SCENE_HUE(20, 250)}},
+    {"Party",
+     {SCENE_HUE_FX(80, 320, LOCAL_FX_RAINBOW), SCENE_HUE(60, 275), SCENE_OFF,
+      SCENE_HUE_FX(100, 188, LOCAL_FX_MIC_RHYTHM)}},
+    {"Night",
+     {SCENE_OFF, SCENE_OFF, SCENE_WHITE(8, 2700), SCENE_OFF}},
+};
+
+const dash_scene_t *dash_scene(int k)
+{
+    if (k < 0 || k >= DASH_SCENE_COUNT) {
+        return NULL;
+    }
+    return &k_scenes[k];
+}
+
+int dash_active_scene(void)
+{
+    return s_active_scene;
+}
+
+/* Every command goes through the HA worker queue; nothing blocks here. */
+void dash_scene_apply(int k)
+{
+    const dash_scene_t *scene = dash_scene(k);
+    if (scene == NULL) {
+        return;
+    }
+
+    s_scene_applying = true;
+    for (int i = 0; i < HA_LIGHT_COUNT; i++) {
+        light_ui_t *light = &s_lights[i];
+        const dash_scene_room_t *room = &scene->room[i];
+
+        /* F1: a room the scene turns off, or gives another colour, leaves
+         * its HA script; the local FX stops unless the scene keeps it. */
+        if (!room->on || light->local_fx != room->fx) {
+            light_stop_local_fx(light);
+        }
+        light_script_off(light);
+        if (!room->on) {
+            light->on = false;
+            light_command_queued(
+                light, ha_client_set_light(i, false, light->brightness),
+                PEND_POWER);
+            light_refresh(light);
+            continue;
+        }
+
+        const int bri = room->pct * 255 / 100;
+        light->brightness = bri < 1 ? 1 : bri;
+        light->on = true;
+        light->effect[0] = '\0';
+
+        /* Colour and level go in one command, so a light that is off never
+         * comes on at its old state first. */
+        esp_err_t err;
+        uint8_t bits = PEND_POWER | PEND_BRI;
+        if (room->kelvin > 0) {
+            light->color_temp_k = room->kelvin;
+            ui_theme_kelvin_to_rgb(light->color_temp_k, light->rgb);
+            rgb_to_hsv(light->rgb, &light->hue, &light->sat);
+            if (light_supports_temp(light)) {
+                light->color_mode = HA_COLOR_MODE_COLOR_TEMP;
+                err = ha_client_set_light_temp_brightness(
+                    i, light->color_temp_k, light->brightness);
+                bits |= PEND_TEMP | PEND_EFFECT;
+            } else if (light_supports_rgb(light)) {
+                light->color_mode = HA_COLOR_MODE_RGB;
+                err = ha_client_set_light_rgb_brightness(
+                    i, light->rgb[0], light->rgb[1], light->rgb[2],
+                    light->brightness);
+                bits |= PEND_RGB | PEND_EFFECT;
+            } else {
+                err = ha_client_set_light(i, true, light->brightness);
+            }
+        } else {
+            const lv_color_t c =
+                lv_color_hsv_to_rgb((uint16_t)room->hue, 100, 100);
+            light->rgb[0] = c.red;
+            light->rgb[1] = c.green;
+            light->rgb[2] = c.blue;
+            light->hue = room->hue;
+            light->sat = 100;
+            if (light_supports_rgb(light)) {
+                light->color_mode = HA_COLOR_MODE_RGB;
+                err = ha_client_set_light_rgb_brightness(
+                    i, light->rgb[0], light->rgb[1], light->rgb[2],
+                    light->brightness);
+                bits |= PEND_RGB | PEND_EFFECT;
+            } else {
+                err = ha_client_set_light(i, true, light->brightness);
+            }
+        }
+        light_command_queued(light, err, bits);
+
+        if (room->fx != LOCAL_FX_NONE && light->local_fx != room->fx) {
+            light_start_local_fx(light, room->fx);
+        }
+        light_refresh(light);
+    }
+    s_scene_applying = false;
+    s_active_scene = k;
+}
+
+light_ui_t *dash_light(int index)
+{
+    if (index < 0 || index >= HA_LIGHT_COUNT) {
+        return NULL;
+    }
+    return &s_lights[index];
+}
+
+const char *dash_room_name(int index)
+{
+    return (index >= 0 && index < HA_LIGHT_COUNT) ? k_room_names[index] : "";
+}
+
+const char *dash_room_members(int index)
+{
+    return (index >= 0 && index < HA_LIGHT_COUNT) ? k_room_members[index] : "";
 }
 
 static void diagnostics_clicked_cb(lv_event_t *e)
@@ -3042,28 +2428,9 @@ static void add_detail_header(lv_obj_t *detail, const char *title)
     ui_theme_label(detail, title, &lv_font_montserrat_28, COLOR_TEXT, 100, 22);
 }
 
-static void detail_toggle_cb(lv_event_t *e)
-{
-    const int kind = (int)(intptr_t)lv_event_get_user_data(e);
-    detail_request_replace(kind);
-}
-
-/* Header with a cyan-bordered view toggle at the right edge. */
-static void add_detail_header_toggle(lv_obj_t *detail, const char *title,
-                                     const char *button_text, int target_kind)
-{
-    add_detail_header(detail, title);
-    lv_obj_t *btn = make_button(detail, button_text, 720, 16, 176, 42,
-                                &lv_font_montserrat_14, detail_toggle_cb,
-                                (void *)(intptr_t)target_kind, NULL);
-    lv_obj_set_style_border_width(btn, 2, 0);
-    lv_obj_set_style_border_color(btn, lv_color_hex(UI_COLOR_CYAN), 0);
-    lv_obj_set_style_bg_color(btn, lv_color_hex(tint(UI_COLOR_CYAN, 6)), 0);
-}
-
 static void build_clock_detail(lv_obj_t *detail)
 {
-    lv_obj_t *card = ui_theme_card(detail, 28, 76, 968, 504);
+    lv_obj_t *card = dash_card(detail, 28, 76, 968, 504);
     ui_theme_accent_bar(card, UI_COLOR_CYAN);
 
     /* Left column: local time & NTP. */
@@ -3164,8 +2531,9 @@ static void build_clock_detail(lv_obj_t *detail)
         make_button(right, "RESET", 314, 316, 136, 58, &lv_font_montserrat_20,
                     timer_reset_cb, NULL, NULL);
 
-    make_button(right, LV_SYMBOL_BELL "  TEST BELL", 20, 386, 430, 56,
-                &lv_font_montserrat_14, timer_test_bell_cb, NULL, NULL);
+    s_ui.clock_detail.timer_test_btn =
+        make_button(right, LV_SYMBOL_BELL "  TEST BELL", 20, 386, 430, 56,
+                    &lv_font_montserrat_14, timer_test_bell_cb, NULL, NULL);
 }
 
 static lv_obj_t *make_centered_label(lv_obj_t *parent, const char *text,
@@ -3184,13 +2552,13 @@ static void build_weather_detail(lv_obj_t *detail)
     memset(s_hourly_cond, 0, sizeof(s_hourly_cond));
     memset(s_daily_cond, 0, sizeof(s_daily_cond));
 
-    lv_obj_t *card = ui_theme_card(detail, 28, 76, 968, 504);
+    lv_obj_t *card = dash_card(detail, 28, 76, 968, 504);
     ui_theme_accent_bar(card, UI_COLOR_CYAN);
 
     /* Top row: current conditions hero + telemetry. */
     lv_obj_t *hero = make_panel(card, 20, 12, 480, 114, UI_COLOR_ELEVATED);
     s_ui.weather_detail.icon =
-        ui_theme_weather_icon_create(hero, 16, 12, 90);
+        ui_theme_weather_icon_create(hero, 16, 12, 90, UI_WX_HERO);
     s_ui.weather_detail.value = ui_theme_label(hero, "--",
                                                &lv_font_montserrat_48,
                                                COLOR_TEXT, 124, 10);
@@ -3240,7 +2608,7 @@ static void build_weather_detail(lv_obj_t *detail)
             make_centered_label(slot, "--:--", &lv_font_montserrat_14,
                                 COLOR_ACCENT, 0, 6, 144);
         s_ui.weather_detail.hourly_icon[i] =
-            ui_theme_weather_icon_create(slot, 48, 26, 48);
+            ui_theme_weather_icon_create(slot, 48, 26, 48, UI_WX_STATIC);
         s_ui.weather_detail.hourly_temp[i] =
             make_centered_label(slot, "--", &lv_font_montserrat_20, COLOR_TEXT,
                                 0, 76, 144);
@@ -3261,7 +2629,7 @@ static void build_weather_detail(lv_obj_t *detail)
             col, i == 0 ? "TODAY" : "--", &lv_font_montserrat_14,
             i == 0 ? COLOR_AMBER : COLOR_TEXT, 0, 6, 122);
         s_ui.weather_detail.daily_icon[i] =
-            ui_theme_weather_icon_create(col, 39, 26, 44);
+            ui_theme_weather_icon_create(col, 39, 26, 44, UI_WX_STATIC);
         s_ui.weather_detail.daily_hi[i] =
             make_centered_label(col, "--", &lv_font_montserrat_20, COLOR_TEXT,
                                 0, 74, 122);
@@ -3273,7 +2641,7 @@ static void build_weather_detail(lv_obj_t *detail)
 
 static void build_status_detail(lv_obj_t *detail)
 {
-    lv_obj_t *net = ui_theme_card(detail, 38, 96, 460, 430);
+    lv_obj_t *net = dash_card(detail, 38, 96, 460, 430);
     ui_theme_accent_bar(net, UI_COLOR_CYAN);
     ui_theme_label(net, "NETWORK", &lv_font_montserrat_20, COLOR_ACCENT, 24, 18);
     s_ui.status_detail.wifi = ui_theme_label(net, "initializing...",
@@ -3302,7 +2670,7 @@ static void build_status_detail(lv_obj_t *detail)
                    "RSSI is sampled every 2 s by wifi_probe.",
                    &lv_font_montserrat_14, COLOR_DIM, 24, 288);
 
-    lv_obj_t *audio = ui_theme_card(detail, 526, 96, 460, 430);
+    lv_obj_t *audio = dash_card(detail, 526, 96, 460, 430);
     ui_theme_accent_bar(audio, UI_COLOR_PURPLE);
     ui_theme_label(audio, "AUDIO  /  ES7210", &lv_font_montserrat_20,
                    COLOR_ACCENT, 24, 18);
@@ -3314,7 +2682,7 @@ static void build_status_detail(lv_obj_t *detail)
                                                COLOR_TEXT, 330, 54);
 
     ui_theme_label(audio, "R", &lv_font_montserrat_14, COLOR_TEXT, 24, 96);
-    s_ui.status_detail.bar_r = make_meter(audio, 52, 98, 260, 16, 0xE879F9);
+    s_ui.status_detail.bar_r = make_meter(audio, 52, 98, 260, 16, UI_COLOR_PURPLE);
     s_ui.status_detail.dbfs_r = ui_theme_label(audio, "-- dBFS",
                                                &lv_font_montserrat_14,
                                                COLOR_TEXT, 330, 94);
@@ -3336,646 +2704,302 @@ static void build_status_detail(lv_obj_t *detail)
                    &lv_font_montserrat_14, COLOR_DIM, 24, 322);
 }
 
-static void build_light_detail(lv_obj_t *detail, int index)
-{
-    light_ui_t *light = &s_lights[index];
-    /* The card/detail widgets are new, so force a full style pass. */
-    light->applied_valid = false;
-
-    lv_obj_t *card = ui_theme_card(detail, 28, 76, 968, 504);
-    ui_theme_accent_bar(card, UI_COLOR_CYAN);
-
-    lv_obj_t *hero = make_panel(card, 24, 12, 440, 112, UI_COLOR_ELEVATED);
-    light->detail_orb =
-        ui_theme_fixture_icon_create(hero, index, 16, 20, 56);
-    light->detail_state_pill = ui_theme_pill(
-        hero, "UNSET", tint(COLOR_AMBER, 5), COLOR_AMBER, COLOR_AMBER,
-        92, 12, 24, &light->detail_state);
-    light->detail_pct = ui_theme_label(hero, "0%", &lv_font_montserrat_28,
-                                       COLOR_TEXT, 92, 40);
-    const char *entity = ha_client_light_entity(index);
-    lv_obj_t *entity_label = ui_theme_label(
-        hero, entity[0] ? entity : "entity not set", &lv_font_montserrat_14,
-        COLOR_MUTED, 92, 74);
-    lv_obj_set_width(entity_label, 180);
-    lv_label_set_long_mode(entity_label, LV_LABEL_LONG_DOT);
-    light->detail_power_btn = make_button(
-        hero, "TURN ON", 280, 28, 144, 56, &lv_font_montserrat_20,
-        light_power_cb, light, &light->detail_power_label);
-
-    /* Left: brightness. */
-    lv_obj_t *bright = make_panel(card, 24, 136, 440, 128,
-                                  UI_COLOR_CARD_ALT);
-    ui_theme_label(bright, "BRIGHTNESS (0-255)", &lv_font_montserrat_14,
-                   COLOR_DIM, 14, 10);
-    light->detail_brightness_label = ui_theme_label(
-        bright, "255 (100%)", &lv_font_montserrat_14, COLOR_TEXT, 14, 8);
-    lv_obj_set_width(light->detail_brightness_label, 412);
-    lv_obj_set_style_text_align(light->detail_brightness_label,
-                                LV_TEXT_ALIGN_RIGHT, 0);
-    light->detail_slider = make_slider(bright, 14, 34, 412, 20, 0, 255,
-                                       light->brightness, light_slider_cb,
-                                       light);
-    static const int preset_pct[4] = { 25, 50, 75, 100 };
-    for (int i = 0; i < 4; i++) {
-        char label[8];
-        snprintf(label, sizeof(label), "%d%%", preset_pct[i]);
-        make_button(bright, label, 14 + i * 104, 66, 96, 40,
-                    &lv_font_montserrat_14, light_brightness_preset_cb,
-                    LIGHT_CTX(index, preset_pct[i]), NULL);
-    }
-
-    /* Left: color temperature. */
-    light->detail_color_temp = make_panel(card, 24, 272, 440, 92,
-                                          UI_COLOR_CARD_ALT);
-    ui_theme_label(light->detail_color_temp, "COLOR TEMPERATURE",
-                   &lv_font_montserrat_14, COLOR_DIM, 14, 8);
-    light->detail_temp_value = ui_theme_label(light->detail_color_temp, "4000K",
-                                              &lv_font_montserrat_20,
-                                              COLOR_TEXT, 340, 4);
-    lv_obj_set_width(light->detail_temp_value, 86);
-    lv_obj_set_style_text_align(light->detail_temp_value, LV_TEXT_ALIGN_RIGHT, 0);
-    light->detail_temp_slider =
-        make_slider(light->detail_color_temp, 14, 32, 412, 20, 2700, 6500,
-                    light->color_temp_k, light_temp_cb, light);
-    lv_obj_set_style_bg_color(light->detail_temp_slider, lv_color_hex(0xF5B26E),
-                              LV_PART_MAIN);
-    lv_obj_set_style_bg_grad_color(light->detail_temp_slider,
-                                   lv_color_hex(0xCDE8FF), LV_PART_MAIN);
-    lv_obj_set_style_bg_grad_dir(light->detail_temp_slider, LV_GRAD_DIR_HOR,
-                                 LV_PART_MAIN);
-    lv_obj_set_style_bg_opa(light->detail_temp_slider, LV_OPA_TRANSP,
-                            LV_PART_INDICATOR);
-    lv_obj_set_style_bg_color(light->detail_temp_slider, lv_color_hex(COLOR_AMBER),
-                              LV_PART_KNOB);
-    ui_theme_label(light->detail_color_temp, "2700K WARM",
-                   &lv_font_montserrat_14, COLOR_DIM, 14, 60);
-    lv_obj_t *cool = ui_theme_label(light->detail_color_temp, "6500K COOL",
-                                    &lv_font_montserrat_14, COLOR_DIM, 300, 60);
-    lv_obj_set_width(cool, 126);
-    lv_obj_set_style_text_align(cool, LV_TEXT_ALIGN_RIGHT, 0);
-
-    light->detail_hint = ui_theme_label(card, "HA offline - local preview",
-                                        &lv_font_montserrat_14, COLOR_MUTED,
-                                        24, 380);
-    lv_obj_set_width(light->detail_hint, 440);
-    lv_label_set_long_mode(light->detail_hint, LV_LABEL_LONG_WRAP);
-
-    /* Right: free-choice color palette, hue/saturation and preview. */
-    light->detail_color_section = make_panel(card, 496, 12, 444, 206,
-                                             UI_COLOR_CARD_ALT);
-    ui_theme_label(light->detail_color_section, "COLOR PALETTE",
-                   &lv_font_montserrat_14, COLOR_DIM, 14, 8);
-    light->detail_rgb_hex = ui_theme_label(
-        light->detail_color_section, "#FFB46B", &lv_font_montserrat_14,
-        COLOR_TEXT, 310, 8);
-    lv_obj_set_width(light->detail_rgb_hex, 120);
-    lv_obj_set_style_text_align(light->detail_rgb_hex, LV_TEXT_ALIGN_RIGHT, 0);
-
-    for (int i = 0; i < LIGHT_PALETTE_COUNT; i++) {
-        light->detail_palette_tiles[i] = make_color_swatch(
-            light->detail_color_section, 14 + (i % 8) * 53,
-            32 + (i / 8) * 48, 48, 42, 10, k_full_palette[i], 2,
-            UI_COLOR_BORDER, light_palette_cb, LIGHT_CTX(index, i));
-    }
-
-    /* Continuous 360 degree hue slider over a 6-segment rainbow bar. */
-    ui_theme_label(light->detail_color_section, "HUE", &lv_font_montserrat_14,
-                   COLOR_DIM, 14, 140);
-    static const uint32_t k_hue_stops[7] = {
-        0xFF0000, 0xFFFF00, 0x00FF00, 0x00FFFF, 0x0000FF, 0xFF00FF, 0xFF0000,
-    };
-    for (int i = 0; i < 6; i++) {
-        make_gradient_strip(light->detail_color_section, 72 + i * 47, 140, 47,
-                            18, k_hue_stops[i], k_hue_stops[i + 1]);
-    }
-    light->detail_hue_slider =
-        make_slider(light->detail_color_section, 72, 138, 282, 22, 0, 359,
-                    light->hue, light_hsv_slider_cb, light);
-    lv_obj_set_style_bg_opa(light->detail_hue_slider, LV_OPA_TRANSP,
-                            LV_PART_MAIN);
-    lv_obj_set_style_bg_opa(light->detail_hue_slider, LV_OPA_TRANSP,
-                            LV_PART_INDICATOR);
-    lv_obj_set_style_bg_color(light->detail_hue_slider,
-                              lv_color_hex(0xFFFFFF), LV_PART_KNOB);
-    lv_obj_set_style_pad_all(light->detail_hue_slider, 4, LV_PART_KNOB);
-
-    /* Continuous saturation slider: gray -> the selected vivid hue. */
-    ui_theme_label(light->detail_color_section, "SAT", &lv_font_montserrat_14,
-                   COLOR_DIM, 14, 178);
-    light->detail_sat_slider =
-        make_slider(light->detail_color_section, 72, 178, 282, 20, 0, 100,
-                    light->sat, light_hsv_slider_cb, light);
-    lv_obj_set_style_bg_color(light->detail_sat_slider,
-                              lv_color_hex(UI_COLOR_MUTED), LV_PART_MAIN);
-    lv_obj_set_style_bg_grad_color(light->detail_sat_slider,
-                                   lv_color_hex(UI_COLOR_CYAN), LV_PART_MAIN);
-    lv_obj_set_style_bg_grad_dir(light->detail_sat_slider, LV_GRAD_DIR_HOR,
-                                 LV_PART_MAIN);
-    lv_obj_set_style_bg_opa(light->detail_sat_slider, LV_OPA_TRANSP,
-                            LV_PART_INDICATOR);
-    lv_obj_set_style_bg_color(light->detail_sat_slider,
-                              lv_color_hex(0xFFFFFF), LV_PART_KNOB);
-
-    /* Live color preview swatch. */
-    light->detail_color_preview =
-        make_panel(light->detail_color_section, 368, 136, 62, 64,
-                   UI_COLOR_CARD_ALT);
-    lv_obj_set_style_radius(light->detail_color_preview, 10, 0);
-    lv_obj_set_style_border_width(light->detail_color_preview, 2, 0);
-    lv_obj_set_style_border_color(light->detail_color_preview,
-                                  lv_color_hex(0xFFFFFF), 0);
-    lv_obj_set_style_shadow_width(light->detail_color_preview, 14, 0);
-    lv_obj_set_style_shadow_ofs_x(light->detail_color_preview, 0, 0);
-    lv_obj_set_style_shadow_ofs_y(light->detail_color_preview, 0, 0);
-    lv_obj_set_style_shadow_opa(light->detail_color_preview, LV_OPA_50, 0);
-
-    /* Smart FX panel: firmware animations driven by the ESP32-P4 itself. */
-    light->detail_script_section = make_panel(card, 496, 224, 444, 190,
-                                              UI_COLOR_CARD_ALT);
-    ui_theme_label(light->detail_script_section,
-                   "SMART FX  /  ESP32-P4 MIC & ANIMATIONS",
-                   &lv_font_montserrat_14, COLOR_DIM, 14, 8);
-    light->detail_mic_btn = make_button(
-        light->detail_script_section, "MIC RHYTHM", 14, 24, 134, 42,
-        &lv_font_montserrat_14, light_local_fx_cb,
-        LIGHT_CTX(index, LOCAL_FX_MIC_RHYTHM), &light->detail_mic_label);
-    light->detail_cycle_btn = make_button(
-        light->detail_script_section, "COLOR CYCLE", 155, 24, 134, 42,
-        &lv_font_montserrat_14, light_local_fx_cb,
-        LIGHT_CTX(index, LOCAL_FX_RAINBOW), &light->detail_cycle_label);
-
-    /* Eight toggleable colors: COLOR CYCLE and MIC RHYTHM step only through
-     * the selected ones (at least two). */
-    for (int i = 0; i < CARD_QUICK_COLORS; i++) {
-        const bool chosen =
-            (light->cycle_mask & (1u << i)) != 0;
-        light->detail_cycle_chips[i] = make_color_swatch(
-            light->detail_script_section, 14 + i * 50, 72, 38, 26, 8,
-            k_quick_palette[i], chosen ? 3 : 1,
-            chosen ? 0xFFFFFF : UI_COLOR_BORDER, light_cycle_chip_cb,
-            LIGHT_CTX(index, i));
-    }
-
-    light->detail_fx_title = ui_theme_label(
-        light->detail_script_section, "MIC SENSITIVITY",
-        &lv_font_montserrat_14, COLOR_DIM, 14, 104);
-    light->detail_fx_value_label = ui_theme_label(
-        light->detail_script_section, "55%", &lv_font_montserrat_14,
-        COLOR_ACCENT, 314, 104);
-    lv_obj_set_width(light->detail_fx_value_label, 100);
-    lv_obj_set_style_text_align(light->detail_fx_value_label,
-                                LV_TEXT_ALIGN_RIGHT, 0);
-    light->detail_fx_slider =
-        make_slider(light->detail_script_section, 14, 120, 400, 16, 10, 100,
-                    light->mic_sensitivity, light_fx_slider_cb, light);
-
-    light->detail_script_status = ui_theme_label(
-        light->detail_script_section,
-        "Pick cycle colors, then tap MIC RHYTHM or COLOR CYCLE",
-        &lv_font_montserrat_14, COLOR_MUTED, 14, 146);
-    lv_obj_set_width(light->detail_script_status, 400);
-    lv_label_set_long_mode(light->detail_script_status, LV_LABEL_LONG_DOT);
-
-    /* Tuya bulb hardware modes plus the HA scene script in one compact row. */
-    light->detail_effect_section = make_panel(card, 496, 422, 444, 66,
-                                              UI_COLOR_CARD_ALT);
-    ui_theme_label(light->detail_effect_section, "TUYA BULB MODE",
-                   &lv_font_montserrat_14, COLOR_DIM, 14, 4);
-    light->detail_effect_status =
-        ui_theme_label(light->detail_effect_section, "Effect: off",
-                       &lv_font_montserrat_14, COLOR_MUTED, 190, 4);
-    lv_obj_set_width(light->detail_effect_status, 240);
-    lv_obj_set_style_text_align(light->detail_effect_status,
-                                LV_TEXT_ALIGN_RIGHT, 0);
-    for (int i = 0; i < HA_EFFECT_COUNT; i++) {
-        make_button(light->detail_effect_section, "EFFECT", 14 + i * 74, 20,
-                    70, 38, &lv_font_montserrat_14, light_effect_cb,
-                    LIGHT_CTX(index, i), &light->detail_effect_labels[i]);
-    }
-    light->detail_scene_btn = make_button(
-        light->detail_effect_section, "SCENE", 318, 20, 112, 38,
-        &lv_font_montserrat_14, light_script_cb,
-        LIGHT_CTX(index, HA_SCRIPT_SCENE), &light->detail_scene_label);
-}
-
 /* ------------------------------------------------------------------------- */
-/* Individual bulbs screen (Quincho 4 bondis / Living 2 veladores)           */
+/* Member bulbs (Quincho 4 bondis / Living 2 veladores, spec 6.3)            */
 /* ------------------------------------------------------------------------- */
 
-static uint32_t sublight_color(const sublight_ui_t *sub)
+sublight_t *dash_sublight(int sub_index)
 {
-    return ((uint32_t)sub->rgb[0] << 16) | ((uint32_t)sub->rgb[1] << 8) |
-           (uint32_t)sub->rgb[2];
+    if (sub_index < 0 || sub_index >= HA_SUBLIGHT_COUNT) {
+        return NULL;
+    }
+    return &s_sublights[sub_index];
 }
 
-static void sublight_style(sublight_ui_t *sub, const char *state_text,
-                           uint32_t state_color)
+int dash_room_bulb_first(int room)
 {
-    const bool on = sub->on;
-    const uint32_t accent = on ? sublight_color(sub) : UI_COLOR_BORDER;
+    return room == 1 ? HA_SUBLIGHT_LIVING_FIRST : 0;
+}
 
-    if (sub->orb != NULL) {
-        ui_theme_fixture_icon_set(sub->orb, on, sub->rgb);
-    }
-    if (sub->panel != NULL) {
-        lv_obj_set_style_border_color(sub->panel, lv_color_hex(accent), 0);
-    }
-    if (sub->state_pill != NULL) {
-        ui_theme_pill_set(sub->state_pill, sub->state_label, state_text,
-                          tint(state_color, 5), state_color, state_color);
-    }
-    if (sub->power_btn != NULL) {
-        lv_obj_set_style_bg_color(
-            sub->power_btn, lv_color_hex(on ? accent : UI_COLOR_ELEVATED), 0);
-        lv_obj_set_style_border_color(
-            sub->power_btn, lv_color_hex(on ? 0xFFFFFF : UI_COLOR_BORDER_HI), 0);
-    }
-    if (sub->power_icon != NULL) {
-        lv_obj_set_style_text_color(
-            sub->power_icon, lv_color_hex(on ? UI_COLOR_BG : COLOR_MUTED), 0);
-    }
+int dash_room_bulb_count(int room)
+{
+    return room == 0   ? HA_SUBLIGHT_QUINCHO_COUNT
+           : room == 1 ? HA_SUBLIGHT_LIVING_COUNT
+                       : 0;
+}
 
-    for (int i = 0; i < CARD_QUICK_COLORS; i++) {
-        if (sub->swatches[i] == NULL) {
-            continue;
-        }
-        const int dr = (int)sub->rgb[0] - (int)k_quick_palette[i][0];
-        const int dg = (int)sub->rgb[1] - (int)k_quick_palette[i][1];
-        const int db = (int)sub->rgb[2] - (int)k_quick_palette[i][2];
-        const bool close = dr * dr + dg * dg + db * db <= (20 * 20 * 3);
-        lv_obj_set_style_border_width(sub->swatches[i], close ? 3 : 1, 0);
-        lv_obj_set_style_border_color(
-            sub->swatches[i],
-            lv_color_hex(close ? 0xFFFFFF : UI_COLOR_BORDER), 0);
+const char *dash_sublight_name(int sub_index)
+{
+    return ha_client_sublight_default_name(sub_index);
+}
+
+bool sublight_supports_rgb(const sublight_t *sub)
+{
+    return (sub->color_modes &
+            (HA_COLOR_MODE_HS | HA_COLOR_MODE_RGB | HA_COLOR_MODE_XY |
+             HA_COLOR_MODE_RGBW | HA_COLOR_MODE_RGBWW)) != 0;
+}
+
+bool sublight_supports_temp(const sublight_t *sub)
+{
+    return (sub->color_modes & HA_COLOR_MODE_COLOR_TEMP) != 0 &&
+           sub->max_color_temp_k > sub->min_color_temp_k;
+}
+
+/* Logic defaults for every member bulb (split out of the v2.3 bulbs
+ * screen builder, section 8.1). */
+static void sublight_state_init(void)
+{
+    memset(s_sublights, 0, sizeof(s_sublights));
+    for (int i = 0; i < HA_SUBLIGHT_COUNT; i++) {
+        sublight_t *sub = &s_sublights[i];
+        sub->sub_index = i;
+        sub->on = false;
+        sub->brightness = 200;
+        sub->color_modes = HA_COLOR_MODE_BRIGHTNESS;
+        sub->min_color_temp_k = 2700;
+        sub->max_color_temp_k = 6500;
+        sub->color_temp_k = 4000;
+        sub->hue = 30;
+        ui_theme_kelvin_to_rgb(4000, sub->rgb);
+        rgb_to_hsv(sub->rgb, NULL, &sub->sat);
     }
 }
 
-static void sublight_refresh(sublight_ui_t *sub)
+/* Adopt HA's state of one bulb (the v2.3 sublight_refresh logic part), per
+ * field as light_pull() (F5); nothing while a finger drags. */
+static void sublight_pull(sublight_t *sub)
 {
-    if (sub == NULL || sub->panel == NULL) {
-        return;
-    }
-
     ha_light_state_t state;
     const uint32_t now = lv_tick_get();
-    const bool available =
+    sub->available =
         ha_client_get_sublight(sub->sub_index, &state) && state.available;
 
-    if (available) {
-        if (sub->pending) {
-            const bool matches = state.on == sub->on;
-            if (matches || (int32_t)(now - sub->pending_until_ms) >= 0) {
-                sub->pending = false;
-            }
+    if (sub->available) {
+        if (state.color_modes != 0) {
+            sub->color_modes = state.color_modes;
         }
-        const bool dragging =
-            (sub->brightness_slider != NULL &&
-             lv_obj_has_state(sub->brightness_slider, LV_STATE_PRESSED)) ||
-            (sub->temp_slider != NULL &&
-             lv_obj_has_state(sub->temp_slider, LV_STATE_PRESSED)) ||
-            (sub->hue_slider != NULL &&
-             lv_obj_has_state(sub->hue_slider, LV_STATE_PRESSED));
-        if (!sub->pending && !dragging) {
-            sub->on = state.on;
-            sub->brightness = state.brightness;
-            if (state.color_temp_k > 0) {
+        if (state.min_color_temp_k > 0) {
+            sub->min_color_temp_k = state.min_color_temp_k;
+        }
+        if (state.max_color_temp_k > 0) {
+            sub->max_color_temp_k = state.max_color_temp_k;
+        }
+        pend_settle(&sub->pend, &state, now);
+        const uint8_t mask = sub->pend.mask;
+        if (!sub->dragging) {
+            if ((mask & PEND_POWER) == 0) {
+                sub->on = state.on;
+            }
+            if ((mask & PEND_BRI) == 0) {
+                sub->brightness = state.brightness;
+            }
+            if ((mask & PEND_TEMP) == 0 && state.color_temp_k > 0) {
                 sub->color_temp_k = state.color_temp_k;
             }
-            memcpy(sub->rgb, state.rgb, sizeof(sub->rgb));
-            rgb_to_hsv(sub->rgb, &sub->hue, NULL);
+            if ((mask & PEND_RGB) == 0) {
+                memcpy(sub->rgb, state.rgb, sizeof(sub->rgb));
+                rgb_to_hsv(sub->rgb, &sub->hue, &sub->sat);
+            }
+            if ((mask & (PEND_TEMP | PEND_RGB)) == 0 && state.color_mode != 0) {
+                sub->color_mode = state.color_mode;
+            }
         }
-    } else if (sub->pending && (int32_t)(now - sub->pending_until_ms) >= 0) {
-        sub->pending = false;
+    } else if ((int32_t)(now - sub->pend.until_ms) >= 0) {
+        sub->pend.mask = 0;
     }
-
-    const char *state_text;
-    uint32_t state_color;
-    if (!available) {
-        state_text = "UNSYNCED";
-        state_color = COLOR_DIM;
-    } else if (sub->pending) {
-        state_text = "PENDING";
-        state_color = COLOR_AMBER;
-    } else if (sub->on) {
-        state_text = "ON";
-        state_color = COLOR_GREEN;
-    } else {
-        state_text = "OFF";
-        state_color = COLOR_MUTED;
-    }
-
-    sub->applying = true;
-    if (sub->brightness_slider != NULL &&
-        !lv_obj_has_state(sub->brightness_slider, LV_STATE_PRESSED)) {
-        lv_slider_set_value(sub->brightness_slider, sub->brightness,
-                            LV_ANIM_OFF);
-    }
-    if (sub->temp_slider != NULL &&
-        !lv_obj_has_state(sub->temp_slider, LV_STATE_PRESSED)) {
-        lv_slider_set_value(sub->temp_slider, sub->color_temp_k, LV_ANIM_OFF);
-    }
-    if (sub->hue_slider != NULL &&
-        !lv_obj_has_state(sub->hue_slider, LV_STATE_PRESSED)) {
-        lv_slider_set_value(sub->hue_slider, sub->hue, LV_ANIM_OFF);
-    }
-    sub->applying = false;
-
-    if (sub->brightness_label != NULL) {
-        lv_label_set_text_fmt(sub->brightness_label, "%d (%d%%)",
-                              sub->brightness, sub->brightness * 100 / 255);
-    }
-    if (sub->temp_label != NULL) {
-        lv_label_set_text_fmt(sub->temp_label, "%dK", sub->color_temp_k);
-    }
-    if (sub->hue_label != NULL) {
-        lv_label_set_text_fmt(sub->hue_label, "%d°", sub->hue);
-    }
-
-    sublight_style(sub, state_text, state_color);
+    sub->pending = sub->pend.mask != 0;
 }
 
-static void update_sublights(void)
+static void sublight_pend(sublight_t *sub, uint8_t bits, uint32_t window_ms)
 {
-    if (s_sublight_group < 0) {
-        return;
+    pend_t *p = &sub->pend;
+    ha_light_state_t state;
+    memset(&state, 0, sizeof(state));
+    (void)ha_client_get_sublight(sub->sub_index, &state);
+    pend_settle(p, &state, lv_tick_get()); /* as light_pend */
+    if ((bits & PEND_POWER) != 0) {
+        p->on = sub->on;
     }
-    for (int i = 0; i < HA_SUBLIGHT_COUNT; i++) {
-        sublight_refresh(&s_sublight_ui[i]);
+    if ((bits & PEND_BRI) != 0) {
+        p->brightness = sub->brightness;
     }
+    if ((bits & PEND_TEMP) != 0) {
+        p->kelvin = sub->color_temp_k;
+    }
+    if ((bits & PEND_RGB) != 0) {
+        memcpy(p->rgb, sub->rgb, sizeof(p->rgb));
+    }
+    pend_stamp(p, bits, &state);
+    pend_arm(p, bits, window_ms);
+    sub->pending = true;
 }
 
 /* Throttled drag update: at most one command every 130 ms. */
-static bool sublight_realtime_due(sublight_ui_t *sub)
+static bool sublight_realtime_due(sublight_t *sub)
 {
     const uint32_t now = lv_tick_get();
     if ((uint32_t)(now - sub->last_send_ms) < REALTIME_SLIDER_INTERVAL_MS) {
         return false;
     }
     sub->last_send_ms = now;
-    sub->pending = false;
-    sub->pending_until_ms = now + 2500u;
     return true;
 }
 
-static void sublight_mark_sent(sublight_ui_t *sub, esp_err_t err)
+/* A drag send stays pending for 2.5 s (F4, as the group light). */
+static void sublight_realtime_sent(sublight_t *sub, esp_err_t err,
+                                   uint8_t bits)
 {
-    sub->pending = (err == ESP_OK);
-    if (sub->pending) {
-        sub->pending_until_ms = lv_tick_get() + 5000u;
+    if (err == ESP_OK) {
+        sublight_pend(sub, bits, PEND_REALTIME_MS);
     }
 }
 
-static void sub_power_cb(lv_event_t *e)
+static void sublight_mark_sent(sublight_t *sub, esp_err_t err, uint8_t bits)
 {
-    sublight_ui_t *sub = (sublight_ui_t *)lv_event_get_user_data(e);
-    if (sub == NULL) {
-        return;
+    if (err == ESP_OK) {
+        sublight_pend(sub, bits, PEND_WINDOW_MS);
     }
+    /* A manual change on any bulb clears the scene ring too (8.5). */
+    if (!s_scene_applying) {
+        s_active_scene = -1;
+    }
+}
+
+/* A bulb edit would be overwritten by the group's firmware FX or HA script
+ * on its next step (both drive the whole group), so they stop first. */
+static void sublight_stop_group_fx(const sublight_t *sub)
+{
+    light_leave_fx(
+        &s_lights[sub->sub_index < HA_SUBLIGHT_LIVING_FIRST ? 0 : 1]);
+}
+
+void sublight_toggle_power(sublight_t *sub)
+{
+    sublight_stop_group_fx(sub);
     sub->on = !sub->on;
+    if (sub->on && sub->brightness * 100 < 5 * 255) {
+        sub->brightness = 153; /* as the room power: a usable 60 % */
+    }
+    sub->last_send_ms = lv_tick_get();
     sublight_mark_sent(
-        sub, ha_client_set_sublight(sub->sub_index, sub->on, sub->brightness));
-    sublight_refresh(sub);
+        sub, ha_client_set_sublight(sub->sub_index, sub->on, sub->brightness),
+        sub->on ? PEND_POWER | PEND_BRI : PEND_POWER);
 }
 
-static void sub_brightness_cb(lv_event_t *e)
+void sublight_set_brightness_pct(sublight_t *sub, int pct, bool commit)
 {
-    sublight_ui_t *sub = (sublight_ui_t *)lv_event_get_user_data(e);
-    if (sub == NULL || sub->applying) {
-        return;
+    if (pct < 0) {
+        pct = 0;
+    } else if (pct > 100) {
+        pct = 100;
     }
-    int value = (int)lv_slider_get_value(lv_event_get_target(e));
-    if (value < 0) {
-        value = 0;
-    } else if (value > 255) {
-        value = 255;
+    sublight_stop_group_fx(sub);
+    const bool on = pct > 0;
+    if (on) {
+        const int level = pct * 255 / 100;
+        sub->brightness = level < 1 ? 1 : level;
     }
-    sub->brightness = value;
-    sub->on = sub->on || value > 0;
-    if (lv_event_get_code(e) == LV_EVENT_RELEASED) {
+    sub->on = on; /* 0 means off (F2); the last level stays for power-on */
+
+    const int bri = on ? sub->brightness : 0;
+    const uint8_t bits = on ? PEND_POWER | PEND_BRI : PEND_POWER;
+    if (commit) {
         sub->last_send_ms = lv_tick_get();
-        sublight_mark_sent(
-            sub,
-            ha_client_set_sublight(sub->sub_index, sub->on, sub->brightness));
+        sublight_mark_sent(sub, ha_client_set_sublight(sub->sub_index, on, bri),
+                           bits);
     } else if (sublight_realtime_due(sub)) {
-        (void)ha_client_set_sublight(sub->sub_index, sub->on, sub->brightness);
+        sublight_realtime_sent(
+            sub, ha_client_set_sublight(sub->sub_index, on, bri), bits);
     }
-    sublight_refresh(sub);
 }
 
-static void sub_temp_cb(lv_event_t *e)
+void sublight_set_kelvin(sublight_t *sub, int kelvin, bool commit)
 {
-    sublight_ui_t *sub = (sublight_ui_t *)lv_event_get_user_data(e);
-    if (sub == NULL || sub->applying) {
-        return;
+    const int min_k = sub->min_color_temp_k > 0 ? sub->min_color_temp_k : 2700;
+    const int max_k =
+        sub->max_color_temp_k > min_k ? sub->max_color_temp_k : 6500;
+    if (kelvin < min_k) {
+        kelvin = min_k;
+    } else if (kelvin > max_k) {
+        kelvin = max_k;
     }
-    int value = (int)lv_slider_get_value(lv_event_get_target(e));
-    if (value < 2700) {
-        value = 2700;
-    } else if (value > 6500) {
-        value = 6500;
-    }
-    sub->color_temp_k = value;
+    sublight_stop_group_fx(sub);
+    sub->color_temp_k = kelvin;
+    sub->color_mode = HA_COLOR_MODE_COLOR_TEMP;
+    ui_theme_kelvin_to_rgb(kelvin, sub->rgb);
+    rgb_to_hsv(sub->rgb, &sub->hue, &sub->sat);
     sub->on = true;
-    if (lv_event_get_code(e) == LV_EVENT_RELEASED) {
+    const uint8_t bits = PEND_POWER | PEND_TEMP;
+    if (commit) {
         sub->last_send_ms = lv_tick_get();
         sublight_mark_sent(
-            sub, ha_client_set_sublight_temp(sub->sub_index, sub->color_temp_k));
+            sub, ha_client_set_sublight_temp(sub->sub_index, kelvin), bits);
     } else if (sublight_realtime_due(sub)) {
-        (void)ha_client_set_sublight_temp(sub->sub_index, sub->color_temp_k);
+        sublight_realtime_sent(
+            sub, ha_client_set_sublight_temp(sub->sub_index, kelvin), bits);
     }
-    sublight_refresh(sub);
 }
 
-static void sub_hue_cb(lv_event_t *e)
+void sublight_set_hue(sublight_t *sub, int hue, bool commit)
 {
-    sublight_ui_t *sub = (sublight_ui_t *)lv_event_get_user_data(e);
-    if (sub == NULL || sub->applying) {
-        return;
-    }
-    int hue = (int)lv_slider_get_value(lv_event_get_target(e));
     if (hue < 0) {
         hue = 0;
     } else if (hue > 359) {
         hue = 359;
     }
+    sublight_stop_group_fx(sub);
     sub->hue = hue;
+    sub->sat = 100;
     const lv_color_t c = lv_color_hsv_to_rgb((uint16_t)hue, 100, 100);
     sub->rgb[0] = c.red;
     sub->rgb[1] = c.green;
     sub->rgb[2] = c.blue;
+    sub->color_mode = HA_COLOR_MODE_RGB;
     sub->on = true;
-    if (lv_event_get_code(e) == LV_EVENT_RELEASED) {
+    const uint8_t bits = PEND_POWER | PEND_RGB;
+    if (commit) {
         sub->last_send_ms = lv_tick_get();
         sublight_mark_sent(sub,
                            ha_client_set_sublight_rgb(sub->sub_index,
-                                                     sub->rgb[0], sub->rgb[1],
-                                                     sub->rgb[2]));
+                                                      sub->rgb[0], sub->rgb[1],
+                                                      sub->rgb[2]),
+                           bits);
     } else if (sublight_realtime_due(sub)) {
-        (void)ha_client_set_sublight_rgb(sub->sub_index, sub->rgb[0],
-                                         sub->rgb[1], sub->rgb[2]);
+        sublight_realtime_sent(sub,
+                               ha_client_set_sublight_rgb(sub->sub_index,
+                                                          sub->rgb[0],
+                                                          sub->rgb[1],
+                                                          sub->rgb[2]),
+                               bits);
     }
-    sublight_refresh(sub);
 }
 
-static void sub_swatch_cb(lv_event_t *e)
+/* 14.1 R6: motion runs only with Settings "Animations" on and the display
+ * on. Polled every tick (one compare); a change deletes or re-arms the
+ * loops through the screens' own refresh paths. */
+static bool motion_wanted(void)
 {
-    const int packed = (int)(intptr_t)lv_event_get_user_data(e);
-    const int sub_index = LIGHT_CTX_INDEX(packed);
-    const int swatch = LIGHT_CTX_VALUE(packed);
-    if (sub_index < 0 || sub_index >= HA_SUBLIGHT_COUNT || swatch < 0 ||
-        swatch >= CARD_QUICK_COLORS) {
-        return;
-    }
-
-    sublight_ui_t *sub = &s_sublight_ui[sub_index];
-    if (sub->panel == NULL) {
-        return;
-    }
-    if (quick_swatch_is_white(swatch)) {
-        /* Dedicated white channel: bright, dim-free white. */
-        sub->color_temp_k = quick_swatch_kelvin(swatch);
-        ui_theme_kelvin_to_rgb(sub->color_temp_k, sub->rgb);
-        sub->on = true;
-        sublight_mark_sent(sub, ha_client_set_sublight_temp(
-                                    sub_index, sub->color_temp_k));
-    } else {
-        memcpy(sub->rgb, k_quick_palette[swatch], sizeof(sub->rgb));
-        rgb_to_hsv(sub->rgb, &sub->hue, NULL);
-        sub->on = true;
-        sublight_mark_sent(sub, ha_client_set_sublight_rgb(
-                                    sub_index, sub->rgb[0], sub->rgb[1],
-                                    sub->rgb[2]));
-    }
-    sublight_refresh(sub);
+    return settings_animations() && !app_manager_idle_display_off();
 }
 
-static void build_sublights_detail(lv_obj_t *detail, int group_index)
+static void motion_refresh_all(void)
 {
-    const int first =
-        group_index == 0 ? 0 : HA_SUBLIGHT_LIVING_FIRST;
-    const int count = group_index == 0 ? HA_SUBLIGHT_QUINCHO_COUNT
-                                       : HA_SUBLIGHT_LIVING_COUNT;
-    const int panel_w = group_index == 0 ? 226 : 452;
-    const int pad = 12;
-    const int inner = panel_w - 2 * pad;
+    home_motion_refresh();
+    room_motion_refresh();
+    if (s_ui.weather_detail.icon != NULL) {
+        ui_theme_weather_icon_set(s_ui.weather_detail.icon,
+                                  s_weather_condition, ui3_motion_on());
+    }
+}
 
-    memset(s_sublight_ui, 0, sizeof(s_sublight_ui));
-    s_sublight_group = group_index;
-
-    lv_obj_t *card = ui_theme_card(detail, 28, 76, 968, 504);
-    ui_theme_accent_bar(card, UI_COLOR_CYAN);
-
-    for (int col = 0; col < count; col++) {
-        const int sub_index = first + col;
-        sublight_ui_t *sub = &s_sublight_ui[sub_index];
-        sub->sub_index = sub_index;
-        sub->on = false;
-        sub->brightness = 200;
-        sub->color_temp_k = 4000;
-        sub->hue = 30;
-        ui_theme_kelvin_to_rgb(4000, sub->rgb);
-
-        const int x = group_index == 0 ? 16 + col * 236 : 24 + col * 468;
-        sub->panel = make_panel(card, x, 16, panel_w, 472,
-                                UI_COLOR_CARD_ALT);
-
-        /* Header: orb, name, state pill and the power toggle. */
-        sub->orb =
-            ui_theme_fixture_icon_create(sub->panel, sub_index, pad, 10, 44);
-        sub->name = ui_theme_label(sub->panel,
-                                   ha_client_sublight_default_name(sub_index),
-                                   &lv_font_montserrat_20, COLOR_TEXT,
-                                   pad + 54, 6);
-        lv_obj_set_width(sub->name, inner - 54 - 58);
-        lv_label_set_long_mode(sub->name, LV_LABEL_LONG_DOT);
-        sub->state_pill = ui_theme_pill(
-            sub->panel, "OFF", tint(COLOR_MUTED, 5), COLOR_MUTED, COLOR_MUTED,
-            pad + 54, 38, 20, &sub->state_label);
-        sub->power_btn = make_button(
-            sub->panel, LV_SYMBOL_POWER, panel_w - pad - 54, 8, 54, 44,
-            &lv_font_montserrat_20, sub_power_cb, sub, &sub->power_icon);
-
-        /* Brightness 0..255 with a live percentage readout. */
-        ui_theme_label(sub->panel, "BRIGHTNESS", &lv_font_montserrat_14,
-                       COLOR_DIM, pad, 66);
-        sub->brightness_label =
-            ui_theme_label(sub->panel, "200 (78%)", &lv_font_montserrat_14,
-                           COLOR_TEXT, pad, 66);
-        lv_obj_set_width(sub->brightness_label, inner);
-        lv_obj_set_style_text_align(sub->brightness_label,
-                                    LV_TEXT_ALIGN_RIGHT, 0);
-        sub->brightness_slider =
-            make_slider(sub->panel, pad, 88, inner, 18, 0, 255, sub->brightness,
-                        sub_brightness_cb, sub);
-
-        /* Color temperature 2700..6500 K with a warm-to-cool track. */
-        ui_theme_label(sub->panel, "COLOR TEMP", &lv_font_montserrat_14,
-                       COLOR_DIM, pad, 118);
-        sub->temp_label = ui_theme_label(sub->panel, "4000K",
-                                         &lv_font_montserrat_14, COLOR_TEXT,
-                                         pad, 118);
-        lv_obj_set_width(sub->temp_label, inner);
-        lv_obj_set_style_text_align(sub->temp_label, LV_TEXT_ALIGN_RIGHT, 0);
-        sub->temp_slider =
-            make_slider(sub->panel, pad, 140, inner, 18, 2700, 6500,
-                        sub->color_temp_k, sub_temp_cb, sub);
-        lv_obj_set_style_bg_color(sub->temp_slider, lv_color_hex(0xF5B26E),
-                                  LV_PART_MAIN);
-        lv_obj_set_style_bg_grad_color(sub->temp_slider,
-                                       lv_color_hex(0xCDE8FF), LV_PART_MAIN);
-        lv_obj_set_style_bg_grad_dir(sub->temp_slider, LV_GRAD_DIR_HOR,
-                                     LV_PART_MAIN);
-        lv_obj_set_style_bg_opa(sub->temp_slider, LV_OPA_TRANSP,
-                                LV_PART_INDICATOR);
-        lv_obj_set_style_bg_color(sub->temp_slider,
-                                  lv_color_hex(COLOR_AMBER), LV_PART_KNOB);
-        ui_theme_label(sub->panel, "2700K WARM", &lv_font_montserrat_14,
-                       COLOR_DIM, pad, 162);
-        lv_obj_t *cool = ui_theme_label(sub->panel, "6500K COOL",
-                                        &lv_font_montserrat_14, COLOR_DIM,
-                                        pad, 162);
-        lv_obj_set_width(cool, inner - 20);
-        lv_obj_set_style_text_align(cool, LV_TEXT_ALIGN_RIGHT, 0);
-
-        /* Quick 8-color swatch grid (2 rows x 4 columns). */
-        ui_theme_label(sub->panel, "COLOR", &lv_font_montserrat_14, COLOR_DIM,
-                       pad, 182);
-        const int swatch_w = (inner - 18) / 4;
-        for (int i = 0; i < CARD_QUICK_COLORS; i++) {
-            sub->swatches[i] = make_color_swatch(
-                sub->panel, pad + (i % 4) * (swatch_w + 6),
-                200 + (i / 4) * 34, swatch_w, 28, 8, k_quick_palette[i], 1,
-                UI_COLOR_BORDER, sub_swatch_cb, LIGHT_CTX(sub_index, i));
-        }
-
-        /* Continuous 360 degree hue slider over a rainbow strip. */
-        ui_theme_label(sub->panel, "HUE", &lv_font_montserrat_14, COLOR_DIM,
-                       pad, 276);
-        sub->hue_label = ui_theme_label(sub->panel, "30°",
-                                        &lv_font_montserrat_14, COLOR_ACCENT,
-                                        pad, 276);
-        lv_obj_set_width(sub->hue_label, inner);
-        lv_obj_set_style_text_align(sub->hue_label, LV_TEXT_ALIGN_RIGHT, 0);
-        static const uint32_t k_hue_stops[7] = {
-            0xFF0000, 0xFFFF00, 0x00FF00, 0x00FFFF,
-            0x0000FF, 0xFF00FF, 0xFF0000,
-        };
-        const int strip_w = inner / 6;
-        for (int i = 0; i < 6; i++) {
-            make_gradient_strip(sub->panel, pad + i * strip_w, 294, strip_w,
-                                16, k_hue_stops[i], k_hue_stops[i + 1]);
-        }
-        sub->hue_slider =
-            make_slider(sub->panel, pad, 292, inner, 22, 0, 359, sub->hue,
-                        sub_hue_cb, sub);
-        lv_obj_set_style_bg_opa(sub->hue_slider, LV_OPA_TRANSP, LV_PART_MAIN);
-        lv_obj_set_style_bg_opa(sub->hue_slider, LV_OPA_TRANSP,
-                                LV_PART_INDICATOR);
-        lv_obj_set_style_bg_color(sub->hue_slider, lv_color_hex(0xFFFFFF),
-                                  LV_PART_KNOB);
-
-        sublight_refresh(sub);
+static void motion_sync(void)
+{
+    const bool on = motion_wanted();
+    if (on != ui3_motion_on()) {
+        ui3_motion_set(on);
+        ESP_LOGI(TAG, "motion %s", on ? "on" : "off");
+        motion_refresh_all();
     }
 }
 
@@ -3987,72 +3011,38 @@ static void detail_close_now(void)
 
     lv_obj_t *detail = s_ui.detail;
     s_ui.detail = NULL;
-    s_ui.detail_kind = -1;
+    s_ui.screen = SCREEN_HOME;
 
+    /* One memset per handle group (section 8.2). */
     memset(&s_ui.clock_detail, 0, sizeof(s_ui.clock_detail));
     memset(&s_ui.weather_detail, 0, sizeof(s_ui.weather_detail));
     memset(&s_ui.status_detail, 0, sizeof(s_ui.status_detail));
+    room_reset();
+    /* A finger cannot stay on a slider that is being deleted. */
     for (int i = 0; i < HA_LIGHT_COUNT; i++) {
-        s_lights[i].detail_title = NULL;
-        s_lights[i].detail_state = NULL;
-        s_lights[i].detail_state_pill = NULL;
-        s_lights[i].detail_power_label = NULL;
-        s_lights[i].detail_power_btn = NULL;
-        s_lights[i].detail_orb = NULL;
-        s_lights[i].detail_pct = NULL;
-        s_lights[i].detail_slider = NULL;
-        s_lights[i].detail_brightness_label = NULL;
-        s_lights[i].detail_hint = NULL;
-        s_lights[i].detail_color_temp = NULL;
-        s_lights[i].detail_temp_value = NULL;
-        s_lights[i].detail_temp_slider = NULL;
-        s_lights[i].detail_color_section = NULL;
-        s_lights[i].detail_effect_section = NULL;
-        s_lights[i].detail_effect_status = NULL;
-        s_lights[i].detail_script_section = NULL;
-        s_lights[i].detail_scene_label = NULL;
-        s_lights[i].detail_scene_btn = NULL;
-        s_lights[i].detail_script_status = NULL;
-        s_lights[i].detail_mic_btn = NULL;
-        s_lights[i].detail_mic_label = NULL;
-        s_lights[i].detail_cycle_btn = NULL;
-        s_lights[i].detail_cycle_label = NULL;
-        s_lights[i].detail_fx_title = NULL;
-        s_lights[i].detail_fx_slider = NULL;
-        s_lights[i].detail_fx_value_label = NULL;
-        for (int j = 0; j < CARD_QUICK_COLORS; j++) {
-            s_lights[i].detail_cycle_chips[j] = NULL;
-        }
-        s_lights[i].detail_rgb_hex = NULL;
-        s_lights[i].detail_hue_slider = NULL;
-        s_lights[i].detail_sat_slider = NULL;
-        s_lights[i].detail_color_preview = NULL;
-        s_lights[i].applied_valid = false;
-        for (int j = 0; j < LIGHT_PALETTE_COUNT; j++) {
-            s_lights[i].detail_palette_tiles[j] = NULL;
-        }
-        for (int j = 0; j < HA_EFFECT_COUNT; j++) {
-            s_lights[i].detail_effect_labels[j] = NULL;
-        }
+        s_lights[i].dragging = false;
+    }
+    for (int i = 0; i < HA_SUBLIGHT_COUNT; i++) {
+        s_sublights[i].dragging = false;
     }
 
     lv_obj_delete(detail);
-    if (s_ui.grid != NULL) {
-        lv_obj_remove_flag(s_ui.grid, LV_OBJ_FLAG_HIDDEN);
+    if (home_root() != NULL) {
+        lv_obj_remove_flag(home_root(), LV_OBJ_FLAG_HIDDEN);
     }
-
-    /* Individual-bulb columns died with the detail object. */
-    memset(s_sublight_ui, 0, sizeof(s_sublight_ui));
-    s_sublight_group = -1;
+    /* Home is visible again: its loops come back (R6). */
+    home_motion_refresh();
 }
 
 static void detail_open_now(int kind)
 {
-    if (s_ui.dash == NULL || s_ui.grid == NULL || s_ui.detail != NULL) {
+    if (s_ui.dash == NULL || home_root() == NULL || s_ui.detail != NULL) {
         return;
     }
 
-    lv_obj_add_flag(s_ui.grid, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_add_flag(home_root(), LV_OBJ_FLAG_HIDDEN);
+    /* Hidden home: no loops behind the screen. */
+    home_motion_refresh();
 
     lv_obj_t *detail = lv_obj_create(s_ui.dash);
     lv_obj_set_pos(detail, 0, 0);
@@ -4066,58 +3056,28 @@ static void detail_open_now(int kind)
     lv_obj_set_style_pad_all(detail, 0, 0);
 
     s_ui.detail = detail;
-    s_ui.detail_kind = kind;
+    s_ui.screen = (screen_id_t)kind;
 
-    if (kind == CARD_CLOCK) {
+    if (kind == SCREEN_CLOCK) {
         add_detail_header(detail, "CLOCK");
         build_clock_detail(detail);
         update_clock();
-    } else if (kind == CARD_WEATHER) {
+    } else if (kind == SCREEN_WEATHER) {
         add_detail_header(detail, "WEATHER");
         build_weather_detail(detail);
         update_weather();
-        update_weather_animation();
-    } else if (kind == CARD_STATUS) {
+    } else if (kind == SCREEN_STATUS) {
         add_detail_header(detail, "STATUS");
         build_status_detail(detail);
         update_status_network();
         update_status_audio();
-    } else if (kind >= CARD_LIGHT_0 && kind < CARD_LIGHT_0 + HA_LIGHT_COUNT) {
-        const int index = kind - CARD_LIGHT_0;
-        char fallback[16];
-        const char *name =
-            light_display_name(&s_lights[index], fallback, sizeof(fallback));
-        char title[40];
-        snprintf(title, sizeof(title), "%s", name);
-        if (index == 0 || index == 1) {
-            /* Grouped panels also expose their individual member bulbs. */
-            const int bulbs = index == 0 ? HA_SUBLIGHT_QUINCHO_COUNT
-                                         : HA_SUBLIGHT_LIVING_COUNT;
-            char toggle[32];
-            snprintf(toggle, sizeof(toggle), "BULBS (%d)  " LV_SYMBOL_RIGHT,
-                     bulbs);
-            add_detail_header_toggle(detail, title, toggle,
-                                     CARD_LIGHT_SUBGROUP_0 + index);
-        } else {
-            add_detail_header(detail, title);
-        }
-        build_light_detail(detail, index);
-        light_refresh(&s_lights[index]);
-    } else if (kind == CARD_LIGHT_SUBGROUP_0 ||
-               kind == CARD_LIGHT_SUBGROUP_1) {
-        const int group_index = kind - CARD_LIGHT_SUBGROUP_0;
-        const int index = group_index;
-        char fallback[16];
-        const char *name =
-            light_display_name(&s_lights[index], fallback, sizeof(fallback));
-        char title[64];
-        snprintf(title, sizeof(title), "%s  /  INDIVIDUAL BULBS", name);
-        add_detail_header_toggle(detail, title,
-                                 LV_SYMBOL_LEFT "  GROUP VIEW",
-                                 CARD_LIGHT_0 + index);
-        build_sublights_detail(detail, group_index);
-        update_sublights();
+    } else if (kind >= SCREEN_ROOM_0 && kind <= SCREEN_ROOM_3) {
+        lv_obj_set_style_bg_color(detail, lv_color_hex(UI3_BG), 0);
+        room_build(detail, kind - SCREEN_ROOM_0);
     }
+
+    /* The Apps sheet and the toast stay above every screen. */
+    home_overlays_front();
 }
 
 static void detail_async_cb(void *arg)
@@ -4156,7 +3116,7 @@ static void request_detail_async(void)
     }
 }
 
-static void detail_request_open(int kind)
+void detail_request_open(int kind)
 {
     if (s_ui.detail != NULL || s_async_pending) {
         return;
@@ -4168,7 +3128,7 @@ static void detail_request_open(int kind)
     request_detail_async();
 }
 
-static void detail_request_close(void)
+void detail_request_close(void)
 {
     if (s_ui.detail == NULL || s_async_pending) {
         return;
@@ -4179,8 +3139,8 @@ static void detail_request_close(void)
     request_detail_async();
 }
 
-/* Swap the detail view for another card without leaving the detail layer. */
-static void detail_request_replace(int kind)
+/* Swap the open screen for another without passing through home. */
+void detail_request_replace(int kind)
 {
     if (s_ui.detail == NULL || s_async_pending) {
         return;
@@ -4194,115 +3154,13 @@ static void detail_request_replace(int kind)
 }
 
 /* ------------------------------------------------------------------------- */
-/* Card grid                                                                 */
+/* Lifecycle                                                                 */
 /* ------------------------------------------------------------------------- */
 
-static void build_clock_card(lv_obj_t *grid)
+/* Logic defaults for one light, before any widget exists (split out of the
+ * v2.3 build_light_card, section 8.1). */
+static void light_state_init(light_ui_t *light, int index)
 {
-    lv_obj_t *card = ui_theme_card(grid, 28, 78, 312, 198);
-    make_card_clickable(card, CARD_CLOCK);
-    ui_theme_accent_bar(card, UI_COLOR_CYAN);
-    s_ui.clock.card = card;
-
-    ui_theme_label(card, "CLOCK", &lv_font_montserrat_14, COLOR_ACCENT, 18, 14);
-    s_ui.clock.time = ui_theme_label(card, "--:--", &lv_font_montserrat_48,
-                                     COLOR_TEXT, 16, 30);
-    s_ui.clock.seconds = ui_theme_label(card, ":--", &lv_font_montserrat_20,
-                                        COLOR_ACCENT, 192, 56);
-    s_ui.clock.bar = make_meter(card, 18, 96, 276, 4, COLOR_ACCENT);
-    lv_bar_set_range(s_ui.clock.bar, 0, 59);
-    s_ui.clock.date = ui_theme_label(card, "waiting for NTP",
-                                     &lv_font_montserrat_14, COLOR_MUTED, 18,
-                                     108);
-    s_ui.clock.sync_pill = ui_theme_pill(
-        card, "WAIT NTP", tint(COLOR_AMBER, 5), COLOR_AMBER, COLOR_AMBER, 18,
-        134, 22, &s_ui.clock.sync_label);
-
-    /* Live quick-timer pill: idle hint, amber countdown or the ringing alarm. */
-    s_ui.clock.timer_pill = ui_theme_pill(
-        card, LV_SYMBOL_BELL "  Timer: tap to set", tint(COLOR_MUTED, 6),
-        COLOR_MUTED, COLOR_MUTED, 18, 164, 24, &s_ui.clock.timer_label);
-}
-
-static void build_weather_card(lv_obj_t *grid)
-{
-    lv_obj_t *card = ui_theme_card(grid, 356, 78, 312, 198);
-    make_card_clickable(card, CARD_WEATHER);
-    ui_theme_accent_bar(card, UI_COLOR_CYAN);
-
-    ui_theme_label(card, "WEATHER", &lv_font_montserrat_14, COLOR_ACCENT, 18, 14);
-    s_ui.weather.value = ui_theme_label(card, "--", &lv_font_montserrat_48,
-                                        COLOR_TEXT, 16, 28);
-    s_ui.weather.condition = ui_theme_label(card, "Not configured",
-                                            &lv_font_montserrat_20,
-                                            COLOR_MUTED, 18, 88);
-    lv_obj_set_width(s_ui.weather.condition, 176);
-    lv_label_set_long_mode(s_ui.weather.condition, LV_LABEL_LONG_DOT);
-    s_ui.weather.icon = ui_theme_weather_icon_create(card, 204, 34, 88);
-
-    lv_obj_t *divider = lv_obj_create(card);
-    lv_obj_set_pos(divider, 16, 124);
-    lv_obj_set_size(divider, 280, 1);
-    lv_obj_remove_flag(divider, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_remove_flag(divider, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_set_style_bg_color(divider, lv_color_hex(UI_COLOR_BORDER), 0);
-    lv_obj_set_style_bg_opa(divider, LV_OPA_COVER, 0);
-    lv_obj_set_style_border_width(divider, 0, 0);
-    lv_obj_set_style_radius(divider, 0, 0);
-    lv_obj_set_style_pad_all(divider, 0, 0);
-
-    s_ui.weather.entity = ui_theme_label(card, "entity not set",
-                                         &lv_font_montserrat_14, COLOR_MUTED,
-                                         18, 132);
-    lv_obj_set_width(s_ui.weather.entity, 176);
-    lv_label_set_long_mode(s_ui.weather.entity, LV_LABEL_LONG_DOT);
-    s_ui.weather.pill = ui_theme_pill(
-        card, "HA OFFLINE", tint(COLOR_RED, 5), COLOR_RED, COLOR_RED, 196, 128,
-        22, &s_ui.weather.pill_label);
-    s_ui.weather.meta = ui_theme_label(card, "Tap for today & 7-day forecast",
-                                       &lv_font_montserrat_14, COLOR_MUTED, 18,
-                                       152);
-    lv_obj_set_width(s_ui.weather.meta, 276);
-    lv_label_set_long_mode(s_ui.weather.meta, LV_LABEL_LONG_DOT);
-}
-
-static void build_status_card(lv_obj_t *grid)
-{
-    lv_obj_t *card = ui_theme_card(grid, 684, 78, 312, 198);
-    make_card_clickable(card, CARD_STATUS);
-    ui_theme_accent_bar(card, UI_COLOR_CYAN);
-
-    ui_theme_label(card, "STATUS", &lv_font_montserrat_14, COLOR_ACCENT, 18, 12);
-
-    lv_obj_t *net = make_panel(card, 12, 32, 288, 58, UI_COLOR_CARD_ALT);
-    s_ui.status.wifi = ui_theme_label(net, "initializing...",
-                                      &lv_font_montserrat_14, COLOR_AMBER, 10,
-                                      6);
-    s_ui.status.bars = ui_theme_wifi_bars_create(net, 250, 6);
-    s_ui.status.ip = ui_theme_label(net, "IP: ---  |  0 dBm",
-                                    &lv_font_montserrat_14, COLOR_MUTED, 10, 30);
-
-    ui_theme_label(card, "MIC ES7210", &lv_font_montserrat_14, COLOR_MUTED, 18,
-                   98);
-    s_ui.status.dbfs = ui_theme_label(card, "no signal", &lv_font_montserrat_14,
-                                      COLOR_TEXT, 18, 98);
-    lv_obj_set_width(s_ui.status.dbfs, 276);
-    lv_obj_set_style_text_align(s_ui.status.dbfs, LV_TEXT_ALIGN_RIGHT, 0);
-    s_ui.status.bar = make_meter(card, 18, 118, 276, 10, COLOR_ACCENT);
-    lv_obj_set_style_bg_grad_color(s_ui.status.bar, lv_color_hex(COLOR_RED),
-                                   LV_PART_INDICATOR);
-    lv_obj_set_style_bg_grad_dir(s_ui.status.bar, LV_GRAD_DIR_HOR,
-                                 LV_PART_INDICATOR);
-
-    make_button(card, "OPEN DIAGNOSTICS", 18, 150, 276, 36,
-                &lv_font_montserrat_14, diagnostics_clicked_cb, NULL, NULL);
-}
-
-static void build_light_card(lv_obj_t *grid, int index)
-{
-    const int x = 28 + index * 245;
-    light_ui_t *light = &s_lights[index];
-
     light->index = index;
     light->on = false;
     light->brightness = 255;
@@ -4316,89 +3174,87 @@ static void build_light_card(lv_obj_t *grid, int index)
     light->cycle_step = cycle_next_index(light->cycle_mask, -1);
     light->mic_sensitivity = MIC_SENSITIVITY_DEFAULT;
     light->cycle_fade_ms = CYCLE_FADE_MS_DEFAULT;
+}
 
-    lv_obj_t *card = ui_theme_card(grid, x, 292, 232, 290);
-    make_card_clickable(card, CARD_LIGHT_0 + index);
-    light->card = card;
-    light->ambient = make_ambient_glow(card, 1, 1, 230, 82);
-    light->accent = ui_theme_accent_bar(card, UI_COLOR_BORDER);
+/* F9: the FX mode and settings outlive the dashboard (screensaver, other
+ * apps), so an animation resumes when it mounts again. */
+typedef struct {
+    bool valid;
+    local_fx_mode_t mode;
+    uint8_t cycle_mask;
+    int cycle_fade_ms;
+    int mic_sensitivity;
+    int brightness; /* the level the FX ran at */
+    uint8_t rgb[3];
+    uint16_t off_seq;
+    bool off_seq_valid;
+} fx_keep_t;
 
-    light->orb = ui_theme_fixture_icon_create(card, index, 14, 12, 44);
-    light->power_btn = ui_theme_card(card, 160, 12, 58, 44);
-    lv_obj_add_flag(light->power_btn, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_set_style_bg_color(light->power_btn, lv_color_hex(UI_COLOR_ELEVATED),
-                              0);
-    lv_obj_set_style_bg_grad_dir(light->power_btn, LV_GRAD_DIR_NONE, 0);
-    lv_obj_set_style_shadow_width(light->power_btn, 0, 0);
-    lv_obj_set_style_bg_color(light->power_btn, lv_color_hex(UI_COLOR_PRESSED),
-                              LV_STATE_PRESSED);
-    lv_obj_set_style_border_color(light->power_btn,
-                                  lv_color_hex(UI_COLOR_BORDER_HI), 0);
-    lv_obj_set_style_radius(light->power_btn, 12, 0);
-    light->power_icon = ui_theme_label(light->power_btn, LV_SYMBOL_POWER,
-                                       &lv_font_montserrat_20, COLOR_MUTED, 0,
-                                       0);
-    lv_obj_center(light->power_icon);
-    lv_obj_add_event_cb(light->power_btn, light_power_cb, LV_EVENT_CLICKED,
-                        light);
+static fx_keep_t s_fx[HA_LIGHT_COUNT];
 
-    char title[16];
-    snprintf(title, sizeof(title), "LIGHT %d", index);
-    light->title = ui_theme_label(card, title, &lv_font_montserrat_20,
-                                  COLOR_TEXT, 14, 60);
-    lv_obj_set_width(light->title, 124);
-    lv_label_set_long_mode(light->title, LV_LABEL_LONG_DOT);
+static void fx_keep_save(const light_ui_t *light)
+{
+    fx_keep_t *k = &s_fx[light->index];
+    k->valid = true;
+    k->mode = light->local_fx;
+    k->cycle_mask = light->cycle_mask;
+    k->cycle_fade_ms = light->cycle_fade_ms;
+    k->mic_sensitivity = light->mic_sensitivity;
+    k->brightness = light->brightness;
+    memcpy(k->rgb, light->rgb, sizeof(k->rgb));
+    k->off_seq = light->off_seq;
+    k->off_seq_valid = light->off_seq_valid;
+}
 
-    ui_theme_pill(card, k_member_names[index], UI_COLOR_CARD_ALT,
-                  UI_COLOR_BORDER_HI, COLOR_MUTED, 14, 86, 20, NULL);
-    light->state_pill = ui_theme_pill(
-        card, "UNSET", tint(COLOR_DIM, 5), COLOR_DIM, COLOR_DIM, 116, 86, 20,
-        &light->state);
-    light->fx_pill = ui_theme_pill(card, "FX: SCENE",
-                                   tint(UI_COLOR_PURPLE, 6), UI_COLOR_PURPLE,
-                                   UI_COLOR_PURPLE, 140, 108, 20,
-                                   &light->fx_label);
-    lv_obj_add_flag(light->fx_pill, LV_OBJ_FLAG_HIDDEN);
-
-    const char *entity = ha_client_light_entity(index);
-    lv_obj_t *entity_label = ui_theme_label(card,
-                                            entity[0] ? entity : "entity not set",
-                                            &lv_font_montserrat_14,
-                                            COLOR_MUTED, 14, 110);
-    lv_obj_set_width(entity_label, 130);
-    lv_label_set_long_mode(entity_label, LV_LABEL_LONG_DOT);
-
-    lv_obj_t *box = make_panel(card, 10, 132, 212, 148, UI_COLOR_CARD_ALT);
-    ui_theme_label(box, "BRIGHTNESS", &lv_font_montserrat_14, COLOR_DIM, 10, 6);
-    light->brightness_label = ui_theme_label(box, "255 (100%)",
-                                             &lv_font_montserrat_14,
-                                             COLOR_TEXT, 10, 6);
-    lv_obj_set_width(light->brightness_label, 192);
-    lv_obj_set_style_text_align(light->brightness_label, LV_TEXT_ALIGN_RIGHT, 0);
-    light->slider = make_slider(box, 10, 26, 192, 16, 0, 255, light->brightness,
-                                light_slider_cb, light);
-
-    /* Two rows of four large quick-color swatches: 3x the touch area of the
-     * old 20x20 circles. */
-    for (int i = 0; i < CARD_QUICK_COLORS; i++) {
-        make_color_swatch(box, 10 + (i % 4) * 50, 50 + (i / 4) * 28, 43, 22, 8,
-                          k_quick_palette[i], 1, 0xFFFFFF,
-                          light_quick_color_cb, LIGHT_CTX(index, i));
+/* Re-seed after light_state_init(). An off from the wall while the
+ * dashboard was away still stops the FX: the first pull compares off_seq. */
+static void fx_keep_restore(light_ui_t *light)
+{
+    const fx_keep_t *k = &s_fx[light->index];
+    if (!k->valid) {
+        return;
     }
+    light->cycle_mask = k->cycle_mask;
+    light->cycle_step = cycle_next_index(light->cycle_mask, -1);
+    light->cycle_fade_ms = k->cycle_fade_ms;
+    light->mic_sensitivity = k->mic_sensitivity;
+    light->off_seq = k->off_seq;
+    light->off_seq_valid = k->off_seq_valid;
+    if (k->mode != LOCAL_FX_NONE) {
+        light->brightness = k->brightness > 0 ? k->brightness : 200;
+        memcpy(light->rgb, k->rgb, sizeof(light->rgb));
+        rgb_to_hsv(light->rgb, &light->hue, &light->sat);
+        light->on = true;
+        light_start_local_fx(light, k->mode);
+    }
+}
 
-    light->color_dot = lv_obj_create(box);
-    lv_obj_set_pos(light->color_dot, 10, 114);
-    lv_obj_set_size(light->color_dot, 10, 10);
-    lv_obj_remove_flag(light->color_dot, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_remove_flag(light->color_dot, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_set_style_bg_color(light->color_dot, lv_color_hex(COLOR_DIM), 0);
-    lv_obj_set_style_bg_opa(light->color_dot, LV_OPA_COVER, 0);
-    lv_obj_set_style_border_width(light->color_dot, 0, 0);
-    lv_obj_set_style_radius(light->color_dot, LV_RADIUS_CIRCLE, 0);
-    light->hint = ui_theme_label(box, "HA offline - local preview",
-                                 &lv_font_montserrat_14, COLOR_DIM, 26, 110);
-    lv_obj_set_width(light->hint, 176);
-    lv_label_set_long_mode(light->hint, LV_LABEL_LONG_DOT);
+static bool any_local_fx(void)
+{
+    for (int i = 0; i < HA_LIGHT_COUNT; i++) {
+        if (s_lights[i].local_fx != LOCAL_FX_NONE) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool dash_ui_paused(void)
+{
+    return s_ui_paused;
+}
+
+/* Everything the timer keeps current, at once (mount, wake). The renders
+ * diff against what they last painted, so changes made while dark show. */
+static void dash_refresh_all(void)
+{
+    update_header();
+    update_clock();
+    update_weather();
+    update_status_network();
+    update_status_audio();
+    update_lights();
+    home_update_ha();
 }
 
 static void dashboard_timer_cb(lv_timer_t *timer)
@@ -4407,19 +3263,42 @@ static void dashboard_timer_cb(lv_timer_t *timer)
 
     const uint32_t tick = ++s_ticks;
 
-    update_status_audio();
-    update_weather_animation();
-
-    for (int i = 0; i < HA_LIGHT_COUNT; i++) {
-        light_update_accent(&s_lights[i], tick);
+    /* F9: a running FX keeps the screensaver away (it would stop the engine
+     * with the dashboard); the backlight still goes off on time, with the
+     * dashboard mounted. */
+    if ((tick % SLOW_TICK_DIVIDER) == 0) {
+        app_manager_idle_block_saver(any_local_fx());
     }
-    update_local_light_fx(tick);
+
+    /* Dark: the FX engine and the HA pull keep running, nothing is drawn.
+     * Motion stops first (R6) with the views still live, and the views
+     * catch up in one pass on wake. */
+    const bool dark = app_manager_idle_display_off();
+    if (!dark && s_ui_paused) {
+        s_ui_paused = false;
+        motion_sync();
+        dash_refresh_all();
+    }
+    motion_sync();
+    s_ui_paused = dark;
+    if (dark) {
+        update_local_light_fx();
+        if ((tick % HA_TICK_DIVIDER) == 0) {
+            update_lights();
+        }
+        return;
+    }
+
+    home_tick();
+    update_status_audio();
+
+    update_local_light_fx();
     update_kitchen_timer_ui();
-    update_sublights();
 
     if ((tick % HA_TICK_DIVIDER) == 0) {
         update_weather();
         update_lights();
+        home_update_ha();
     }
     if ((tick % SLOW_TICK_DIVIDER) == 0) {
         update_header();
@@ -4439,66 +3318,42 @@ esp_err_t dashboard_mount(lv_obj_t *parent)
 
     memset(&s_ui, 0, sizeof(s_ui));
     memset(s_lights, 0, sizeof(s_lights));
-    s_ui.detail_kind = -1;
+    s_ui.screen = SCREEN_HOME;
     s_ticks = 0;
-    s_alarm_pulse_on = false;
     s_async_pending = false;
     s_open_requested = false;
     s_close_requested = false;
     s_replace_requested = false;
     s_requested_kind = 0;
     snprintf(s_weather_condition, sizeof(s_weather_condition), "cloudy");
-    s_sublight_group = -1;
+    s_active_scene = -1;
+    s_scene_applying = false;
+    home_reset();
+    room_reset();
+
+    for (int i = 0; i < HA_LIGHT_COUNT; i++) {
+        light_state_init(&s_lights[i], i);
+        fx_keep_restore(&s_lights[i]);
+    }
+    sublight_state_init();
+
+    ui_theme_v3_init();
+    /* The gate is known before the first render arms anything. */
+    ui3_motion_set(motion_wanted());
 
     s_ui.dash = lv_obj_create(parent);
+    lv_obj_remove_style_all(s_ui.dash);
     lv_obj_set_pos(s_ui.dash, 0, 0);
     lv_obj_set_size(s_ui.dash, BSP_LCD_H_RES, BSP_LCD_V_RES);
     lv_obj_remove_flag(s_ui.dash, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_set_style_bg_opa(s_ui.dash, LV_OPA_TRANSP, 0);
-    lv_obj_set_style_border_width(s_ui.dash, 0, 0);
-    lv_obj_set_style_radius(s_ui.dash, 0, 0);
-    lv_obj_set_style_pad_all(s_ui.dash, 0, 0);
+    lv_obj_set_style_bg_color(s_ui.dash, lv_color_hex(UI3_BG), 0);
+    lv_obj_set_style_bg_opa(s_ui.dash, LV_OPA_COVER, 0);
 
-    s_ui.grid = lv_obj_create(s_ui.dash);
-    lv_obj_set_pos(s_ui.grid, 0, 0);
-    lv_obj_set_size(s_ui.grid, BSP_LCD_H_RES, BSP_LCD_V_RES);
-    lv_obj_remove_flag(s_ui.grid, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_set_style_bg_opa(s_ui.grid, LV_OPA_TRANSP, 0);
-    lv_obj_set_style_border_width(s_ui.grid, 0, 0);
-    lv_obj_set_style_radius(s_ui.grid, 0, 0);
-    lv_obj_set_style_pad_all(s_ui.grid, 0, 0);
+    home_build(s_ui.dash);
 
-    ui_theme_icon_badge(s_ui.grid, 28, 14, 38, UI_COLOR_CYAN, LV_SYMBOL_HOME,
-                        &lv_font_montserrat_20, NULL);
-    ui_theme_label(s_ui.grid, "DASHBOARD", &lv_font_montserrat_28, COLOR_TEXT,
-                   76, 18);
-    s_ui.ha_pill = ui_theme_pill(s_ui.grid, "HA OFFLINE", tint(COLOR_RED, 5),
-                                 COLOR_RED, COLOR_RED, 284, 20, 26,
-                                 &s_ui.ha_label);
-    s_ui.header_date = ui_theme_label(s_ui.grid,
-                                      "Card grid  /  clock not synced",
-                                      &lv_font_montserrat_14, COLOR_MUTED, 78,
-                                      54);
-
-    make_button(s_ui.grid, "ALL ON", 710, 16, 92, 36,
-                &lv_font_montserrat_14, all_on_cb, NULL, NULL);
-    make_button(s_ui.grid, "ALL OFF", 810, 16, 92, 36,
-                &lv_font_montserrat_14, all_off_cb, NULL, NULL);
-
-    build_clock_card(s_ui.grid);
-    build_weather_card(s_ui.grid);
-    build_status_card(s_ui.grid);
-    for (int i = 0; i < HA_LIGHT_COUNT; i++) {
-        build_light_card(s_ui.grid, i);
-    }
-
-    update_header();
-    update_clock();
-    update_weather();
-    update_status_network();
-    update_status_audio();
-    update_lights();
-    update_weather_animation();
+    s_ui_paused = false;
+    dash_refresh_all();
+    app_manager_idle_block_saver(any_local_fx());
 
     s_timer = lv_timer_create(dashboard_timer_cb, TIMER_PERIOD_MS, NULL);
     if (s_timer == NULL) {
@@ -4522,6 +3377,8 @@ void dashboard_unmount(void)
         lv_timer_delete(s_timer);
         s_timer = NULL;
     }
+    /* A queued screen transition must not run after the tree is gone. */
+    lv_async_call_cancel(detail_async_cb, NULL);
 
     s_async_pending = false;
     s_open_requested = false;
@@ -4529,10 +3386,18 @@ void dashboard_unmount(void)
     s_replace_requested = false;
     s_requested_kind = 0;
     s_ticks = 0;
-    s_sublight_group = -1;
+    s_ui_paused = false;
+    s_active_scene = -1;
+    s_scene_applying = false;
+    app_manager_idle_block_saver(false);
+    for (int i = 0; i < HA_LIGHT_COUNT; i++) {
+        fx_keep_save(&s_lights[i]);
+    }
     memset(&s_ui, 0, sizeof(s_ui));
     memset(s_lights, 0, sizeof(s_lights));
-    memset(s_sublight_ui, 0, sizeof(s_sublight_ui));
+    memset(s_sublights, 0, sizeof(s_sublights));
+    home_reset();
+    room_reset();
 
     bsp_display_unlock();
 }
@@ -4540,7 +3405,7 @@ void dashboard_unmount(void)
 const app_desc_t dashboard_app = {
     .id = "dashboard",
     .title = "Dashboard",
-    .description = "Clock, weather, status and four light cards.",
+    .description = "Home: clock, weather, status, rooms and scenes.",
     .mount = dashboard_mount,
     .unmount = dashboard_unmount,
 };

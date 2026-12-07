@@ -36,6 +36,14 @@ typedef enum {
 static idle_state_t s_idle_state;
 static const char *s_idle_return_id;
 static bool s_idle_touch_pressed;
+/* U2: the screensaver failed to mount; no retry before a real touch. */
+static bool s_saver_failed;
+/* F9: the current app needs to keep running (a dashboard light FX). */
+static bool s_saver_blocked;
+/* Display off with an app mounted instead of the screensaver: a clear
+ * full-screen object on the system layer takes the wake touch, so a tap in
+ * the dark cannot reach the app (toggle a light). */
+static lv_obj_t *s_wake_catcher;
 
 static const app_desc_t *const s_apps[] = {
     &launcher_app,
@@ -60,15 +68,20 @@ static const app_desc_t *find_app(const char *id)
     return NULL;
 }
 
+/* UI v3: the dashboard is home. The launcher stays in the table for the
+ * selftest and as a fallback, but nothing in the UI navigates to it. */
+#define HOME_APP_ID "dashboard"
+
 static void home_clicked_cb(lv_event_t *e)
 {
     (void)e;
-    app_manager_request("launcher");
+    app_manager_request(HOME_APP_ID);
 }
 
 static void add_home_button(void)
 {
-    if (s_current == &launcher_app || s_current == &screensaver_app) {
+    /* The dashboard has its own Apps button; the screensaver is fullscreen. */
+    if (s_current == &dashboard_app || s_current == &screensaver_app) {
         return;
     }
 
@@ -122,8 +135,10 @@ static esp_err_t switch_locked(const app_desc_t *app)
         lv_obj_clean(s_content);
         lv_obj_t *label = lv_label_create(s_content);
         lv_label_set_text(label, "App failed to start");
-        lv_obj_set_style_text_color(label, lv_color_hex(0xF87171), 0);
+        lv_obj_set_style_text_color(label, lv_color_hex(UI3_ERR), 0);
         lv_obj_center(label);
+        /* U1: never stuck here; HOME requests the dashboard. */
+        add_home_button();
         return err;
     }
 
@@ -142,18 +157,92 @@ static void restore_backlight(void)
     (void)bsp_display_brightness_set(active_brightness());
 }
 
+static void wake_catcher_drop(void)
+{
+    if (s_wake_catcher != NULL) {
+        lv_obj_delete_async(s_wake_catcher);
+        s_wake_catcher = NULL;
+    }
+}
+
+/* Back on in place: the app is still mounted and only the backlight went
+ * off. */
+static void wake_in_place(const char *how)
+{
+    s_idle_state = IDLE_ACTIVE;
+    restore_backlight();
+    ESP_LOGI(TAG, "wake in place (%s)", how);
+}
+
+static void wake_catcher_cb(lv_event_t *e)
+{
+    const lv_event_code_t code = lv_event_get_code(e);
+    if (code == LV_EVENT_PRESSED) {
+        if (s_idle_state == IDLE_DISPLAY_OFF) {
+            wake_in_place("touch");
+        }
+        /* The rest of this touch ends as PRESS_LOST here: no click, no
+         * drag, on anything. */
+        lv_indev_wait_release(lv_indev_active());
+    } else if (code == LV_EVENT_RELEASED || code == LV_EVENT_PRESS_LOST) {
+        /* Once: wake_catcher_drop() may have scheduled it already. */
+        if (lv_event_get_target_obj(e) == s_wake_catcher) {
+            wake_catcher_drop();
+        }
+    }
+}
+
+static void wake_catcher_arm(void)
+{
+    if (s_wake_catcher != NULL || s_disp == NULL) {
+        return;
+    }
+    lv_obj_t *obj = lv_obj_create(lv_display_get_layer_sys(s_disp));
+    if (obj == NULL) {
+        return; /* the update_idle_state fallback still wakes it */
+    }
+    lv_obj_remove_style_all(obj);
+    lv_obj_set_pos(obj, 0, 0);
+    lv_obj_set_size(obj, BSP_LCD_H_RES, BSP_LCD_V_RES);
+    lv_obj_remove_flag(obj, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(obj, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_PRESS_LOCK);
+    lv_obj_add_event_cb(obj, wake_catcher_cb, LV_EVENT_ALL, NULL);
+    s_wake_catcher = obj;
+}
+
+/* Display off without the screensaver (U2 mount failure, or F9 blocked
+ * it): the app stays mounted and the wake catcher takes the next touch. */
+static void display_off_in_place(const app_settings_t *settings)
+{
+    s_idle_state = IDLE_DISPLAY_OFF;
+    (void)bsp_display_brightness_set(0);
+    wake_catcher_arm();
+    ESP_LOGI(TAG, "display off after %u min idle (no screensaver%s)",
+             (unsigned)settings->screen_off_minutes,
+             s_saver_blocked ? ", app busy" : "");
+}
+
 static bool begin_screensaver(void)
 {
     if (s_current == &screensaver_app) {
         s_idle_state = IDLE_SCREENSAVER;
         return true;
     }
-    s_idle_return_id = s_current != NULL ? s_current->id : "launcher";
+    if (s_saver_failed) {
+        return false;
+    }
+    s_idle_return_id = s_current != NULL ? s_current->id : HOME_APP_ID;
     s_idle_state = IDLE_SCREENSAVER;
+    s_idle_touch_pressed = false;
     esp_err_t err = switch_locked(&screensaver_app);
     if (err != ESP_OK) {
+        /* U2: keep the return id, go back to that app and latch: retrying
+         * every 50 ms would remount it over and over. */
+        ESP_LOGW(TAG, "screensaver failed; back to '%s' until a touch",
+                 s_idle_return_id);
+        s_saver_failed = true;
         s_idle_state = IDLE_ACTIVE;
-        s_idle_return_id = NULL;
+        s_pending_id = s_idle_return_id;
         restore_backlight();
         return false;
     }
@@ -170,6 +259,63 @@ static void update_idle_state(void)
     uint32_t idle_ms = lv_display_get_inactive_time(s_disp);
     uint32_t saver_ms = (uint32_t)settings->screen_saver_minutes * 60000u;
     uint32_t off_ms = (uint32_t)settings->screen_off_minutes * 60000u;
+
+    /* U2: a real touch re-arms the screensaver after a failed mount. */
+    if (s_saver_failed && idle_ms < 1000u) {
+        s_saver_failed = false;
+    }
+
+    /* Every state has an exit (idle audit):
+     *   ACTIVE      -> SCREENSAVER (saver mounted) or DISPLAY_OFF in place;
+     *   SCREENSAVER -> ACTIVE on the saver's wake touch, DISPLAY_OFF on time;
+     *   DISPLAY_OFF -> ACTIVE on the saver's wake touch, or in place on the
+     *                  catcher's touch (fallback: any recent activity).
+     * The state also follows the mounted app, so a switch made while idle
+     * (an app request, the selftest) cannot strand it. */
+    const bool saver_up = s_current == &screensaver_app;
+    if (s_idle_state == IDLE_SCREENSAVER && !saver_up) {
+        s_idle_state = IDLE_ACTIVE;
+        s_idle_return_id = NULL;
+        s_idle_touch_pressed = false;
+    } else if (s_idle_state == IDLE_ACTIVE && saver_up &&
+               s_pending_id == NULL) {
+        /* Mounted by a request: its touch must still lead out of it. */
+        s_idle_state = IDLE_SCREENSAVER;
+        s_idle_touch_pressed = false;
+    }
+
+    if (s_idle_state == IDLE_DISPLAY_OFF) {
+        if (saver_up) {
+            wake_catcher_drop(); /* the saver takes its own wake touch */
+        } else if (idle_ms < 1000u) {
+            /* A touch the catcher did not get (or none could be made):
+             * wake, and end that touch without a click on the app. */
+            wake_catcher_drop();
+            for (lv_indev_t *indev = lv_indev_get_next(NULL); indev != NULL;
+                 indev = lv_indev_get_next(indev)) {
+                if (lv_indev_get_type(indev) == LV_INDEV_TYPE_POINTER &&
+                    lv_indev_get_state(indev) == LV_INDEV_STATE_PRESSED) {
+                    lv_indev_wait_release(indev);
+                }
+            }
+            wake_in_place("activity");
+            return;
+        } else {
+            wake_catcher_arm(); /* entered dark from the saver, then an app */
+        }
+    } else if (s_wake_catcher != NULL && idle_ms >= 1000u) {
+        /* Awake and no finger down for a second: its PRESS_LOST never came
+         * (an indev reset), so it must not eat the next touch. */
+        wake_catcher_drop();
+    }
+
+    /* Without a screensaver the display still goes off on time. */
+    if (s_idle_state == IDLE_ACTIVE && (s_saver_failed || s_saver_blocked)) {
+        if (off_ms > 0 && idle_ms >= off_ms) {
+            display_off_in_place(settings);
+        }
+        return;
+    }
 
     if (s_idle_state == IDLE_ACTIVE && saver_ms > 0 && idle_ms >= saver_ms) {
         (void)begin_screensaver();
@@ -232,9 +378,9 @@ void app_manager_idle_touch(bool pressed)
 
     s_idle_touch_pressed = false;
     restore_backlight();
-    const char *target = s_idle_return_id != NULL ? s_idle_return_id : "launcher";
+    const char *target = s_idle_return_id != NULL ? s_idle_return_id : HOME_APP_ID;
     if (find_app(target) == NULL) {
-        target = "launcher";
+        target = HOME_APP_ID;
     }
     s_idle_state = IDLE_ACTIVE;
     s_idle_return_id = NULL;
@@ -247,6 +393,14 @@ bool app_manager_idle_display_off(void)
     return s_idle_state == IDLE_DISPLAY_OFF;
 }
 
+void app_manager_idle_block_saver(bool block)
+{
+    if (block != s_saver_blocked) {
+        s_saver_blocked = block;
+        ESP_LOGI(TAG, "screensaver %s", block ? "held off" : "allowed");
+    }
+}
+
 #if CONFIG_APP_SWITCH_SELFTEST
 static void selftest_task(void *arg)
 {
@@ -256,8 +410,10 @@ static void selftest_task(void *arg)
     const size_t baseline = app_manager_child_count();
     const unsigned int0 = (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
     const unsigned psram0 = (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
-    const char *cycle[] = {"dashboard", "organism", "tuner", "settings",
-                           "launcher"};
+    /* Ends on the dashboard (the default boot app, no HOME button) so the
+     * final child count compares like for like with the baseline. */
+    const char *cycle[] = {"organism", "tuner", "settings", "launcher",
+                           "dashboard"};
     int switches = 0;
 
     ESP_LOGI(TAG, "selftest start: children=%u int=%u psram=%u",
@@ -330,9 +486,9 @@ esp_err_t app_manager_start(lv_display_t *disp)
 
     const app_desc_t *boot = find_app(CONFIG_APP_BOOT_APP);
     if (boot == NULL) {
-        ESP_LOGW(TAG, "unknown boot app '%s'; using launcher",
+        ESP_LOGW(TAG, "unknown boot app '%s'; using " HOME_APP_ID,
                  CONFIG_APP_BOOT_APP);
-        boot = find_app("launcher");
+        boot = find_app(HOME_APP_ID);
     }
     esp_err_t err = switch_locked(boot);
     if (err == ESP_OK) {
@@ -373,6 +529,12 @@ esp_err_t app_manager_switch(const char *id)
 
 esp_err_t app_manager_request(const char *id)
 {
+    /* UI requests for the retired launcher go home instead (the Organism
+     * HOME hotspot still asks for "launcher"). The selftest switches with
+     * app_manager_switch(), which is not redirected. */
+    if (id != NULL && strcmp(id, "launcher") == 0) {
+        id = HOME_APP_ID;
+    }
     if (find_app(id) == NULL) {
         return ESP_ERR_NOT_FOUND;
     }

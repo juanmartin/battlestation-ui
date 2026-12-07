@@ -243,6 +243,54 @@ static void test_v2_migration(void)
     CHECK(out.screen_off_minutes == 20);
 }
 
+/* A blob from a build with a newer codec (here: a v4 that appends one int)
+ * must be rejected without touching the output, so the NVS service keeps
+ * the stored blob and runs on defaults in RAM. */
+static void test_newer_version_rejected(void)
+{
+    const size_t newer_size = sizeof(app_settings_t) + sizeof(int32_t);
+    uint8_t blob[sizeof(settings_codec_header_t) + sizeof(app_settings_t) +
+                 sizeof(int32_t) + 4u];
+    app_settings_t newer;
+    app_settings_t out;
+    app_settings_t before;
+
+    settings_codec_defaults(&newer);
+    strcpy(newer.wifi_ssid, "NewerWifi");
+    strcpy(newer.ha_token, "newer-token");
+
+    settings_codec_header_t header = {
+        .magic = SETTINGS_MAGIC,
+        .version = (uint16_t)(SETTINGS_VERSION + 1u),
+        .size = (uint16_t)newer_size,
+    };
+    const int32_t extra = 1;
+    memset(blob, 0, sizeof(blob));
+    size_t offset = 0;
+    memcpy(blob + offset, &header, sizeof(header));
+    offset += sizeof(header);
+    memcpy(blob + offset, &newer, sizeof(newer));
+    offset += sizeof(newer);
+    memcpy(blob + offset, &extra, sizeof(extra));
+    offset += sizeof(extra);
+    uint32_t crc = test_crc32(blob, offset);
+    memcpy(blob + offset, &crc, sizeof(crc));
+    offset += sizeof(crc);
+
+    memset(&out, 0x5A, sizeof(out));
+    memcpy(&before, &out, sizeof(out));
+    CHECK(!settings_codec_deserialize(&out, blob, offset));
+    CHECK(memcmp(&out, &before, sizeof(out)) == 0);
+
+    /* The current version with the newer payload size is rejected too. */
+    header.version = SETTINGS_VERSION;
+    memcpy(blob, &header, sizeof(header));
+    crc = test_crc32(blob, offset - sizeof(crc));
+    memcpy(blob + offset - sizeof(crc), &crc, sizeof(crc));
+    CHECK(!settings_codec_deserialize(&out, blob, offset));
+    CHECK(memcmp(&out, &before, sizeof(out)) == 0);
+}
+
 static void test_corruption(void)
 {
     app_settings_t in;
@@ -286,6 +334,7 @@ int main(void)
     test_roundtrip();
     test_v1_migration();
     test_v2_migration();
+    test_newer_version_rejected();
     test_corruption();
     return test_report("test_settings");
 }
