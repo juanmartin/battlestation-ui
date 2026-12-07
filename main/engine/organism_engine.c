@@ -1113,6 +1113,15 @@ void organism_engine_step_into(organism_engine_t *engine, uint16_t *dst,
     render_frame(engine, dst, src);
 }
 
+void organism_engine_mark_overlay(organism_engine_t *engine,
+                                  const uint16_t *frame, int y0, int y1)
+{
+    if (engine == NULL || y1 <= y0) {
+        return;
+    }
+    organism_audio_fx_mark_overlay(engine->audio_fx, frame, y0, y1);
+}
+
 const uint16_t *organism_engine_buffer(const organism_engine_t *engine, int index)
 {
     if (engine == NULL || engine->buffers[0] == NULL ||

@@ -74,6 +74,14 @@ struct organism_audio_fx {
     int16_t *osc_a;   /* cymatics: per block column terms */
     int16_t *osc_b;
     afx_point_t *points; /* 3D: AFX_3D_ROWS x AFX_HISTORY_COLS */
+    /* CYMATIC output is constant per 4x4 block wherever its previous
+     * frame was. cym_frame is the last frame it wrote and cym_rows[by]
+     * says block row by of it still is (overlay rows are reported via
+     * organism_audio_fx_mark_overlay); there a block row's trail input is
+     * one pixel per block instead of every pixel. */
+    const uint16_t *cym_frame;
+    uint8_t *cym_rows;
+    uint8_t *cym_rows_next;
     afx_row_t rows_3d[AFX_3D_ROWS];
 };
 
@@ -358,6 +366,7 @@ typedef struct {
     const uint16_t *src;
     int horizon;   /* 3D */
     bool trail;    /* 3D, cymatics */
+    const uint8_t *src_blocks; /* cymatics: block rows of src known constant */
     int phase;     /* cymatics */
     int sharpness;
     int level_gain;
@@ -768,12 +777,28 @@ static void cymatics_job(void *ctx, int index, int worker)
             block_colors[bx] = trail ? organism_trail_scale(&fx->trail_cur, color)
                                      : color;
         }
+        const int by = y / AFX_BLOCK;
+        const bool src_constant = trail && job->src_blocks != NULL &&
+                                  job->src_blocks[by] != 0u;
+        if (src_constant) {
+            /* Every pixel of a block has the same previous colour: blend
+             * per block (the same sum the per-pixel blend makes). */
+            const uint16_t *in = organism_phys_row_const(
+                job->src, width, height, fx->rotate_180, y);
+            for (int bx = 0; bx < blocks; bx++) {
+                const int x = bx * AFX_BLOCK;
+                const uint16_t before = in[fx->rotate_180 ? width - 1 - x : x];
+                block_colors[bx] = (uint16_t)(block_colors[bx] +
+                                              organism_trail_scale(&fx->trail_prev,
+                                                                   before));
+            }
+        }
         organism_expand_blocks(line, block_colors, width, fx->rotate_180);
         const int rows = height - y < AFX_BLOCK ? height - y : AFX_BLOCK;
         for (int r = 0; r < rows; r++) {
             uint16_t *out = organism_phys_row(job->dst, width, height,
                                               fx->rotate_180, y + r);
-            if (trail) {
+            if (trail && !src_constant) {
                 organism_trail_blend_run(
                     out,
                     organism_phys_row_const(job->src, width, height,
@@ -783,6 +808,9 @@ static void cymatics_job(void *ctx, int index, int worker)
                 memcpy(out, line, row_bytes);
             }
         }
+        /* Constant per block unless an unknown previous frame showed
+         * through the trail. */
+        fx->cym_rows_next[by] = (uint8_t)(!trail || src_constant);
     }
 }
 
@@ -831,12 +859,17 @@ static void render_cymatics(organism_audio_fx_t *fx,
         .dst = dst,
         .src = src,
         .trail = trail,
+        .src_blocks = src != NULL && src == fx->cym_frame ? fx->cym_rows : NULL,
         .phase = phase,
         .sharpness = sharpness,
         .level_gain = level_gain,
         .bass_lift = bass_lift,
     };
     organism_parallel_for(&fx->parallel, cymatics_job, &job, band_count(fx));
+    uint8_t *rows = fx->cym_rows;
+    fx->cym_rows = fx->cym_rows_next;
+    fx->cym_rows_next = rows;
+    fx->cym_frame = dst;
 }
 
 organism_audio_fx_t *organism_audio_fx_create(int width, int height,
@@ -870,9 +903,13 @@ organism_audio_fx_t *organism_audio_fx_create(int width, int height,
     fx->osc_a = alloc((size_t)blocks * sizeof(int16_t));
     fx->osc_b = alloc((size_t)blocks * sizeof(int16_t));
     fx->points = alloc((size_t)AFX_3D_ROWS * AFX_HISTORY_COLS * sizeof(afx_point_t));
+    const size_t block_rows = (size_t)(height + AFX_BLOCK - 1) / AFX_BLOCK;
+    fx->cym_rows = alloc(block_rows);
+    fx->cym_rows_next = alloc(block_rows);
     if (fx->spectrogram == NULL || fx->spectrogram_3d == NULL ||
         !scratch_ok ||
-        fx->osc_a == NULL || fx->osc_b == NULL || fx->points == NULL) {
+        fx->osc_a == NULL || fx->osc_b == NULL || fx->points == NULL ||
+        fx->cym_rows == NULL || fx->cym_rows_next == NULL) {
         organism_audio_fx_destroy(fx);
         return NULL;
     }
@@ -904,6 +941,8 @@ void organism_audio_fx_destroy(organism_audio_fx_t *fx)
     free_fn(fx->osc_a);
     free_fn(fx->osc_b);
     free_fn(fx->points);
+    free_fn(fx->cym_rows);
+    free_fn(fx->cym_rows_next);
     free_fn(fx);
 }
 
@@ -930,6 +969,20 @@ void organism_audio_fx_reset(organism_audio_fx_t *fx, organism_visual_t visual)
     fx->level_smooth = 0.0f;
     fx->mode_n_q8 = 2 * 256;
     fx->mode_m_q8 = 3 * 256;
+    fx->cym_frame = NULL;
+}
+
+void organism_audio_fx_mark_overlay(organism_audio_fx_t *fx,
+                                    const uint16_t *frame, int y0, int y1)
+{
+    if (fx == NULL || frame == NULL || frame != fx->cym_frame) {
+        return;
+    }
+    y0 = clamp_int(y0, 0, fx->height);
+    y1 = clamp_int(y1, 0, fx->height);
+    for (int by = y0 / AFX_BLOCK; by * AFX_BLOCK < y1; by++) {
+        fx->cym_rows[by] = 0u;
+    }
 }
 
 void organism_audio_fx_render(organism_audio_fx_t *fx,

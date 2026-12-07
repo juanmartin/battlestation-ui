@@ -146,11 +146,15 @@ static void overlay_put(const golden_config_t *cfg, uint16_t *buf, int x, int y,
 /* What organism.c draws on top of the engine output after each step (the
  * next frame's trail source then contains it): five badges with sparse
  * "text" pixels, or a full-width panel fill. */
-static void draw_overlay(const golden_config_t *cfg, uint16_t *buf, int frame)
+/* Draws the overlay and returns the logical rows it covered. */
+static void draw_overlay(const golden_config_t *cfg, uint16_t *buf, int frame,
+                         int *first_row, int *end_row)
 {
     const int rows = overlay_rows(cfg, frame);
     const bool panel = rows > cfg->height * 52 / 600;
     const int top = cfg->height * 16 / 600;
+    *first_row = panel ? 0 : top;
+    *end_row = rows;
     for (int y = panel ? 0 : top; y < rows; y++) {
         for (int x = 0; x < cfg->width; x++) {
             const int badge = x * 5 / cfg->width;
@@ -224,6 +228,8 @@ static const organism_parallel_t k_runners[] = {
 static const char *const k_runner_names[] = { "serial", "reversed", "threaded" };
 #define GOLDEN_RUNNERS 3
 
+static bool s_skip_overlay_report; /* negative check only */
+
 static bool render_scene(const golden_config_t *cfg, int scene,
                          const organism_parallel_t *parallel,
                          uint64_t hashes[GOLDEN_FRAMES])
@@ -273,7 +279,12 @@ static bool render_scene(const golden_config_t *cfg, int scene,
         organism_engine_step_into(engine, dst, src);
         hashes[frame] = hash_pixels(dst, pixels);
         if (cfg->overlay) {
-            draw_overlay(cfg, dst, frame);
+            int y0;
+            int y1;
+            draw_overlay(cfg, dst, frame, &y0, &y1);
+            if (!s_skip_overlay_report) {
+                organism_engine_mark_overlay(engine, dst, y0, y1);
+            }
         }
     }
     organism_engine_destroy(engine);
@@ -342,5 +353,22 @@ int main(int argc, char **argv)
             }
         }
     }
+    /* The overlay report is load-bearing: without it CYMATIC blends the
+     * badges per block and the frames differ. */
+    s_skip_overlay_report = true;
+    for (int c = 0; c < GOLDEN_CONFIGS; c++) {
+        if (!k_configs[c].overlay) {
+            continue;
+        }
+        uint64_t hashes[GOLDEN_FRAMES];
+        CHECK(render_scene(&k_configs[c], ORGANISM_VISUAL_CYMATICS, &k_runners[0],
+                           hashes));
+        int differ = 0;
+        for (int f = 0; f < GOLDEN_FRAMES; f++) {
+            differ += hashes[f] != k_golden[c][ORGANISM_VISUAL_CYMATICS][f];
+        }
+        CHECK(differ > 0);
+    }
+    s_skip_overlay_report = false;
     return test_report("test_organism_golden");
 }

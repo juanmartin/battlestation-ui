@@ -807,6 +807,17 @@ static void draw_controls(uint16_t *dst, organism_visual_t visual,
                ORGANISM_HOME_W, false, false);
 }
 
+_Static_assert(ORGANISM_HOME_Y == MODE_Y && ORGANISM_HOME_H == MODE_H,
+               "the HOME badge shares the compact bar's rows");
+
+/* Logical rows draw_controls() writes: the whole panel, or the one bar of
+ * badges (HOME included) in compact mode. */
+static void controls_rows(bool panel, int *first_row, int *end_row)
+{
+    *first_row = panel ? 0 : MODE_Y;
+    *end_row = panel ? PANEL_HEIGHT : MODE_Y + MODE_H;
+}
+
 static void engine_task(void *arg)
 {
     const organism_task_ctx_t ctx = *(const organism_task_ctx_t *)arg;
@@ -944,6 +955,11 @@ static void engine_task(void *arg)
                 bool saved =
                     saved_until > (uint32_t)(esp_timer_get_time() / 1000);
                 draw_controls((uint16_t *)dst, visual, panel, &params, saved);
+                int first_row;
+                int end_row;
+                controls_rows(panel, &first_row, &end_row);
+                organism_engine_mark_overlay(ctx.engine, (uint16_t *)dst,
+                                             first_row, end_row);
             }
             step_done_us = esp_timer_get_time();
             copy_done_us = step_done_us;

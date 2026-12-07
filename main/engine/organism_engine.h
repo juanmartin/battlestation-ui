@@ -128,7 +128,17 @@ void organism_engine_set_touch(organism_engine_t *engine, const organism_touch_t
 int organism_engine_step(organism_engine_t *engine);
 
 /* Render into a caller-provided physical buffer. src is the previous frame
- * (NULL clears to black). No engine-owned buffers are required. */
+ * (NULL clears to black). No engine-owned buffers are required.
+ *
+ * A renderer may rely on src holding exactly what the engine wrote into it
+ * (CYMATIC reads one pixel per 4x4 block there), so any change the caller
+ * makes to a frame after this returns must be reported with
+ * organism_engine_mark_overlay() before the frame is passed back as src. */
 void organism_engine_step_into(organism_engine_t *engine, uint16_t *dst,
                                const uint16_t *src);
+
+/* The caller drew over logical rows y0..y1-1 of frame (for example the
+ * control badges) after the engine rendered it. */
+void organism_engine_mark_overlay(organism_engine_t *engine,
+                                  const uint16_t *frame, int y0, int y1);
 const uint16_t *organism_engine_buffer(const organism_engine_t *engine, int index);
