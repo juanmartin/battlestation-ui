@@ -6,7 +6,7 @@
  *   dashboard.c       state, HA command plumbing, FX engine, kitchen timer,
  *                     scenes, kept detail screens, navigation, lifecycle
  *   dashboard_home.c  the UI v3 home screen (docs/UI_V3_SPEC.md section 5)
- *   dashboard_room.c  the UI v3 room screen, group view (section 6)
+ *   dashboard_room.c  the UI v3 room screen: group and Bulbs views (6)
  *
  * Everything here runs on the LVGL task unless stated otherwise.
  */

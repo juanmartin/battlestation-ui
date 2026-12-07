@@ -468,12 +468,15 @@ static const char *kelvin_name(int kelvin)
 }
 
 /* A colour that may be a white. ha_client does not expose HA's color_mode,
- * and HA's rgb_color for a very warm white (2000-2200 K) is as saturated as
- * a real orange, so saturation alone cannot tell them apart: anything in the
- * warm-white hue band counts as white, as does anything unsaturated. */
+ * and HA's rgb_color for a very warm white is strongly saturated (Tanner
+ * Helland's curve, which HA uses: 2200 K -> sat ~85 %, 2000 K -> ~94 %), so
+ * a plain saturation threshold opens those whites on the Color tab. In the
+ * warm-white hue band (15..45 deg) only a near-full saturation (>= 97 %,
+ * what the panel's own swatches and hue slider send) counts as a colour.
+ * Whites below ~1900 K reach 100 % and still read as a colour. */
 static bool looks_white(int hue, int sat)
 {
-    return sat < 80 || (hue >= 15 && hue <= 45);
+    return sat < 80 || (hue >= 15 && hue <= 45 && sat < 97);
 }
 
 /* White whenever Kelvin is supported, unless the colour is clearly not a
