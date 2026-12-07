@@ -100,6 +100,9 @@ static volatile int s_req_result;        /* 0 pending, 1 sent, 2 no object */
 static volatile int s_req_slider_hz = -1;
 static volatile bool s_dragging;         /* fast timer while a drag runs */
 static volatile uint32_t s_adapter_fps;  /* adapter's own counter, read here */
+static volatile int s_preview_hz = -1;   /* slider value the preview shows */
+static volatile int s_preview_points;
+static volatile int s_preview_cycles;    /* upward crossings of the middle */
 
 static void bench_lv_timer_cb(lv_timer_t *timer)
 {
@@ -127,6 +130,24 @@ static void bench_lv_timer_cb(lv_timer_t *timer)
         if (slider != NULL) {
             lv_slider_set_value(slider, hz, LV_ANIM_OFF);
             lv_obj_send_event(slider, LV_EVENT_VALUE_CHANGED, NULL);
+        }
+        /* What the preview line shows right after the change event. */
+        lv_obj_t *preview = tuner_bench_obj(TUNER_BENCH_TONE_PREVIEW);
+        if (preview != NULL) {
+            uint32_t count = 0;
+            const lv_point_precise_t *pts = tuner_bench_preview(&count);
+            const int n = (int)count;
+            const int32_t mid = lv_obj_get_height(preview) / 2;
+            int cycles = 0;
+            for (int i = 1; i < n; i++) {
+                /* screen y grows downwards: rising is y going below mid */
+                if (pts[i - 1].y >= mid && pts[i].y < mid) {
+                    cycles++;
+                }
+            }
+            s_preview_points = n;
+            s_preview_cycles = cycles;
+            s_preview_hz = hz;
         }
     }
 }
@@ -191,8 +212,21 @@ static void cpu_end(const char *what)
     /* top 5 non-idle tasks by share of one core */
     const char *top_name[5] = { 0 };
     double top_pct[5] = { 0 };
+    const char *low_stack_name = "";
+    uint32_t low_stack = UINT32_MAX; /* bytes never used, over all tasks */
+    int helper_stack = -1;
     for (UBaseType_t i = 0; i < s_cpu_end->count; i++) {
         const TaskStatus_t *t = &s_cpu_end->tasks[i];
+        /* ipc0/ipc1 are IDF's fixed-size IPC tasks (CONFIG_ESP_IPC_TASK_
+         * STACK_SIZE); report the lowest of the rest plus the helper. */
+        if (strncmp(t->pcTaskName, "ipc", 3) != 0 &&
+            (uint32_t)t->usStackHighWaterMark < low_stack) {
+            low_stack = (uint32_t)t->usStackHighWaterMark;
+            low_stack_name = t->pcTaskName;
+        }
+        if (strcmp(t->pcTaskName, "organism_hlp") == 0) {
+            helper_stack = (int)t->usStackHighWaterMark;
+        }
         uint32_t before = 0;
         for (UBaseType_t j = 0; j < s_cpu_begin->count; j++) {
             if (s_cpu_begin->tasks[j].xHandle == t->xHandle) {
@@ -228,6 +262,11 @@ static void cpu_end(const char *what)
         used += snprintf(line + used, sizeof(line) - (size_t)used, " %s=%.0f%%",
                          top_name[k], top_pct[k]);
     }
+    if (used < (int)sizeof(line)) {
+        snprintf(line + used, sizeof(line) - (size_t)used,
+                 " min_stack=%s:%u hlp_stack=%d", low_stack_name,
+                 (unsigned)low_stack, helper_stack);
+    }
     ESP_LOGI(TAG, "%s", line);
 }
 
@@ -244,6 +283,8 @@ static double ms(uint64_t sum_us, uint32_t count)
     return count != 0 ? (double)sum_us / (double)count / 1000.0 : 0.0;
 }
 
+static bool s_window_parallel = true;
+
 static void organism_window(const char *scene, bool touch, uint32_t window_ms)
 {
     organism_bench_stats_t st;
@@ -259,10 +300,11 @@ static void organism_window(const char *scene, bool touch, uint32_t window_ms)
     const double step = ms(st.step_us, st.frames);
     const double trail = ms(st.trail_us, st.frames);
     ESP_LOGI(TAG,
-             "scene=%s touch=%d fps=%.1f frames=%u period_ms=%.1f/%.1f "
+             "scene=%s touch=%d par=%d fps=%.1f frames=%u period_ms=%.1f/%.1f "
              "step_ms=%.1f/%.1f trail_ms=%.1f draw_ms=%.1f controls_ms=%.2f "
              "copy_ms=0.0 flush_ms=%.1f/%.1f audio_ms=%.2f errors=%u",
-             scene, touch ? 1 : 0, fps, (unsigned)st.frames,
+             scene, touch ? 1 : 0, s_window_parallel ? 1 : 0, fps,
+             (unsigned)st.frames,
              ms(st.period_us, st.periods), (double)st.period_max_us / 1000.0,
              step, (double)st.step_max_us / 1000.0, trail, step - trail,
              ms(st.controls_us, st.frames), ms(st.flush_us, st.frames),
@@ -542,7 +584,14 @@ static void bench_task(void *arg)
     for (int scene = 0; scene < ORGANISM_VISUAL_COUNT; scene++) {
         organism_bench_set_synthetic(true, false);
         organism_bench_select(scene);
+        organism_bench_set_parallel(false); /* one core, for comparison */
         bench_sleep(300);
+        s_window_parallel = false;
+        organism_window(organism_bench_scene_name(scene), false,
+                        BENCH_SCENE_HALF_MS / 2);
+        organism_bench_set_parallel(true);
+        s_window_parallel = true;
+        bench_sleep(100);
         organism_window(organism_bench_scene_name(scene), false,
                         BENCH_SCENE_HALF_MS);
         organism_bench_set_synthetic(true, true);
@@ -585,6 +634,16 @@ static void bench_task(void *arg)
     send_event(TUNER_BENCH_TONE_PLAY, LV_EVENT_CLICKED);
     bench_sleep(300);
     lvgl_window("tuner-signal", 3000, NULL);
+    /* Where the page's render time goes (same signal). */
+    static const char *const variant_names[] = {
+        "tuner-signal-nowave", "tuner-signal-squarecaps", "tuner-signal-64pts",
+    };
+    for (int v = 1; v <= 3; v++) {
+        tuner_bench_set_variant(v);
+        bench_sleep(300);
+        lvgl_window(variant_names[v - 1], 2500, NULL);
+    }
+    tuner_bench_set_variant(0);
     send_event(TUNER_BENCH_TONE_PLAY, LV_EVENT_CLICKED);
     bench_sleep(1500);
 
@@ -595,6 +654,17 @@ static void bench_task(void *arg)
     s_dragging = true;
     lvgl_window("tone", BENCH_PAGE_MS, tone_drag_tick);
     s_dragging = false;
+    /* The preview's cycle count must follow the slider. */
+    static const int preview_hz[] = { 40, 110, 440, 1200 };
+    for (size_t i = 0; i < sizeof(preview_hz) / sizeof(preview_hz[0]); i++) {
+        s_preview_hz = -1;
+        s_req_slider_hz = preview_hz[i];
+        for (int wait = 0; wait < 50 && s_preview_hz != preview_hz[i]; wait++) {
+            bench_sleep(20);
+        }
+        ESP_LOGI(TAG, "tone preview: hz=%d points=%d cycles=%d", s_preview_hz,
+                 s_preview_points, s_preview_cycles);
+    }
     send_event(TUNER_BENCH_TONE_PLAY, LV_EVENT_CLICKED);
     bench_sleep(300);
     switch_app("launcher");

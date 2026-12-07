@@ -47,7 +47,6 @@ static const char *TAG = "tuner";
 #define NEEDLE_Y 268
 #define NEEDLE_HEIGHT 28
 
-#define TONE_PREVIEW_POINTS 32
 #define TONE_PREVIEW_W 340
 #define TONE_PREVIEW_H 110
 
@@ -86,6 +85,16 @@ typedef struct {
     lv_obj_t *needle;
     lv_obj_t *wave_line;
     lv_obj_t *volume_value;
+
+    /* What the tuner page shows now. LVGL style setters invalidate even
+     * when the value is unchanged, so only changes are applied. */
+    bool view_valid;
+    int needle_x;
+    uint32_t needle_color;
+    uint32_t note_color;
+    uint32_t status_color;
+    const char *direction;
+    uint32_t direction_color;
     lv_obj_t *volume_slider;
 
     /* Tone page. */
@@ -136,13 +145,34 @@ typedef struct {
     bool applying;
 } tuner_ui_t;
 
+/*
+ * A polyline drawn as ONE LVGL line task (lv_draw_line with a point
+ * array). lv_line issues one draw task per segment, and on this display
+ * each task costs about half a millisecond of hand-off between the LVGL
+ * and draw threads, so a 128-point waveform took ~65 ms per frame.
+ * Styled like lv_line (line_width/color/rounded); points are relative to
+ * the object, and only the area the line covered before and after an
+ * update is invalidated.
+ */
+#define POLYLINE_MAX_POINTS                                                 \
+    (TONE_PREVIEW_MAX_POINTS > WAVE_POINTS ? TONE_PREVIEW_MAX_POINTS        \
+                                           : WAVE_POINTS)
+
+typedef struct {
+    lv_obj_t *obj;
+    lv_point_precise_t points[POLYLINE_MAX_POINTS];
+    uint32_t count;
+    lv_area_t bounds; /* object-relative bounding box of the points */
+} tuner_polyline_t;
+
 static tuner_ui_t s_ui;
 static lv_timer_t *s_timer;
-static lv_point_precise_t s_wave_points[WAVE_POINTS];
-static lv_point_precise_t s_tone_points[TONE_PREVIEW_POINTS];
+static tuner_polyline_t s_wave;
+static tuner_polyline_t s_tone_preview;
 
 static void update_tuner_view(void);
 static void update_waveform(void);
+static void polyline_set_points(tuner_polyline_t *line, uint32_t count);
 static void update_metronome_visual(void);
 static void tone_refresh(void);
 static void metro_refresh(void);
@@ -290,6 +320,125 @@ static void tab_clicked_cb(lv_event_t *e)
 }
 
 /* ------------------------------------------------------------------------- */
+/* Polyline                                                                  */
+/* ------------------------------------------------------------------------- */
+
+static void polyline_event_cb(lv_event_t *e)
+{
+    tuner_polyline_t *line = lv_event_get_user_data(e);
+    const lv_event_code_t code = lv_event_get_code(e);
+    if (code == LV_EVENT_REFR_EXT_DRAW_SIZE) {
+        /* Same as lv_line: caps and skewed ends reach past the points. */
+        int32_t *size = lv_event_get_param(e);
+        const int32_t width = lv_obj_get_style_line_width(line->obj, LV_PART_MAIN);
+        if (*size < width) {
+            *size = width;
+        }
+        return;
+    }
+    if (code != LV_EVENT_DRAW_MAIN || line->count < 2u) {
+        return;
+    }
+
+    static lv_point_precise_t absolute[POLYLINE_MAX_POINTS];
+    lv_area_t coords;
+    lv_obj_get_coords(line->obj, &coords);
+    for (uint32_t i = 0; i < line->count; i++) {
+        absolute[i].x = line->points[i].x + coords.x1;
+        absolute[i].y = line->points[i].y + coords.y1;
+    }
+
+    lv_layer_t *layer = lv_event_get_layer(e);
+    lv_draw_line_dsc_t dsc;
+    lv_draw_line_dsc_init(&dsc);
+    dsc.base.layer = layer;
+    lv_obj_init_draw_line_dsc(line->obj, LV_PART_MAIN, &dsc);
+    const bool rounded = dsc.round_end;
+    /* lv_line rounds the first start and every segment's end. A point
+     * array applies the flags to every segment, so round the ends only
+     * and add the first start cap as the same fill the line code uses. */
+    dsc.round_start = 0;
+    dsc.points = absolute; /* copied by lv_draw_line */
+    dsc.point_cnt = line->count;
+    lv_draw_line(layer, &dsc);
+
+    if (rounded) {
+        const int32_t r = dsc.width >> 1;
+        const int32_t r_corr = (dsc.width & 1) ? 0 : 1;
+        const int32_t x = (int32_t)absolute[0].x;
+        const int32_t y = (int32_t)absolute[0].y;
+        const lv_area_t cap = { x - r, y - r, x + r - r_corr, y + r - r_corr };
+        lv_draw_fill_dsc_t fill;
+        lv_draw_fill_dsc_init(&fill);
+        fill.base.layer = layer;
+        fill.color = dsc.color;
+        fill.opa = dsc.opa;
+        fill.radius = LV_RADIUS_CIRCLE;
+        lv_draw_fill(layer, &fill, &cap);
+    }
+}
+
+static lv_obj_t *polyline_create(tuner_polyline_t *line, lv_obj_t *parent,
+                                 int w, int h)
+{
+    memset(line, 0, sizeof(*line));
+    line->obj = lv_obj_create(parent);
+    lv_obj_t *obj = line->obj;
+    lv_obj_set_pos(obj, 0, 0);
+    lv_obj_set_size(obj, w, h);
+    lv_obj_remove_flag(obj, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_remove_flag(obj, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_style_bg_opa(obj, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(obj, 0, 0);
+    lv_obj_set_style_radius(obj, 0, 0);
+    lv_obj_set_style_pad_all(obj, 0, 0);
+    lv_obj_set_style_line_width(obj, 2, 0);
+    lv_obj_set_style_line_color(obj, lv_color_hex(COLOR_CYAN), 0);
+    lv_obj_set_style_line_rounded(obj, true, 0);
+    lv_obj_add_event_cb(obj, polyline_event_cb, LV_EVENT_DRAW_MAIN, line);
+    lv_obj_add_event_cb(obj, polyline_event_cb, LV_EVENT_REFR_EXT_DRAW_SIZE,
+                        line);
+    lv_obj_refresh_ext_draw_size(obj);
+    return obj;
+}
+
+/* line->points[0..count) were rewritten: redraw what the old and the new
+ * line cover (plus the cap/skew margin), not the whole object. */
+static void polyline_set_points(tuner_polyline_t *line, uint32_t count)
+{
+    lv_area_t bounds = { LV_COORD_MAX, LV_COORD_MAX, LV_COORD_MIN, LV_COORD_MIN };
+    for (uint32_t i = 0; i < count; i++) {
+        bounds.x1 = LV_MIN(bounds.x1, (int32_t)line->points[i].x);
+        bounds.y1 = LV_MIN(bounds.y1, (int32_t)line->points[i].y);
+        bounds.x2 = LV_MAX(bounds.x2, (int32_t)line->points[i].x);
+        bounds.y2 = LV_MAX(bounds.y2, (int32_t)line->points[i].y);
+    }
+    const bool had_line = line->count >= 2u;
+    const bool has_line = count >= 2u;
+    lv_area_t dirty = has_line ? bounds : line->bounds;
+    if (had_line && has_line) {
+        dirty.x1 = LV_MIN(bounds.x1, line->bounds.x1);
+        dirty.y1 = LV_MIN(bounds.y1, line->bounds.y1);
+        dirty.x2 = LV_MAX(bounds.x2, line->bounds.x2);
+        dirty.y2 = LV_MAX(bounds.y2, line->bounds.y2);
+    }
+    line->count = count;
+    line->bounds = bounds;
+    if (!had_line && !has_line) {
+        return;
+    }
+    /* The extra draw size polyline_event_cb reports. */
+    const int32_t margin = lv_obj_get_style_line_width(line->obj, LV_PART_MAIN);
+    lv_area_t coords;
+    lv_obj_get_coords(line->obj, &coords);
+    lv_area_t area = {
+        coords.x1 + dirty.x1 - margin, coords.y1 + dirty.y1 - margin,
+        coords.x1 + dirty.x2 + margin, coords.y1 + dirty.y2 + margin,
+    };
+    lv_obj_invalidate_area(line->obj, &area);
+}
+
+/* ------------------------------------------------------------------------- */
 /* Tuner page                                                                */
 /* ------------------------------------------------------------------------- */
 
@@ -309,8 +458,11 @@ static void set_needle(float cents, bool valid)
     } else if (offset > travel) {
         offset = travel;
     }
-    lv_obj_set_x(s_ui.needle,
-                 NEEDLE_TRACK_X + (NEEDLE_TRACK_W - NEEDLE_WIDTH) / 2 + offset);
+    const int x = NEEDLE_TRACK_X + (NEEDLE_TRACK_W - NEEDLE_WIDTH) / 2 + offset;
+    if (!s_ui.view_valid || x != s_ui.needle_x) {
+        lv_obj_set_x(s_ui.needle, x);
+        s_ui.needle_x = x;
+    }
 
     uint32_t color = COLOR_DIM;
     if (valid) {
@@ -323,8 +475,19 @@ static void set_needle(float cents, bool valid)
             color = COLOR_RED;
         }
     }
-    lv_obj_set_style_bg_color(s_ui.needle, lv_color_hex(color), 0);
-    lv_obj_set_style_border_color(s_ui.needle, lv_color_hex(color), 0);
+    if (!s_ui.view_valid || color != s_ui.needle_color) {
+        lv_obj_set_style_bg_color(s_ui.needle, lv_color_hex(color), 0);
+        lv_obj_set_style_border_color(s_ui.needle, lv_color_hex(color), 0);
+        s_ui.needle_color = color;
+    }
+}
+
+static void set_status_color(uint32_t color)
+{
+    if (!s_ui.view_valid || color != s_ui.status_color) {
+        lv_obj_set_style_text_color(s_ui.status, lv_color_hex(color), 0);
+        s_ui.status_color = color;
+    }
 }
 
 static void update_tuner_view(void)
@@ -347,7 +510,7 @@ static void update_tuner_view(void)
         snprintf(buf, sizeof(buf), "%+.1f cents", result.cents);
         label_set(s_ui.cents, buf);
         label_set(s_ui.status, "tracking");
-        lv_obj_set_style_text_color(s_ui.status, lv_color_hex(COLOR_GREEN), 0);
+        set_status_color(COLOR_GREEN);
 
         const float magnitude = fabsf(result.cents);
         if (magnitude <= 5.0f) {
@@ -383,8 +546,7 @@ static void update_tuner_view(void)
          * analyzed but invalid result means silence or an unclear pitch. */
         const char *status = analyzed ? "no signal" : "listening...";
         label_set(s_ui.status, status);
-        lv_obj_set_style_text_color(
-            s_ui.status, lv_color_hex(analyzed ? COLOR_MUTED : COLOR_AMBER), 0);
+        set_status_color(analyzed ? COLOR_MUTED : COLOR_AMBER);
 
         int percent = 0;
         if (analyzed && isfinite(result.confidence)) {
@@ -401,28 +563,68 @@ static void update_tuner_view(void)
         set_needle(0.0f, false);
     }
 
-    if (s_ui.note != NULL) {
+    if (s_ui.note != NULL &&
+        (!s_ui.view_valid || note_color != s_ui.note_color)) {
         lv_obj_set_style_text_color(s_ui.note, lv_color_hex(note_color), 0);
+        s_ui.note_color = note_color;
     }
-    if (s_ui.direction_pill != NULL) {
+    /* direction is always one of the string literals above. */
+    if (s_ui.direction_pill != NULL &&
+        (!s_ui.view_valid || direction != s_ui.direction ||
+         direction_color != s_ui.direction_color)) {
         ui_theme_pill_set(s_ui.direction_pill, s_ui.direction_label, direction,
                           tuner_tint(direction_color, 5), direction_color,
                           direction_color);
+        s_ui.direction = direction;
+        s_ui.direction_color = direction_color;
     }
+    s_ui.view_valid = true;
 }
+
+#ifdef ORGANISM_BENCH
+static volatile int s_bench_variant;
+static int s_bench_applied;
+
+void tuner_bench_set_variant(int variant)
+{
+    s_bench_variant = variant;
+}
+
+const lv_point_precise_t *tuner_bench_preview(uint32_t *count)
+{
+    *count = s_tone_preview.count;
+    return s_tone_preview.points;
+}
+#endif
 
 static void update_waveform(void)
 {
     int16_t samples[WAVE_POINTS];
     size_t count = 0;
+    size_t points = WAVE_POINTS;
+    size_t stride = 1;
+#ifdef ORGANISM_BENCH
+    if (s_bench_variant != s_bench_applied) {
+        lv_obj_set_style_line_rounded(s_wave.obj, s_bench_variant != 2, 0);
+        s_bench_applied = s_bench_variant;
+    }
+    if (s_bench_variant == 1) {
+        return;
+    }
+    if (s_bench_variant == 3) {
+        points = WAVE_POINTS / 2;
+        stride = 2;
+    }
+#endif
 
     tuner_service_get_waveform(samples, WAVE_POINTS, &count);
     if (count > WAVE_POINTS) {
         count = WAVE_POINTS;
     }
 
-    for (size_t i = 0; i < WAVE_POINTS; i++) {
-        const int16_t sample = (i < count) ? samples[i] : 0;
+    for (size_t i = 0; i < points; i++) {
+        const size_t at = i * stride;
+        const int16_t sample = (at < count) ? samples[at] : 0;
         int32_t y = (WAVE_HEIGHT / 2) -
                     ((int32_t)sample * (WAVE_HEIGHT / 2 - 5)) / 32768;
         if (y < 1) {
@@ -430,11 +632,11 @@ static void update_waveform(void)
         } else if (y > WAVE_HEIGHT - 2) {
             y = WAVE_HEIGHT - 2;
         }
-        s_wave_points[i].x =
-            (lv_value_precise_t)(i * (WAVE_WIDTH - 1) / (WAVE_POINTS - 1));
-        s_wave_points[i].y = (lv_value_precise_t)y;
+        s_wave.points[i].x =
+            (lv_value_precise_t)(i * (WAVE_WIDTH - 1) / (points - 1));
+        s_wave.points[i].y = (lv_value_precise_t)y;
     }
-    lv_line_set_points(s_ui.wave_line, s_wave_points, WAVE_POINTS);
+    polyline_set_points(&s_wave, (uint32_t)points);
 }
 
 static void build_tuner_page(lv_obj_t *page)
@@ -625,16 +827,7 @@ static void build_tuner_page(lv_obj_t *page)
     lv_obj_set_style_radius(vline, 0, 0);
     lv_obj_set_style_pad_all(vline, 0, 0);
 
-    s_ui.wave_line = lv_line_create(graph);
-    lv_obj_set_pos(s_ui.wave_line, 0, 0);
-    lv_obj_set_size(s_ui.wave_line, WAVE_WIDTH, WAVE_HEIGHT);
-    lv_obj_remove_flag(s_ui.wave_line, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_set_style_bg_opa(s_ui.wave_line, LV_OPA_TRANSP, 0);
-    lv_obj_set_style_border_width(s_ui.wave_line, 0, 0);
-    lv_obj_set_style_pad_all(s_ui.wave_line, 0, 0);
-    lv_obj_set_style_line_width(s_ui.wave_line, 2, 0);
-    lv_obj_set_style_line_color(s_ui.wave_line, lv_color_hex(COLOR_CYAN), 0);
-    lv_obj_set_style_line_rounded(s_ui.wave_line, true, 0);
+    s_ui.wave_line = polyline_create(&s_wave, graph, WAVE_WIDTH, WAVE_HEIGHT);
 
     ui_theme_label(wave, "mono mix / rolling capture snapshot",
                    &lv_font_montserrat_14, COLOR_DIM, 20, 390);
@@ -670,41 +863,22 @@ static void tone_update_preview(void)
         return;
     }
 
+    /* The number of visible cycles follows the frequency (log scale), so a
+     * drag on the frequency slider visibly compresses or stretches it. */
+    static tone_preview_point_t shape[TONE_PREVIEW_MAX_POINTS];
+    const size_t count = tone_preview_build(s_ui.tone_waveform,
+                                            (float)s_ui.tone_hz, shape,
+                                            TONE_PREVIEW_MAX_POINTS);
     const float mid = (float)TONE_PREVIEW_H / 2.0f;
     const float amp = (float)s_ui.tone_amp / 100.0f *
                       ((float)TONE_PREVIEW_H / 2.0f - 6.0f);
-
-    for (int i = 0; i < TONE_PREVIEW_POINTS; i++) {
-        const float t = (float)i / (float)(TONE_PREVIEW_POINTS - 1);
-        const float phase = t * 12.5663706f; /* two cycles */
-        float v;
-
-        switch (s_ui.tone_waveform) {
-        case TONE_WAVE_SQUARE:
-            v = sinf(phase) >= 0.0f ? 1.0f : -1.0f;
-            break;
-        case TONE_WAVE_TRIANGLE: {
-            const float u = fmodf(t * 2.0f, 1.0f);
-            v = 1.0f - 4.0f * fabsf(u - 0.5f);
-            break;
-        }
-        case TONE_WAVE_SAW: {
-            const float u = fmodf(t * 2.0f, 1.0f);
-            v = 2.0f * u - 1.0f;
-            break;
-        }
-        case TONE_WAVE_SINE:
-        default:
-            v = sinf(phase);
-            break;
-        }
-
-        s_tone_points[i].x = (lv_value_precise_t)(
-            i * (TONE_PREVIEW_W - 1) / (TONE_PREVIEW_POINTS - 1));
-        s_tone_points[i].y = (lv_value_precise_t)(mid - v * amp);
+    for (size_t i = 0; i < count; i++) {
+        s_tone_preview.points[i].x =
+            (lv_value_precise_t)lroundf(shape[i].x * (float)(TONE_PREVIEW_W - 1));
+        s_tone_preview.points[i].y =
+            (lv_value_precise_t)lroundf(mid - shape[i].y * amp);
     }
-    lv_line_set_points(s_ui.tone_preview_line, s_tone_points,
-                       TONE_PREVIEW_POINTS);
+    polyline_set_points(&s_tone_preview, (uint32_t)count);
 }
 
 static void tone_preset_cb(lv_event_t *e)
@@ -924,17 +1098,8 @@ static void build_tone_page(lv_obj_t *page)
     lv_obj_set_style_radius(preview_mid, 0, 0);
     lv_obj_set_style_pad_all(preview_mid, 0, 0);
 
-    s_ui.tone_preview_line = lv_line_create(preview);
-    lv_obj_set_pos(s_ui.tone_preview_line, 0, 0);
-    lv_obj_set_size(s_ui.tone_preview_line, TONE_PREVIEW_W, TONE_PREVIEW_H);
-    lv_obj_remove_flag(s_ui.tone_preview_line, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_set_style_bg_opa(s_ui.tone_preview_line, LV_OPA_TRANSP, 0);
-    lv_obj_set_style_border_width(s_ui.tone_preview_line, 0, 0);
-    lv_obj_set_style_pad_all(s_ui.tone_preview_line, 0, 0);
-    lv_obj_set_style_line_width(s_ui.tone_preview_line, 2, 0);
-    lv_obj_set_style_line_color(s_ui.tone_preview_line, lv_color_hex(COLOR_CYAN),
-                                0);
-    lv_obj_set_style_line_rounded(s_ui.tone_preview_line, true, 0);
+    s_ui.tone_preview_line = polyline_create(&s_tone_preview, preview,
+                                             TONE_PREVIEW_W, TONE_PREVIEW_H);
 
     ui_theme_label(info,
                    "Tone and metronome share one output mixer.\n"
@@ -1544,6 +1709,8 @@ lv_obj_t *tuner_bench_obj(tuner_bench_obj_t which)
         return s_ui.tone_play.btn;
     case TUNER_BENCH_TONE_FREQ:
         return s_ui.tone_freq_slider;
+    case TUNER_BENCH_TONE_PREVIEW:
+        return s_ui.tone_preview_line;
     default:
         return NULL;
     }
