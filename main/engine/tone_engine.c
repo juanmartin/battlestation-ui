@@ -426,3 +426,129 @@ void tone_engine_render_mono(tone_engine_t *engine, int16_t *mono,
         mono[i] = tone_next_sample(engine);
     }
 }
+
+float tone_preview_cycles(float frequency_hz)
+{
+    float hz = frequency_hz;
+    if (!(hz > TONE_PREVIEW_MIN_HZ)) { /* also catches NaN */
+        hz = TONE_PREVIEW_MIN_HZ;
+    } else if (hz > TONE_PREVIEW_MAX_HZ) {
+        hz = TONE_PREVIEW_MAX_HZ;
+    }
+    const float position = logf(hz / TONE_PREVIEW_MIN_HZ) /
+                           logf(TONE_PREVIEW_MAX_HZ / TONE_PREVIEW_MIN_HZ);
+    return TONE_PREVIEW_MIN_CYCLES +
+           (TONE_PREVIEW_MAX_CYCLES - TONE_PREVIEW_MIN_CYCLES) * position;
+}
+
+/* Normalized engine waveform at a phase given in cycles (see
+ * waveform_sample): square high for the first half, triangle and sine rise
+ * from zero, saw ramps from -1 to +1. */
+static float preview_shape(tone_wave_t waveform, float u)
+{
+    switch (waveform) {
+    case TONE_WAVE_SQUARE:
+        return u < 0.5f ? 1.0f : -1.0f;
+    case TONE_WAVE_TRIANGLE:
+        if (u < 0.25f) {
+            return 4.0f * u;
+        }
+        if (u < 0.75f) {
+            return 2.0f - 4.0f * u;
+        }
+        return 4.0f * u - 4.0f;
+    case TONE_WAVE_SAW:
+        return 2.0f * u - 1.0f;
+    case TONE_WAVE_SINE:
+    default:
+        return sinf((float)TONE_TWO_PI * u);
+    }
+}
+
+static float preview_value(tone_wave_t waveform, float cycles)
+{
+    return preview_shape(waveform, cycles - floorf(cycles));
+}
+
+/* Value just before phase `cycles` (the right edge): a whole number of
+ * cycles ends a cycle (saw at the top, square low), not starts one. */
+static float preview_value_before(tone_wave_t waveform, float cycles)
+{
+    float u = cycles - floorf(cycles);
+    if (u == 0.0f && cycles > 0.0f) {
+        u = 1.0f;
+    }
+    return preview_shape(waveform, u);
+}
+
+static size_t preview_put(tone_preview_point_t *points, size_t count,
+                          size_t max_points, float x, float y)
+{
+    if (count < max_points) {
+        points[count].x = x;
+        points[count].y = y;
+        count++;
+    }
+    return count;
+}
+
+size_t tone_preview_build(tone_wave_t waveform, float frequency_hz,
+                          tone_preview_point_t *points, size_t max_points)
+{
+    if (points == NULL || max_points < 2u) {
+        return 0;
+    }
+    const float cycles = tone_preview_cycles(frequency_hz);
+    size_t count = 0;
+
+    if (waveform == TONE_WAVE_SQUARE || waveform == TONE_WAVE_TRIANGLE ||
+        waveform == TONE_WAVE_SAW) {
+        /* Corners: the square and saw jump at half and whole cycles, the
+         * triangle turns at the quarter points. The last slot is kept for
+         * the right edge. */
+        const float step = waveform == TONE_WAVE_SQUARE ? 0.5f
+                         : waveform == TONE_WAVE_SAW    ? 1.0f
+                                                        : 0.5f;
+        const float first = waveform == TONE_WAVE_TRIANGLE ? 0.25f : step;
+        const bool jump = waveform != TONE_WAVE_TRIANGLE;
+
+        count = preview_put(points, count, max_points - 1u, 0.0f,
+                            preview_value(waveform, 0.0f));
+        for (int k = 0;; k++) {
+            const float corner = first + step * (float)k;
+            if (corner >= cycles) {
+                break;
+            }
+            const float x = corner / cycles;
+            if (jump) {
+                /* Value just before the edge, then just after it. */
+                const float before = waveform == TONE_WAVE_SQUARE
+                                         ? (k % 2 == 0 ? 1.0f : -1.0f)
+                                         : 1.0f;
+                count = preview_put(points, count, max_points - 1u, x, before);
+                count = preview_put(points, count, max_points - 1u, x,
+                                    -before);
+            } else {
+                count = preview_put(points, count, max_points - 1u, x,
+                                    preview_value(waveform, corner));
+            }
+        }
+        return preview_put(points, count, max_points, 1.0f,
+                           preview_value_before(waveform, cycles));
+    }
+
+    int samples = (int)ceilf(cycles * (float)TONE_PREVIEW_SINE_POINTS_PER_CYCLE);
+    if (samples < TONE_PREVIEW_MIN_SINE_POINTS) {
+        samples = TONE_PREVIEW_MIN_SINE_POINTS;
+    }
+    if ((size_t)samples + 1u > max_points) {
+        samples = (int)max_points - 1;
+    }
+    for (int i = 0; i <= samples; i++) {
+        const float x = (float)i / (float)samples;
+        count = preview_put(points, count, max_points, x,
+                            i == samples ? preview_value_before(waveform, cycles)
+                                         : preview_value(waveform, x * cycles));
+    }
+    return count;
+}

@@ -100,3 +100,35 @@ void tone_engine_stop_sweep(tone_engine_t *engine);
 void tone_engine_render(tone_engine_t *engine, int16_t *stereo, size_t frames);
 void tone_engine_render_mono(tone_engine_t *engine, int16_t *mono,
                              size_t frames);
+
+/*
+ * Preview drawing. The number of visible cycles follows the frequency on a
+ * log scale (TONE_PREVIEW_MIN_HZ shows TONE_PREVIEW_MIN_CYCLES, MAX_HZ shows
+ * MAX_CYCLES), so every octave adds the same number of cycles and both ends
+ * of the range stay readable. Frequencies outside the range are clamped.
+ */
+#define TONE_PREVIEW_MIN_HZ 40.0f
+#define TONE_PREVIEW_MAX_HZ 1200.0f
+#define TONE_PREVIEW_MIN_CYCLES 1.0f
+#define TONE_PREVIEW_MAX_CYCLES 10.0f
+#define TONE_PREVIEW_SINE_POINTS_PER_CYCLE 16
+#define TONE_PREVIEW_MIN_SINE_POINTS 64
+/* Enough for a sine at MAX_CYCLES; the corner-only shapes need far fewer. */
+#define TONE_PREVIEW_MAX_POINTS                                       \
+    ((int)TONE_PREVIEW_MAX_CYCLES * TONE_PREVIEW_SINE_POINTS_PER_CYCLE + 2)
+
+typedef struct {
+    float x; /* 0 (left) .. 1 (right) */
+    float y; /* -1 .. 1, positive is up, same shape and phase as the engine */
+} tone_preview_point_t;
+
+float tone_preview_cycles(float frequency_hz);
+
+/*
+ * Fill points with one polyline of the waveform over the preview window:
+ * sampled for the sine, exact corners for square, triangle and saw (so edges
+ * stay vertical at any cycle count). Returns the number of points written,
+ * at most max_points (0 if points is NULL or max_points < 2).
+ */
+size_t tone_preview_build(tone_wave_t waveform, float frequency_hz,
+                          tone_preview_point_t *points, size_t max_points);

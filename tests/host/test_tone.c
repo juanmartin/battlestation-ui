@@ -1,6 +1,7 @@
 #include "tone_engine.h"
 
 #include <math.h>
+#include <stdlib.h>
 #include <stdint.h>
 #include <string.h>
 
@@ -335,6 +336,74 @@ static void test_nulls(void)
     tone_engine_render_mono(&engine, NULL, 0u);
 }
 
+/* Rising crossings of zero in a preview polyline (a vertical edge counts
+ * once: it is a pair of points at the same x). */
+static int preview_rising(const tone_preview_point_t *p, size_t n)
+{
+    int rising = 0;
+    for (size_t i = 1; i < n; i++) {
+        if (p[i - 1].y < 0.0f && p[i].y >= 0.0f) {
+            rising++;
+        }
+    }
+    return rising;
+}
+
+static void test_preview(void)
+{
+    /* Log mapping: every octave adds the same number of cycles. */
+    CHECK_NEAR(tone_preview_cycles(TONE_PREVIEW_MIN_HZ), TONE_PREVIEW_MIN_CYCLES,
+               1e-4);
+    CHECK_NEAR(tone_preview_cycles(TONE_PREVIEW_MAX_HZ), TONE_PREVIEW_MAX_CYCLES,
+               1e-4);
+    CHECK_NEAR(tone_preview_cycles(10.0f), TONE_PREVIEW_MIN_CYCLES, 1e-4);
+    CHECK_NEAR(tone_preview_cycles(20000.0f), TONE_PREVIEW_MAX_CYCLES, 1e-4);
+    CHECK_NEAR(tone_preview_cycles(NAN), TONE_PREVIEW_MIN_CYCLES, 1e-4);
+    const float octave = tone_preview_cycles(220.0f) - tone_preview_cycles(110.0f);
+    CHECK(octave > 1.0f);
+    CHECK_NEAR(tone_preview_cycles(880.0f) - tone_preview_cycles(440.0f), octave,
+               1e-3);
+
+    static const tone_wave_t waves[] = { TONE_WAVE_SINE, TONE_WAVE_SQUARE,
+                                         TONE_WAVE_TRIANGLE, TONE_WAVE_SAW };
+    static const float freqs[] = { 40.0f, 82.4f, 110.0f, 440.0f, 1000.0f, 1200.0f };
+    tone_preview_point_t pts[TONE_PREVIEW_MAX_POINTS + 8];
+    for (size_t w = 0; w < sizeof(waves) / sizeof(waves[0]); w++) {
+        int previous_rising = -1;
+        for (size_t f = 0; f < sizeof(freqs) / sizeof(freqs[0]); f++) {
+            const float cycles = tone_preview_cycles(freqs[f]);
+            const size_t n = tone_preview_build(waves[w], freqs[f], pts,
+                                                TONE_PREVIEW_MAX_POINTS);
+            CHECK(n >= 2u && n <= TONE_PREVIEW_MAX_POINTS);
+            CHECK_NEAR(pts[0].x, 0.0f, 1e-6);
+            CHECK_NEAR(pts[n - 1].x, 1.0f, 1e-6);
+            int bad = 0;
+            for (size_t i = 0; i < n; i++) {
+                bad += pts[i].y < -1.0001f || pts[i].y > 1.0001f;
+                bad += i > 0 && pts[i].x < pts[i - 1].x;
+            }
+            CHECK(bad == 0);
+            /* One rising zero crossing per started cycle after the first
+             * (the start itself sits at or below zero for every shape). */
+            const int rising = preview_rising(pts, n);
+            CHECK(abs(rising - (int)ceilf(cycles - 1.0f)) <= 1);
+            CHECK(rising >= previous_rising);
+            previous_rising = rising;
+            if (waves[w] == TONE_WAVE_SINE) {
+                CHECK((float)(n - 1u) >= cycles * 16.0f - 0.5f);
+            }
+        }
+        /* 1200 Hz must show many more cycles than 40 Hz. */
+        CHECK(previous_rising >= 8);
+    }
+    CHECK(tone_preview_build(TONE_WAVE_SINE, 440.0f, NULL, 10u) == 0u);
+    CHECK(tone_preview_build(TONE_WAVE_SINE, 440.0f, pts, 1u) == 0u);
+    /* A short buffer is filled, never overrun, and still ends at x = 1. */
+    const size_t short_n = tone_preview_build(TONE_WAVE_SQUARE, 1200.0f, pts, 9u);
+    CHECK(short_n <= 9u);
+    CHECK_NEAR(pts[short_n - 1u].x, 1.0f, 1e-6);
+}
+
 int main(void)
 {
     test_all_waveforms();
@@ -345,5 +414,6 @@ int main(void)
     test_sweeps();
     test_mono_matches_stereo();
     test_nulls();
+    test_preview();
     return test_report("test_tone");
 }
