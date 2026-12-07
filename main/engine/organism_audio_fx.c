@@ -1,5 +1,6 @@
 #include "organism_audio_fx.h"
 #include "organism_prof.h"
+#include "organism_raster.h"
 
 #include <math.h>
 #include <string.h>
@@ -34,6 +35,8 @@ struct organism_audio_fx {
     float level_smooth;
     int mode_n_q8;
     int mode_m_q8;
+    organism_trail_lut_t trail_prev; /* keep: weight of the previous frame */
+    organism_trail_lut_t trail_cur;  /* 100 - keep: weight of the new frame */
 };
 
 static int clamp_int(int value, int low, int high)
@@ -169,7 +172,7 @@ static void draw_grid(const organism_audio_fx_t *fx, uint16_t *dst,
     }
 }
 
-static void begin_frame(const organism_audio_fx_t *fx, uint16_t *dst,
+static void begin_frame(organism_audio_fx_t *fx, uint16_t *dst,
                         const uint16_t *src, int trail)
 {
     ORGANISM_PROF_BEGIN(prof_start);
@@ -178,37 +181,25 @@ static void begin_frame(const organism_audio_fx_t *fx, uint16_t *dst,
         ORGANISM_PROF_END(prof_start, ORGANISM_PROF_TRAIL);
         return;
     }
-    int keep = trail;
-    for (size_t i = 0; i < (size_t)fx->width * fx->height; i++) {
-        uint16_t old = src[i];
-        int r = (old >> 11) & 31;
-        int g = (old >> 5) & 63;
-        int b = old & 31;
-        dst[i] = (uint16_t)(((r * keep / 100) << 11) |
-                            ((g * keep / 100) << 5) | (b * keep / 100));
-    }
+    /* Each channel keeps floor(c * keep / 100). */
+    organism_trail_lut_set(&fx->trail_prev, trail);
+    organism_trail_scale_run(dst, src, (size_t)fx->width * fx->height,
+                             &fx->trail_prev);
     ORGANISM_PROF_END(prof_start, ORGANISM_PROF_TRAIL);
 }
 
-static void apply_trail(const organism_audio_fx_t *fx, uint16_t *dst,
+static void apply_trail(organism_audio_fx_t *fx, uint16_t *dst,
                         const uint16_t *src, int trail)
 {
     if (src == NULL || trail <= 0) {
         return;
     }
     ORGANISM_PROF_BEGIN(prof_start);
-    int keep = trail;
-    for (size_t i = 0; i < (size_t)fx->width * fx->height; i++) {
-        uint16_t current = dst[i];
-        uint16_t previous = src[i];
-        int r = ((current >> 11) & 31) * (100 - keep) / 100 +
-                ((previous >> 11) & 31) * keep / 100;
-        int g = ((current >> 5) & 63) * (100 - keep) / 100 +
-                ((previous >> 5) & 63) * keep / 100;
-        int b = (current & 31) * (100 - keep) / 100 +
-                (previous & 31) * keep / 100;
-        dst[i] = (uint16_t)((r << 11) | (g << 5) | b);
-    }
+    /* Per channel: floor(cur * (100 - keep) / 100) + floor(prev * keep / 100). */
+    organism_trail_lut_set(&fx->trail_prev, trail);
+    organism_trail_lut_set(&fx->trail_cur, 100 - trail);
+    organism_trail_mix_run(dst, src, (size_t)fx->width * fx->height,
+                           &fx->trail_cur, &fx->trail_prev);
     ORGANISM_PROF_END(prof_start, ORGANISM_PROF_TRAIL);
 }
 
@@ -555,6 +546,8 @@ organism_audio_fx_t *organism_audio_fx_create(int width, int height,
                                            32767.0f);
     }
     build_palettes(fx);
+    organism_trail_lut_init(&fx->trail_prev);
+    organism_trail_lut_init(&fx->trail_cur);
     fx->mode_n_q8 = 2 * 256;
     fx->mode_m_q8 = 3 * 256;
     return fx;

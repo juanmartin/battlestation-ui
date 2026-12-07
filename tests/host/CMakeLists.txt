@@ -39,6 +39,7 @@ add_executable(test_organism
     "${ENGINE_DIR}/organism_engine.c"
     "${ENGINE_DIR}/organism_fx.c"
     "${ENGINE_DIR}/organism_audio_fx.c"
+    "${ENGINE_DIR}/organism_raster.c"
 )
 target_include_directories(test_organism PRIVATE "${ENGINE_DIR}")
 target_link_libraries(test_organism PRIVATE m)
@@ -50,10 +51,18 @@ add_executable(test_organism_golden
     "${ENGINE_DIR}/organism_engine.c"
     "${ENGINE_DIR}/organism_fx.c"
     "${ENGINE_DIR}/organism_audio_fx.c"
+    "${ENGINE_DIR}/organism_raster.c"
 )
 target_include_directories(test_organism_golden PRIVATE "${ENGINE_DIR}")
 target_compile_options(test_organism_golden PRIVATE -O2 -ffp-contract=off)
 target_link_libraries(test_organism_golden PRIVATE m)
+
+add_executable(test_organism_raster
+    test_organism_raster.c
+    "${ENGINE_DIR}/organism_raster.c"
+)
+target_include_directories(test_organism_raster PRIVATE "${ENGINE_DIR}")
+target_link_libraries(test_organism_raster PRIVATE m)
 
 add_executable(test_tuner
     test_tuner.c
@@ -96,6 +105,7 @@ add_test(NAME features_levels COMMAND test_features)
 add_test(NAME mixer COMMAND test_mixer)
 add_test(NAME organism COMMAND test_organism)
 add_test(NAME organism_golden COMMAND test_organism_golden)
+add_test(NAME organism_raster COMMAND test_organism_raster)
 add_test(NAME tuner COMMAND test_tuner)
 add_test(NAME tone COMMAND test_tone)
 add_test(NAME metronome COMMAND test_metronome)

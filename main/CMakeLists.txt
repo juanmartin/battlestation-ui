@@ -18,6 +18,7 @@ set(main_srcs
     "engine/organism_engine.c"
     "engine/organism_fx.c"
     "engine/organism_audio_fx.c"
+    "engine/organism_raster.c"
     "engine/tuner_engine.c"
     "engine/tone_engine.c"
     "engine/metronome.c"
