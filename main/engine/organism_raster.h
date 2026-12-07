@@ -107,7 +107,12 @@ static inline void organism_line_advance_steep(int x0, int y0, int x1, int y1,
     const int sx = x0 < x1 ? 1 : -1;
     const int sy = y0 < y1 ? 1 : -1;
     /* x steps taken in the first n iterations */
-    const int m = d > 0 ? (int)((2LL * dx * n + d) / (2LL * d)) : 0;
+    /* 32-bit division where it cannot overflow (every frame here); the
+     * 64-bit one is a library call on this CPU. */
+    const int m = d <= 0 ? 0
+                  : dx < 32768 && n < 32768 && d < 32768
+                      ? (2 * dx * n + d) / (2 * d)
+                      : (int)((2LL * dx * n + d) / (2LL * d));
     *x = x0 + sx * m;
     *y = y0 + sy * n;
     *err = dx - d + n * dx - m * d;

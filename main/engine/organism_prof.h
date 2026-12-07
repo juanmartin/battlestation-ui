@@ -8,7 +8,9 @@
  */
 
 #define ORGANISM_PROF_TRAIL 0 /* full-frame clear, fade and trail blends */
-#define ORGANISM_PROF_PHASES 1
+#define ORGANISM_PROF_LINES 1 /* 3D SPEC line drawing (calling task's bands) */
+#define ORGANISM_PROF_JOBS 2  /* count: 3D SPEC bands the calling task ran */
+#define ORGANISM_PROF_PHASES 3
 
 #ifdef ORGANISM_BENCH
 #include <stdint.h>
@@ -19,7 +21,9 @@ void organism_prof_add(int phase, int64_t elapsed_us);
 #define ORGANISM_PROF_BEGIN(name) const int64_t name = organism_prof_now_us()
 #define ORGANISM_PROF_END(name, phase) \
     organism_prof_add((phase), organism_prof_now_us() - (name))
+#define ORGANISM_PROF_COUNT(phase, n) organism_prof_add((phase), (n))
 #else
 #define ORGANISM_PROF_BEGIN(name) ((void)0)
 #define ORGANISM_PROF_END(name, phase) ((void)0)
+#define ORGANISM_PROF_COUNT(phase, n) ((void)0)
 #endif

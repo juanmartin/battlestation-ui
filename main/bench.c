@@ -103,6 +103,9 @@ static volatile uint32_t s_adapter_fps;  /* adapter's own counter, read here */
 static volatile int s_preview_hz = -1;   /* slider value the preview shows */
 static volatile int s_preview_points;
 static volatile int s_preview_cycles;    /* upward crossings of the middle */
+static volatile uint32_t s_drag_changes;  /* slider changes sent while dragging */
+static volatile uint32_t s_drag_redraws;  /* ...after which the preview differed */
+static uint32_t s_preview_sum;
 
 static void bench_lv_timer_cb(lv_timer_t *timer)
 {
@@ -145,6 +148,16 @@ static void bench_lv_timer_cb(lv_timer_t *timer)
                     cycles++;
                 }
             }
+            uint32_t sum = (uint32_t)n;
+            for (int i = 0; i < n; i++) {
+                sum = sum * 31u + (uint32_t)(int32_t)pts[i].x;
+                sum = sum * 31u + (uint32_t)(int32_t)pts[i].y;
+            }
+            if (s_dragging) {
+                s_drag_changes++;
+                s_drag_redraws += sum != s_preview_sum ? 1u : 0u;
+            }
+            s_preview_sum = sum;
             s_preview_points = n;
             s_preview_cycles = cycles;
             s_preview_hz = hz;
@@ -302,14 +315,17 @@ static void organism_window(const char *scene, bool touch, uint32_t window_ms)
     ESP_LOGI(TAG,
              "scene=%s touch=%d par=%d fps=%.1f frames=%u period_ms=%.1f/%.1f "
              "step_ms=%.1f/%.1f trail_ms=%.1f draw_ms=%.1f controls_ms=%.2f "
-             "copy_ms=0.0 flush_ms=%.1f/%.1f audio_ms=%.2f errors=%u",
+             "copy_ms=0.0 flush_ms=%.1f/%.1f audio_ms=%.2f errors=%u "
+             "lines_ms=%.1f w0_bands=%.1f over20=%u",
              scene, touch ? 1 : 0, s_window_parallel ? 1 : 0, fps,
              (unsigned)st.frames,
              ms(st.period_us, st.periods), (double)st.period_max_us / 1000.0,
              step, (double)st.step_max_us / 1000.0, trail, step - trail,
              ms(st.controls_us, st.frames), ms(st.flush_us, st.frames),
              (double)st.flush_max_us / 1000.0, ms(st.audio_us, st.frames),
-             (unsigned)st.errors);
+             (unsigned)st.errors, ms(st.lines_us, st.frames),
+             st.frames ? (double)st.jobs / st.frames : 0.0,
+             (unsigned)st.periods_missed);
 }
 
 static void lvgl_window(const char *page, uint32_t window_ms,
@@ -601,6 +617,29 @@ static void bench_task(void *arg)
     organism_bench_set_synthetic(true, false);
     log_memory("scenes");
 
+    /* 1b. 60 fps probe: the lightest sound scenes with a 16 ms cap (the
+     * content runs fast; only whether frames make each refresh counts). */
+    static const int probe[] = {
+        ORGANISM_VISUAL_SPECTROGRAM, ORGANISM_VISUAL_SPECTRA,
+        ORGANISM_VISUAL_CYMATICS,
+    };
+    s_window_parallel = true;
+    organism_bench_set_parallel(true);
+    for (size_t i = 0; i < sizeof(probe) / sizeof(probe[0]); i++) {
+        char name[32];
+        snprintf(name, sizeof(name), "%s@16ms",
+                 organism_bench_scene_name(probe[i]));
+        organism_bench_set_synthetic(true, false);
+        organism_bench_select(probe[i]);
+        organism_bench_set_frame_ms(16);
+        bench_sleep(300);
+        organism_window(name, false, BENCH_SCENE_HALF_MS);
+        organism_bench_set_synthetic(true, true);
+        organism_window(name, true, BENCH_SCENE_HALF_MS);
+    }
+    organism_bench_set_frame_ms(0);
+    organism_bench_set_synthetic(true, false);
+
     /* 2. Mount/unmount loop on heavy scenes (exercises the stop path). */
     static const int heavy[] = {
         ORGANISM_VISUAL_CYMATICS, ORGANISM_VISUAL_SPECTROGRAM_3D,
@@ -651,9 +690,13 @@ static void bench_task(void *arg)
     send_event(TUNER_BENCH_TAB_TONE, LV_EVENT_CLICKED);
     bench_sleep(500);
     send_event(TUNER_BENCH_TONE_PLAY, LV_EVENT_CLICKED);
+    s_drag_changes = 0;
+    s_drag_redraws = 0;
     s_dragging = true;
     lvgl_window("tone", BENCH_PAGE_MS, tone_drag_tick);
     s_dragging = false;
+    ESP_LOGI(TAG, "tone drag: slider changes=%u preview changed after %u",
+             (unsigned)s_drag_changes, (unsigned)s_drag_redraws);
     /* The preview's cycle count must follow the slider. */
     static const int preview_hz[] = { 40, 110, 440, 1200 };
     for (size_t i = 0; i < sizeof(preview_hz) / sizeof(preview_hz[0]); i++) {

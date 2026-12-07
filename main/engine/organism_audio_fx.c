@@ -13,6 +13,21 @@
 /* Rows per band for the banded scenes: dst and src of one band (2 x 64 KB
  * on the panel) stay in the 256 KB L2 cache while lines are drawn. */
 #define AFX_BAND_ROWS 16 /* two workers x (dst + src) bands stay in the 256 KB L2 */
+/* 3D lines per band list: a segment per column after the first and a tick
+ * every 16 columns, per history row. Item ids are row * COLS + col, with
+ * AFX_3D_TICK set for a tick. */
+#define AFX_3D_ITEMS \
+    (AFX_3D_ROWS * (AFX_HISTORY_COLS - 1 + AFX_HISTORY_COLS / 16))
+#define AFX_3D_TICK 0x8000u
+/* 3D bands are 1 << shift rows. 16 measured fastest on the panel: 8 and 4
+ * rows cost more per line item (set-up per band) than they save. Host
+ * tests may override it to check the banding stays exact. */
+#ifndef AFX_3D_BAND_SHIFT
+#define AFX_3D_BAND_SHIFT 4
+#endif
+#define AFX_3D_ID_MASK 0x1FFFu
+_Static_assert(AFX_3D_ROWS * AFX_HISTORY_COLS <= AFX_3D_ID_MASK + 1,
+               "3D item ids fit below the tick flag");
 
 typedef struct {
     uint8_t at;
@@ -26,13 +41,12 @@ typedef struct {
 typedef struct {
     int16_t x;
     int16_t top;
-    uint16_t color;
+    uint16_t color; /* as drawn: already trail-scaled when the trail is on */
 } afx_point_t;
 
 typedef struct {
     int16_t baseline;
-    int16_t min_y;
-    uint16_t tick_color;
+    uint16_t tick_color; /* as drawn, like afx_point_t.color */
 } afx_row_t;
 
 /* Target of the banded line drawing: only rows y0..y1-1 are written. */
@@ -74,6 +88,10 @@ struct organism_audio_fx {
     int16_t *osc_a;   /* cymatics: per block column terms */
     int16_t *osc_b;
     afx_point_t *points; /* 3D: AFX_3D_ROWS x AFX_HISTORY_COLS */
+    /* 3D: the line items touching band b, in drawing order, are
+     * bin_items[bin_start[b] .. bin_start[b + 1]). */
+    uint32_t *bin_start;
+    uint16_t *bin_items;
     /* CYMATIC output is constant per 4x4 block wherever its previous
      * frame was. cym_frame is the last frame it wrote and cym_rows[by]
      * says block row by of it still is (overlay rows are reported via
@@ -436,18 +454,33 @@ static void render_spectrogram(organism_audio_fx_t *fx,
     organism_parallel_for(&fx->parallel, spectrogram_job, &job, band_count(fx));
 }
 
-static inline void band_plot(const afx_band_t *band, int x, int y,
-                             uint16_t color)
+/* Height of a full-scale 3D peak; every line item spans at most this + 1
+ * rows (a segment joins two tops of one row, a tick a top to its baseline). */
+static int afx_3d_amplitude(int height)
 {
-    if ((unsigned)x >= (unsigned)band->width || y < band->y0 || y >= band->y1) {
-        return;
-    }
-    const size_t index =
-        band->rotate ? (size_t)(band->height - 1 - y) * band->width +
-                           (size_t)(band->width - 1 - x)
-                     : (size_t)y * band->width + (size_t)x;
-    /* With a trail, color is pre-scaled and the previous frame shows
-     * through exactly as the full-frame trail pass would blend it. */
+    const int horizon = height * 24 / 100;
+    return 3 + (height - horizon) * 34 / 100;
+}
+
+/* Worst-case band list entries: every item as tall as possible. */
+static size_t afx_3d_bin_capacity(int height)
+{
+    const int bands_per_item =
+        (afx_3d_amplitude(height) >> AFX_3D_BAND_SHIFT) + 2;
+    return (size_t)AFX_3D_ITEMS * (size_t)bands_per_item;
+}
+
+/* Physical index of logical pixel (x, y), which must be on the frame. */
+static inline ptrdiff_t band_index(const afx_band_t *band, int x, int y)
+{
+    return band->rotate ? (ptrdiff_t)(band->height - 1 - y) * band->width +
+                              (band->width - 1 - x)
+                        : (ptrdiff_t)y * band->width + x;
+}
+
+static inline void band_store(const afx_band_t *band, ptrdiff_t index,
+                              uint16_t color)
+{
     band->dst[index] = band->prev != NULL
                            ? (uint16_t)(color + organism_trail_scale(band->prev,
                                                                      band->src[index]))
@@ -463,11 +496,19 @@ static void band_line(const afx_band_t *band, int x0, int y0, int x1, int y1,
     if (high < band->y0 || low >= band->y1) {
         return;
     }
+    const int width = band->width;
+    /* Index steps for one logical row down and one column right. */
+    const ptrdiff_t down = band->rotate ? -(ptrdiff_t)width : (ptrdiff_t)width;
+    const ptrdiff_t right = band->rotate ? -1 : 1;
     if (x0 == x1) {
+        if ((unsigned)x0 >= (unsigned)width) {
+            return;
+        }
         const int from = low > band->y0 ? low : band->y0;
         const int to = high < band->y1 - 1 ? high : band->y1 - 1;
-        for (int y = from; y <= to; y++) {
-            band_plot(band, x0, y, color);
+        ptrdiff_t at = band_index(band, x0, from);
+        for (int y = from; y <= to; y++, at += down) {
+            band_store(band, at, color);
         }
         return;
     }
@@ -477,14 +518,46 @@ static void band_line(const afx_band_t *band, int x0, int y0, int x1, int y1,
     int sy = y0 < y1 ? 1 : -1;
     int error = dx + dy;
     if (dx <= -dy) {
-        /* Steep: jump straight to the band's first row. */
+        /* Steep: y moves on every iteration (see
+         * organism_line_advance_steep), so jump straight to the band's first
+         * row and walk its rows with an index, from (x0, y0) inside the
+         * band up to the line's end or the band's last row. */
         const int skip = sy > 0 ? band->y0 - y0 : y0 - (band->y1 - 1);
         if (skip > 0) {
             organism_line_advance_steep(x0, y0, x1, y1, skip, &x0, &y0, &error);
         }
+        const int last = sy > 0 ? (y1 < band->y1 - 1 ? y1 : band->y1 - 1)
+                                : (y1 > band->y0 ? y1 : band->y0);
+        int rows = sy > 0 ? last - y0 + 1 : y0 - last + 1;
+        /* x runs monotonically from x0 to x1: if both ends are on the frame,
+         * every pixel is. */
+        const bool inside = (unsigned)x0 < (unsigned)width &&
+                            (unsigned)x1 < (unsigned)width;
+        const ptrdiff_t row_step = sy > 0 ? down : -down;
+        const ptrdiff_t col_step = sx > 0 ? right : -right;
+        /* Only formed into a pointer where x is on the frame. */
+        ptrdiff_t at = (band->rotate ? (ptrdiff_t)(band->height - 1 - y0) *
+                                           width + (width - 1 - x0)
+                                     : (ptrdiff_t)y0 * width + x0);
+        int x = x0;
+        for (; rows > 0; rows--) {
+            if (inside || (unsigned)x < (unsigned)width) {
+                band_store(band, at, color);
+            }
+            if (2 * error >= dy) {
+                error += dy;
+                x += sx;
+                at += col_step;
+            }
+            error += dx;
+            at += row_step;
+        }
+        return;
     }
     for (;;) {
-        band_plot(band, x0, y0, color);
+        if ((unsigned)x0 < (unsigned)width && y0 >= band->y0 && y0 < band->y1) {
+            band_store(band, band_index(band, x0, y0), color);
+        }
         if (x0 == x1 && y0 == y1) {
             break;
         }
@@ -513,15 +586,15 @@ static void band_line(const afx_band_t *band, int x0, int y0, int x1, int y1,
  */
 static void spectrogram_3d_job(void *ctx, int index, int worker)
 {
-    (void)worker;
     const afx_job_t *job = ctx;
     const organism_audio_fx_t *fx = job->fx;
     const int width = fx->width;
     const int height = fx->height;
     const int horizon = job->horizon;
     const bool trail = job->trail;
-    int y0;
-    const int rows = band_rows(fx, index, &y0);
+    const int shift = AFX_3D_BAND_SHIFT;
+    const int y0 = index << shift;
+    const int rows = height - y0 < (1 << shift) ? height - y0 : (1 << shift);
     const afx_band_t band = {
         .dst = job->dst,
         .src = job->src,
@@ -562,32 +635,111 @@ static void spectrogram_3d_job(void *ctx, int index, int worker)
         ORGANISM_PROF_END(prof_background, ORGANISM_PROF_TRAIL);
     }
 
+    ORGANISM_PROF_BEGIN(prof_lines);
     const uint16_t line_color = trail ? organism_trail_scale(&fx->trail_cur, 0x18C3u)
                                       : 0x18C3u;
     band_line(&band, 0, horizon, width - 1, horizon, line_color);
-    for (int row = AFX_3D_ROWS - 1; row >= 0; row--) {
-        const afx_row_t *info = &fx->rows_3d[row];
-        if (info->baseline < band.y0 || info->min_y >= band.y1) {
-            continue;
+    const uint16_t *item = &fx->bin_items[fx->bin_start[index]];
+    const uint16_t *const end = &fx->bin_items[fx->bin_start[index + 1]];
+    for (; item < end; item++) {
+        const unsigned id = *item & AFX_3D_ID_MASK;
+        const afx_point_t *point = &fx->points[id];
+        if (*item & AFX_3D_TICK) {
+            const afx_row_t *info = &fx->rows_3d[id / AFX_HISTORY_COLS];
+            band_line(&band, point->x, info->baseline, point->x, point->top,
+                      info->tick_color);
+        } else {
+            band_line(&band, point[-1].x, point[-1].top, point->x, point->top,
+                      point->color);
         }
-        const afx_point_t *points = &fx->points[row * AFX_HISTORY_COLS];
-        const uint16_t tick = trail ? organism_trail_scale(&fx->trail_cur,
-                                                           info->tick_color)
-                                    : info->tick_color;
-        for (int col = 0; col < AFX_HISTORY_COLS; col++) {
-            if (col > 0) {
-                const uint16_t color =
-                    trail ? organism_trail_scale(&fx->trail_cur, points[col].color)
-                          : points[col].color;
-                band_line(&band, points[col - 1].x, points[col - 1].top,
-                          points[col].x, points[col].top, color);
+    }
+    if (worker == 0) {
+        ORGANISM_PROF_END(prof_lines, ORGANISM_PROF_LINES);
+        ORGANISM_PROF_COUNT(ORGANISM_PROF_JOBS, 1);
+    }
+}
+
+/* Bands (1 << shift rows each) a line item spanning rows low..high touches;
+ * false if it is off the frame. band_line() draws nothing in any other. */
+static inline bool item_bands(int low, int high, int height, int shift,
+                              int *first, int *last)
+{
+    if (high < 0 || low >= height) {
+        return false;
+    }
+    *first = (low > 0 ? low : 0) >> shift;
+    *last = (high < height ? high : height - 1) >> shift;
+    return true;
+}
+
+static int afx_3d_band_count(int height, int shift)
+{
+    return (height + (1 << shift) - 1) >> shift;
+}
+
+/*
+ * Every band's line items in drawing order (rows far to near, per row each
+ * column's segment then its tick), so a band draws exactly the lines that
+ * reach it, in the original order, without scanning all of them. Counted
+ * first, then filled, into storage sized for the tallest possible item.
+ */
+static void bin_lines_3d(organism_audio_fx_t *fx)
+{
+    const int height = fx->height;
+    const int shift = AFX_3D_BAND_SHIFT;
+    const int bands = afx_3d_band_count(height, shift);
+    uint32_t *start = fx->bin_start;
+    memset(start, 0, (size_t)(bands + 1) * sizeof(*start));
+    for (int pass = 0; pass < 2; pass++) {
+        for (int row = AFX_3D_ROWS - 1; row >= 0; row--) {
+            const afx_point_t *points = &fx->points[row * AFX_HISTORY_COLS];
+            const int baseline = fx->rows_3d[row].baseline;
+            for (int col = 0; col < AFX_HISTORY_COLS; col++) {
+                const unsigned id = (unsigned)(row * AFX_HISTORY_COLS + col);
+                int first;
+                int last;
+                if (col > 0) {
+                    const int a = points[col - 1].top;
+                    const int b = points[col].top;
+                    if (item_bands(a < b ? a : b, a < b ? b : a, height,
+                                   shift, &first, &last)) {
+                        for (int band = first; band <= last; band++) {
+                            if (pass == 0) {
+                                start[band + 1]++;
+                            } else {
+                                fx->bin_items[start[band]++] = (uint16_t)id;
+                            }
+                        }
+                    }
+                }
+                if (col % 16 == 0) {
+                    const int top = points[col].top;
+                    if (item_bands(top < baseline ? top : baseline,
+                                   top < baseline ? baseline : top, height,
+                                   shift, &first, &last)) {
+                        for (int band = first; band <= last; band++) {
+                            if (pass == 0) {
+                                start[band + 1]++;
+                            } else {
+                                fx->bin_items[start[band]++] =
+                                    (uint16_t)(id | AFX_3D_TICK);
+                            }
+                        }
+                    }
+                }
             }
-            if (col % 16 == 0) {
-                band_line(&band, points[col].x, info->baseline,
-                          points[col].x, points[col].top, tick);
+        }
+        if (pass == 0) {
+            /* start[b + 1] holds band b's count; prefix sums turn start[b]
+             * into band b's first slot, the fill pass's cursor. */
+            for (int band = 0; band < bands; band++) {
+                start[band + 1] += start[band];
             }
         }
     }
+    /* The fill advanced start[b] to band b's end; shift back to starts. */
+    memmove(&start[1], &start[0], (size_t)bands * sizeof(*start));
+    start[0] = 0;
 }
 
 static void render_spectrogram_3d(organism_audio_fx_t *fx,
@@ -605,11 +757,18 @@ static void render_spectrogram_3d(organism_audio_fx_t *fx,
     const int width = fx->width;
     const int height = fx->height;
     const int horizon = height * 24 / 100;
+    const int keep = params->trail / 2;
+    const bool trail = src != NULL && keep > 0;
+    if (trail) {
+        organism_trail_lut_set(&fx->trail_prev, keep);
+        organism_trail_lut_set(&fx->trail_cur, 100 - keep);
+    }
 
-    /* Geometry first (same integer math as drawing it directly). */
+    /* Geometry first (same integer math as drawing it directly), with each
+     * colour as drawn: scaled by the new frame's trail weight. */
     int yaw = touch->active ? (touch->x - width / 2) / 2 : 0;
     int tilt = touch->active ? (touch->y - height / 2) / 5 : 0;
-    const int amplitude = 3 + (height - horizon) * 34 / 100;
+    const int amplitude = afx_3d_amplitude(height);
     for (int row = AFX_3D_ROWS - 1; row >= 0; row--) {
         int depth = AFX_3D_ROWS - 1 - row; /* 0 far, 63 near */
         int row_width = width * (15 + depth * 85 / (AFX_3D_ROWS - 1)) / 100;
@@ -618,32 +777,26 @@ static void render_spectrogram_3d(organism_audio_fx_t *fx,
         int baseline = horizon +
                        (height - horizon - 28) * depth / (AFX_3D_ROWS - 1) +
                        tilt * depth / (AFX_3D_ROWS - 1);
-        int min_y = baseline;
         afx_point_t *points = &fx->points[row * AFX_HISTORY_COLS];
         for (int col = 0; col < AFX_HISTORY_COLS; col++) {
             int value = fx->spectrogram_3d[row * AFX_HISTORY_COLS + col];
             int top = baseline - value * amplitude / 255;
+            const uint16_t color = fx->palette[1]
+                [clamp_int(30 + value * 3 / 4 + depth * 70 / 128, 0, 255)];
             points[col].x = (int16_t)(left + col * (row_width - 1) /
                                                  (AFX_HISTORY_COLS - 1));
             points[col].top = (int16_t)top;
-            points[col].color = fx->palette[1]
-                [clamp_int(30 + value * 3 / 4 + depth * 70 / 128, 0, 255)];
-            if (top < min_y) {
-                min_y = top;
-            }
+            points[col].color =
+                trail ? organism_trail_scale(&fx->trail_cur, color) : color;
         }
+        const uint16_t tick = fx->palette[1][35 + depth / 2];
         fx->rows_3d[row].baseline = (int16_t)baseline;
-        fx->rows_3d[row].min_y = (int16_t)min_y;
-        fx->rows_3d[row].tick_color = fx->palette[1][35 + depth / 2];
+        fx->rows_3d[row].tick_color =
+            trail ? organism_trail_scale(&fx->trail_cur, tick) : tick;
     }
+    bin_lines_3d(fx);
 
     /* Then band by band (spectrogram_3d_job). */
-    const int keep = params->trail / 2;
-    const bool trail = src != NULL && keep > 0;
-    if (trail) {
-        organism_trail_lut_set(&fx->trail_prev, keep);
-        organism_trail_lut_set(&fx->trail_cur, 100 - keep);
-    }
     afx_job_t job = {
         .fx = fx,
         .dst = dst,
@@ -652,7 +805,7 @@ static void render_spectrogram_3d(organism_audio_fx_t *fx,
         .trail = trail,
     };
     organism_parallel_for(&fx->parallel, spectrogram_3d_job, &job,
-                          band_count(fx));
+                          afx_3d_band_count(height, AFX_3D_BAND_SHIFT));
 }
 
 static void render_vectorscope(organism_audio_fx_t *fx,
@@ -903,12 +1056,17 @@ organism_audio_fx_t *organism_audio_fx_create(int width, int height,
     fx->osc_a = alloc((size_t)blocks * sizeof(int16_t));
     fx->osc_b = alloc((size_t)blocks * sizeof(int16_t));
     fx->points = alloc((size_t)AFX_3D_ROWS * AFX_HISTORY_COLS * sizeof(afx_point_t));
+    fx->bin_start = alloc(
+        (size_t)(afx_3d_band_count(height, AFX_3D_BAND_SHIFT) + 1) *
+        sizeof(uint32_t));
+    fx->bin_items = alloc(afx_3d_bin_capacity(height) * sizeof(uint16_t));
     const size_t block_rows = (size_t)(height + AFX_BLOCK - 1) / AFX_BLOCK;
     fx->cym_rows = alloc(block_rows);
     fx->cym_rows_next = alloc(block_rows);
     if (fx->spectrogram == NULL || fx->spectrogram_3d == NULL ||
         !scratch_ok ||
         fx->osc_a == NULL || fx->osc_b == NULL || fx->points == NULL ||
+        fx->bin_start == NULL || fx->bin_items == NULL ||
         fx->cym_rows == NULL || fx->cym_rows_next == NULL) {
         organism_audio_fx_destroy(fx);
         return NULL;
@@ -941,6 +1099,8 @@ void organism_audio_fx_destroy(organism_audio_fx_t *fx)
     free_fn(fx->osc_a);
     free_fn(fx->osc_b);
     free_fn(fx->points);
+    free_fn(fx->bin_start);
+    free_fn(fx->bin_items);
     free_fn(fx->cym_rows);
     free_fn(fx->cym_rows_next);
     free_fn(fx);

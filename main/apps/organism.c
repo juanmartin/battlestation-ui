@@ -186,6 +186,7 @@ static portMUX_TYPE s_bench_lock = portMUX_INITIALIZER_UNLOCKED;
 static organism_bench_stats_t s_bench_stats;
 static volatile bool s_bench_audio;
 static volatile bool s_bench_touch;
+static volatile uint32_t s_bench_frame_ms; /* 0: ORGANISM_FRAME_MS */
 static int64_t s_prof_us[ORGANISM_PROF_PHASES];
 
 int64_t organism_prof_now_us(void)
@@ -256,7 +257,9 @@ static void bench_record(int64_t period_us, int64_t audio_us, int64_t step_us,
                          int64_t controls_us, int64_t flush_us, bool error)
 {
     int64_t trail_us = s_prof_us[ORGANISM_PROF_TRAIL];
-    s_prof_us[ORGANISM_PROF_TRAIL] = 0;
+    int64_t lines_us = s_prof_us[ORGANISM_PROF_LINES];
+    int64_t jobs = s_prof_us[ORGANISM_PROF_JOBS];
+    memset(s_prof_us, 0, sizeof(s_prof_us));
     portENTER_CRITICAL(&s_bench_lock);
     organism_bench_stats_t *st = &s_bench_stats;
     st->frames++;
@@ -264,6 +267,7 @@ static void bench_record(int64_t period_us, int64_t audio_us, int64_t step_us,
     if (period_us > 0) {
         st->period_us += (uint64_t)period_us;
         st->periods++;
+        st->periods_missed += period_us > 20000 ? 1u : 0u;
         if ((uint32_t)period_us > st->period_max_us) {
             st->period_max_us = (uint32_t)period_us;
         }
@@ -274,6 +278,8 @@ static void bench_record(int64_t period_us, int64_t audio_us, int64_t step_us,
         st->step_max_us = (uint32_t)step_us;
     }
     st->trail_us += (uint64_t)trail_us;
+    st->lines_us += (uint64_t)lines_us;
+    st->jobs += (uint32_t)jobs;
     st->controls_us += (uint64_t)controls_us;
     st->flush_us += (uint64_t)flush_us;
     if ((uint32_t)flush_us > st->flush_max_us) {
@@ -299,6 +305,11 @@ void organism_bench_set_synthetic(bool audio, bool touch)
 void organism_bench_set_parallel(bool enabled)
 {
     s_helper.enabled = enabled;
+}
+
+void organism_bench_set_frame_ms(uint32_t frame_ms)
+{
+    s_bench_frame_ms = frame_ms;
 }
 #endif
 
@@ -824,7 +835,11 @@ static void engine_task(void *arg)
     uint16_t *last = NULL;
 
     TickType_t last_wake = xTaskGetTickCount();
+#ifdef ORGANISM_BENCH
+    TickType_t period = pdMS_TO_TICKS(ORGANISM_FRAME_MS);
+#else
     const TickType_t period = pdMS_TO_TICKS(ORGANISM_FRAME_MS);
+#endif
     uint32_t frames = 0;
     uint32_t interval_frames = 0;
     uint32_t interval_errors = 0;
@@ -853,6 +868,8 @@ static void engine_task(void *arg)
         const int64_t bench_period_us =
             bench_prev_start_us != 0 ? bench_start_us - bench_prev_start_us : 0;
         bench_prev_start_us = bench_start_us;
+        period = pdMS_TO_TICKS(s_bench_frame_ms != 0 ? s_bench_frame_ms
+                                                     : ORGANISM_FRAME_MS);
 #endif
 
         organism_audio_t audio = { 0 };
