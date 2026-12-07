@@ -3,6 +3,7 @@
 #include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "audio_analysis.h"
@@ -105,7 +106,17 @@ typedef struct {
     bool active;
 } organism_touch_state_t;
 
-static uint16_t *s_last;
+/* Everything the engine task owns while it runs. The task copies it at start
+ * and never reads s_engine/s_disp/s_capture, so unmount can clear those
+ * without the task dereferencing a stale or NULL global. */
+typedef struct {
+    organism_engine_t *engine;
+    lv_display_t *disp;
+    audio_capture_reader_t capture;
+    SemaphoreHandle_t exit_sem;
+    bool screensaver;
+} organism_task_ctx_t;
+
 static lv_display_t *s_disp;
 static lv_timer_t *s_input_timer;
 static bool s_dummy_enabled;
@@ -114,6 +125,7 @@ static organism_engine_t *s_engine;
 static TaskHandle_t s_task;
 static SemaphoreHandle_t s_task_exit;
 static audio_capture_reader_t s_capture;
+static organism_task_ctx_t s_task_ctx;
 
 static portMUX_TYPE s_touch_lock = portMUX_INITIALIZER_UNLOCKED;
 static organism_touch_state_t s_touch;
@@ -228,13 +240,14 @@ static float level_to_unit(float db)
     return unit;
 }
 
-static void append_capture_audio(organism_audio_t *audio)
+static void append_capture_audio(audio_capture_reader_t capture,
+                                 organism_audio_t *audio)
 {
     int16_t block[ORGANISM_CAPTURE_FRAMES * AUDIO_CHANNELS];
     size_t frames = 0;
-    if (s_capture != NULL) {
+    if (capture != NULL) {
         esp_err_t err = audio_service_capture_read(
-            s_capture, block, ORGANISM_CAPTURE_FRAMES, 0, &frames);
+            capture, block, ORGANISM_CAPTURE_FRAMES, 0, &frames);
         if (err != ESP_OK && err != ESP_ERR_TIMEOUT) {
             frames = 0;
         }
@@ -626,7 +639,8 @@ static void draw_controls(uint16_t *dst, organism_visual_t visual,
 
 static void engine_task(void *arg)
 {
-    SemaphoreHandle_t exit_sem = (SemaphoreHandle_t)arg;
+    const organism_task_ctx_t ctx = *(const organism_task_ctx_t *)arg;
+    uint16_t *last = NULL;
 
     TickType_t last_wake = xTaskGetTickCount();
     const TickType_t period = pdMS_TO_TICKS(ORGANISM_FRAME_MS);
@@ -646,7 +660,7 @@ static void engine_task(void *arg)
         }
 
         TickType_t frame_start_ticks = xTaskGetTickCount();
-        if (s_screensaver && app_manager_idle_display_off()) {
+        if (ctx.screensaver && app_manager_idle_display_off()) {
             vTaskDelay(pdMS_TO_TICKS(100));
             continue;
         }
@@ -692,8 +706,8 @@ static void engine_task(void *arg)
                 audio.dominant_hz = ((float)strongest + offset) * features.bin_hz;
             }
         }
-        append_capture_audio(&audio);
-        organism_engine_set_audio(s_engine, &audio);
+        append_capture_audio(ctx.capture, &audio);
+        organism_engine_set_audio(ctx.engine, &audio);
         last_level = audio.level;
 
         organism_touch_t touch;
@@ -714,23 +728,23 @@ static void engine_task(void *arg)
         saved_until = s_saved_until_ms;
         portEXIT_CRITICAL(&s_touch_lock);
         if (requested_visual < ORGANISM_VISUAL_COUNT) {
-            organism_engine_set_visual(s_engine,
+            organism_engine_set_visual(ctx.engine,
                                        (organism_visual_t)requested_visual);
             visual = (organism_visual_t)requested_visual;
         }
-        organism_engine_set_params(s_engine, &params);
-        organism_engine_set_touch(s_engine, &touch);
+        organism_engine_set_params(ctx.engine, &params);
+        organism_engine_set_touch(ctx.engine, &touch);
 
         int64_t step_start_us = esp_timer_get_time();
-        void *dst = esp_lv_adapter_dummy_draw_get_free_buf(s_disp);
+        void *dst = esp_lv_adapter_dummy_draw_get_free_buf(ctx.disp);
         int64_t step_done_us = step_start_us;
         int64_t copy_done_us = step_start_us;
         int64_t flush_done_us = step_start_us;
 
-        if (dst != NULL && dst != s_last) {
-            organism_engine_step_into(s_engine, (uint16_t *)dst,
-                                      clear_history ? NULL : s_last);
-            if (!s_screensaver) {
+        if (dst != NULL && dst != last) {
+            organism_engine_step_into(ctx.engine, (uint16_t *)dst,
+                                      clear_history ? NULL : last);
+            if (!ctx.screensaver) {
                 bool saved =
                     saved_until > (uint32_t)(esp_timer_get_time() / 1000);
                 draw_controls((uint16_t *)dst, visual, panel, &params, saved);
@@ -738,10 +752,10 @@ static void engine_task(void *arg)
             step_done_us = esp_timer_get_time();
             copy_done_us = step_done_us;
 
-            esp_err_t err = esp_lv_adapter_dummy_draw_flush_buf(s_disp, dst);
+            esp_err_t err = esp_lv_adapter_dummy_draw_flush_buf(ctx.disp, dst);
             flush_done_us = esp_timer_get_time();
             if (err == ESP_OK) {
-                s_last = (uint16_t *)dst;
+                last = (uint16_t *)dst;
             } else {
                 interval_errors++;
             }
@@ -793,8 +807,8 @@ static void engine_task(void *arg)
         }
     }
 
-    if (exit_sem != NULL) {
-        xSemaphoreGive(exit_sem);
+    if (ctx.exit_sem != NULL) {
+        xSemaphoreGive(ctx.exit_sem);
     }
     vTaskDelete(NULL);
 }
@@ -809,7 +823,6 @@ static void free_canvas(void)
         organism_engine_destroy(s_engine);
         s_engine = NULL;
     }
-    s_last = NULL;
     if (s_task_exit != NULL) {
         vSemaphoreDelete(s_task_exit);
         s_task_exit = NULL;
@@ -825,10 +838,10 @@ static void release_input_timer(void)
     s_touch_pressed = false;
 }
 
-static bool stop_task(void)
+static void stop_task(void)
 {
     if (s_task == NULL) {
-        return true;
+        return;
     }
 
     xTaskNotifyGive(s_task);
@@ -837,9 +850,13 @@ static bool stop_task(void)
                                  pdMS_TO_TICKS(ORGANISM_TASK_STOP_TIMEOUT_MS)) == pdTRUE;
     s_task = NULL;
     if (!exited) {
-        ESP_LOGE(TAG, "engine task did not stop; leaving canvas allocated");
+        /* A task that keeps running keeps dummy draw on: the next app is
+         * invisible and the next screensaver mount deadlocks the LVGL task.
+         * Reboot with a core dump that shows where the engine task is stuck. */
+        ESP_LOGE(TAG, "engine task did not stop within %d ms; aborting",
+                 ORGANISM_TASK_STOP_TIMEOUT_MS);
+        abort();
     }
-    return exited;
 }
 
 static void show_error(lv_obj_t *parent, const char *text)
@@ -971,8 +988,15 @@ static esp_err_t organism_mount_common(lv_obj_t *parent, bool screensaver)
                             ESP_ERR_NO_MEM);
     }
 
+    s_task_ctx = (organism_task_ctx_t){
+        .engine = s_engine,
+        .disp = s_disp,
+        .capture = s_capture,
+        .exit_sem = s_task_exit,
+        .screensaver = screensaver,
+    };
     BaseType_t created = xTaskCreatePinnedToCore(engine_task, "organism",
-                                                 ORGANISM_TASK_STACK, s_task_exit,
+                                                 ORGANISM_TASK_STACK, &s_task_ctx,
                                                  ORGANISM_TASK_PRIORITY, &s_task,
                                                  ORGANISM_TASK_CORE);
     if (created != pdPASS) {
@@ -1002,8 +1026,10 @@ void organism_unmount(void)
 {
     release_input_timer();
 
-    bool stopped = stop_task();
-    if (stopped && s_dummy_enabled && s_disp != NULL) {
+    /* Returns only once the engine task has exited (it aborts otherwise), so
+     * the engine, capture reader and exit semaphore are ours to free. */
+    stop_task();
+    if (s_dummy_enabled && s_disp != NULL) {
         esp_err_t err = esp_lv_adapter_set_dummy_draw(s_disp, false);
         if (err != ESP_OK) {
             ESP_LOGE(TAG, "dummy draw disable failed: %s", esp_err_to_name(err));
@@ -1011,15 +1037,7 @@ void organism_unmount(void)
         s_dummy_enabled = false;
     }
 
-    if (stopped) {
-        free_canvas();
-    } else {
-        /* The task still owns the engine and the exit semaphore; leaking is
-         * safer than a use-after-free. */
-        s_engine = NULL;
-        s_last = NULL;
-        s_task_exit = NULL;
-    }
+    free_canvas();
 
     s_screensaver = false;
     s_disp = NULL;

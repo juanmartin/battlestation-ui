@@ -309,7 +309,7 @@ esp_err_t audio_service_start(void)
         }
     }
 
-    BaseType_t ok = xTaskCreatePinnedToCore(audio_rx_task, "audio_rx", 4096, NULL, 12, NULL, 0);
+    BaseType_t ok = xTaskCreatePinnedToCore(audio_rx_task, "audio_rx", 6144, NULL, 12, NULL, 0);
     if (ok != pdPASS) {
         ESP_LOGE(TAG, "audio_rx task create failed");
         portENTER_CRITICAL(&s_state_lock);

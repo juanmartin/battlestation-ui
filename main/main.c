@@ -1,3 +1,6 @@
+#include <stdlib.h>
+
+#include "cJSON.h"
 #include "esp_err.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
@@ -25,6 +28,23 @@
 
 static const char *TAG = "battlestation";
 
+/* cJSON trees (HA state pushes and REST replies) live in PSRAM: plain malloc
+ * only returns internal SRAM here (SPIRAM_USE_CAPS_ALLOC), which esp_hosted,
+ * lwIP and the HTTP/WebSocket clients need. Internal RAM is the fallback. */
+static void *cjson_malloc(size_t size)
+{
+    void *p = heap_caps_malloc(size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (p == NULL) {
+        p = heap_caps_malloc(size, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    }
+    return p;
+}
+
+static void cjson_free(void *p)
+{
+    heap_caps_free(p);
+}
+
 void app_main(void)
 {
     ESP_LOGI(TAG, "Battlestation bring-up starting");
@@ -32,11 +52,23 @@ void app_main(void)
              (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
              (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
 
+    /* Before anything parses or builds JSON. */
+    cJSON_Hooks cjson_hooks = {
+        .malloc_fn = cjson_malloc,
+        .free_fn = cjson_free,
+    };
+    cJSON_InitHooks(&cjson_hooks);
+
     esp_err_t settings_err = settings_init();
     if (settings_err != ESP_OK) {
         ESP_LOGW(TAG, "settings init failed: %s; using build defaults",
                  esp_err_to_name(settings_err));
     }
+
+    /* Right after NVS is up and before esp_hosted can call esp_restart():
+     * previous-run report, esp_restart() tracing, reset counters. */
+    diag_probe_boot_init();
+
     const app_settings_t *settings = settings_get();
 
     bsp_display_cfg_t cfg = {

@@ -4,6 +4,9 @@
 # 0x6000) has room; NVS starts at 0xa000 and the app is aligned to 0x20000.
 # 8 MB app space is deliberately generous; the final single-firmware app is
 # expected to be < 4 MB.
+# The coredump partition follows the app (0x20000 + 8M = 0x820000): a panic
+# leaves an ELF core dump there for `idf.py coredump-info`.
 nvs,      data, nvs,     0xa000,   0x6000,
 phy_init, data, phy,     0x10000,  0x1000,
 factory,  app,  factory, 0x20000,  8M,
+coredump, data, coredump, 0x820000, 0x80000,

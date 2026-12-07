@@ -23,6 +23,7 @@ set(main_srcs
     "engine/settings_codec.c"
     "wifi_probe.c"
     "diag_probe.c"
+    "lv_mem_psram.c"
     "apps/launcher.c"
     "apps/dashboard.c"
     "apps/organism.c"
@@ -44,5 +45,5 @@ idf_component_register(
     INCLUDE_DIRS "." "apps" "services" "engine"
     REQUIRES esp32_p4_wifi6_touch_lcd_7b lvgl__lvgl
     PRIV_REQUIRES esp_wifi esp_event esp_netif lwip nvs_flash esp_driver_tsens
-                 esp_http_client json esp_websocket_client
+                 esp_http_client json esp_websocket_client espcoredump
 )

@@ -35,7 +35,6 @@ static const char *TAG = "tuner_service";
 
 static bool s_started;
 static bool s_broken;
-static volatile bool s_running;
 static tuner_engine_t *s_tuner;
 static tone_engine_t s_tone;
 static metronome_t s_metro;
@@ -81,13 +80,16 @@ static void wave_push(const int16_t *samples, size_t frames)
     portEXIT_CRITICAL(&s_wave_lock);
 }
 
+/* Both tasks exit only on their stop notification, never on a shared flag:
+ * a task that left on a flag could delete itself before tuner_service_stop()
+ * notified it, and xTaskNotifyGive() would then hit a freed handle. */
 static void tuner_task(void *arg)
 {
     (void)arg;
 
     TickType_t last_pitch_log = 0;
 
-    while (s_running) {
+    for (;;) {
         size_t frames = 0;
         esp_err_t err = audio_service_capture_read(
             s_capture, s_stereo_buffer, TUNER_SERVICE_READ_FRAMES, 100, &frames);
@@ -134,7 +136,7 @@ static void generator_task(void *arg)
     TickType_t last_wake = xTaskGetTickCount();
     const TickType_t period = pdMS_TO_TICKS(TUNER_SERVICE_BLOCK_MS);
 
-    while (s_running) {
+    for (;;) {
         bool tone_on = false;
         bool metro_on = false;
 
@@ -384,13 +386,11 @@ esp_err_t tuner_service_start(void)
     s_tone_off_blocks = 0;
     s_wave_pos = 0;
     memset(s_wave, 0, sizeof(s_wave));
-    s_running = true;
 
     BaseType_t ok = xTaskCreatePinnedToCore(
         tuner_task, "tuner_dsp", TUNER_SERVICE_TUNER_STACK, NULL,
         TUNER_SERVICE_TUNER_PRIO, &s_tuner_task, TUNER_SERVICE_TUNER_CORE);
     if (ok != pdPASS) {
-        s_running = false;
         close_resources();
         return ESP_ERR_NO_MEM;
     }
@@ -399,7 +399,6 @@ esp_err_t tuner_service_start(void)
         generator_task, "tuner_gen", TUNER_SERVICE_GEN_STACK, NULL,
         TUNER_SERVICE_GEN_PRIO, &s_gen_task, TUNER_SERVICE_GEN_CORE);
     if (ok != pdPASS) {
-        s_running = false;
         xTaskNotifyGive(s_tuner_task);
         xSemaphoreTake(s_tuner_exit, pdMS_TO_TICKS(TUNER_SERVICE_STOP_TIMEOUT_MS));
         s_tuner_task = NULL;
@@ -420,7 +419,6 @@ void tuner_service_stop(void)
 
     ESP_LOGI(TAG, "stop");
     audio_service_set_output_muted(true);
-    s_running = false;
     if (s_tuner_task != NULL) {
         xTaskNotifyGive(s_tuner_task);
     }

@@ -5,6 +5,7 @@
 #include "audio_analysis.h"
 #include "bsp/display.h"
 #include "bsp/esp-bsp.h"
+#include "diag_probe.h"
 #include "esp_heap_caps.h"
 #include "esp_lv_adapter.h"
 #include "esp_log.h"
@@ -56,6 +57,56 @@ static lv_obj_t *make_label(lv_obj_t *parent, const char *text, const lv_font_t 
     lv_obj_set_style_text_color(label, lv_color_hex(color), 0);
     lv_obj_set_pos(label, x, y);
     return label;
+}
+
+/* "Last reset: PANIC after 3h12m | panics 2 | wdt 0 | brownout 0 | sw 1".
+ * ASCII separators: Montserrat 14 has no U+00B7. */
+static void format_reset_history(char *buf, size_t len, uint32_t *color)
+{
+    diag_history_t h;
+    if (diag_probe_get_history(&h) != ESP_OK) {
+        snprintf(buf, len, "Last reset: unknown");
+        *color = 0x94A3B8;
+        return;
+    }
+
+    char by[32] = "";
+    if (h.sw_restart && h.restart_by[0] != '\0') {
+        snprintf(by, sizeof(by), " by %s", h.restart_by);
+    }
+    char after[32] = "";
+    if (h.prev_valid) {
+        unsigned minutes = (unsigned)(h.prev_uptime_s / 60u);
+        snprintf(after, sizeof(after), " after %uh%02um", minutes / 60u, minutes % 60u);
+    }
+    char counts[96] = "";
+    if (h.counts_valid) {
+        snprintf(counts, sizeof(counts), "  |  panics %u  |  wdt %u  |  brownout %u  |  sw %u",
+                 (unsigned)h.counts[DIAG_RESET_PANIC],
+                 (unsigned)(h.counts[DIAG_RESET_INT_WDT] + h.counts[DIAG_RESET_TASK_WDT]),
+                 (unsigned)h.counts[DIAG_RESET_BROWNOUT],
+                 (unsigned)h.counts[DIAG_RESET_SW]);
+    }
+    snprintf(buf, len, "Last reset: %s%s%s%s",
+             diag_probe_reset_reason_name(h.reason), by, after, counts);
+
+    switch (h.reason) {
+    case ESP_RST_PANIC:
+    case ESP_RST_INT_WDT:
+    case ESP_RST_TASK_WDT:
+    case ESP_RST_WDT:
+    case ESP_RST_BROWNOUT:
+    case ESP_RST_PWR_GLITCH:
+    case ESP_RST_CPU_LOCKUP:
+        *color = 0xF87171;
+        break;
+    case ESP_RST_SW:
+        *color = 0xFBBF24;
+        break;
+    default:
+        *color = 0x94A3B8;
+        break;
+    }
 }
 
 static int dbfs_to_percent(float dbfs)
@@ -128,7 +179,7 @@ static void ui_timer_cb(lv_timer_t *timer)
 {
     (void)timer;
 
-    audio_levels_t a;
+    audio_levels_t a = { 0 };
     audio_analysis_get_levels(&a);
     if (a.running) {
         lv_label_set_text(s_audio_status, "ES7210 running  |  16 kHz  |  stereo 16-bit");
@@ -190,14 +241,26 @@ esp_err_t ui_probe_mount(lv_obj_t *parent)
         return ESP_ERR_TIMEOUT;
     }
 
-    lv_obj_t *scr = parent;
+    /* Own full-screen container: styling the shared app_manager content
+     * object would leave its opaque background on every later app. */
+    lv_obj_t *scr = lv_obj_create(parent);
+    lv_obj_set_pos(scr, 0, 0);
+    lv_obj_set_size(scr, BSP_LCD_H_RES, BSP_LCD_V_RES);
     lv_obj_remove_flag(scr, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_set_style_bg_color(scr, lv_color_hex(0x0B0F14), 0);
     lv_obj_set_style_bg_opa(scr, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(scr, 0, 0);
+    lv_obj_set_style_radius(scr, 0, 0);
+    lv_obj_set_style_pad_all(scr, 0, 0);
 
     make_label(scr, "DIAGNOSTICS", &lv_font_montserrat_28, 0xE2E8F0, 32, 24);
     make_label(scr, "Live bring-up diagnostics  /  ESP32-P4  /  1024 x 600  /  LVGL 9.5",
                &lv_font_montserrat_14, 0x94A3B8, 34, 62);
+
+    char reset_text[256];
+    uint32_t reset_color = 0x94A3B8;
+    format_reset_history(reset_text, sizeof(reset_text), &reset_color);
+    make_label(scr, reset_text, &lv_font_montserrat_14, reset_color, 34, 84);
 
     lv_obj_t *left = make_card(scr, 32, 108, 600, 372);
     ui_theme_accent_bar(left, UI_COLOR_CYAN);
