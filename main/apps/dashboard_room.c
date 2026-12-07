@@ -2249,9 +2249,12 @@ static void bulb_tile_render(int i)
         ui3_set_text_color(t->percent, v.on ? UI3_TEXT : UI3_DIM);
     }
 
-    /* 14.3 as the home tile (no firmware FX runs on a single bulb). */
+    /* 14.3 as the home tile: a firmware FX on the room drives every member
+     * bulb's colour, so their tiles stay instant while it runs. */
+    const light_ui_t *group = room_light();
     const int to_lvl = v.on ? v.pct * 10 : 0;
     const bool tween = !first && !v.dragging && old.online == v.online &&
+                       group != NULL && group->local_fx == LOCAL_FX_NONE &&
                        room_motion_on();
     if (!tween) {
         ui3_tween_jump(&t->tw, t->tile, bulb_tween_cb, to_lvl, v.rgb);
