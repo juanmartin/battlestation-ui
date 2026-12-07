@@ -1607,6 +1607,7 @@ static bool sync_run(unsigned parts)
     }
 
     rest_result_t result = REST_OK;
+    bool requested = false; /* at least one request was made */
 
     if ((parts & HA_SYNC_LIGHTS) != 0) {
         for (int i = 0; i < HA_LIGHT_COUNT && !rest_fatal(result); i++) {
@@ -1617,6 +1618,7 @@ static bool sync_run(unsigned parts)
         for (int i = 0; i < HA_SUBLIGHT_COUNT && !rest_fatal(result); i++) {
             result = sync_sublight(i);
         }
+        requested = true;
         for (int i = 0; i < HA_LIGHT_COUNT && !rest_fatal(result); i++) {
             if (entity_configured(s_light_entities[i])) {
                 result = sync_script(i);
@@ -1627,8 +1629,10 @@ static bool sync_run(unsigned parts)
     const bool weather = entity_configured(s_weather_entity);
     if ((parts & HA_SYNC_WEATHER) != 0 && weather && !rest_fatal(result)) {
         result = sync_weather_state();
+        requested = true;
     }
     if ((parts & HA_SYNC_FORECAST) != 0 && weather && !rest_fatal(result)) {
+        requested = true;
         result = sync_weather_forecast_type(s_weather_entity, "hourly", false);
         if (!rest_fatal(result)) {
             result = sync_weather_forecast_type(s_weather_entity, "daily", true);
@@ -1639,7 +1643,8 @@ static bool sync_run(unsigned parts)
         auth_mark_failed();
     } else if (result == REST_TRANSPORT) {
         set_state(HA_CONNECTING);
-    } else {
+    } else if (requested) {
+        /* A pass with nothing to fetch (no weather entity) proves nothing. */
         set_state(HA_CONNECTED);
     }
     return !rest_fatal(result);
