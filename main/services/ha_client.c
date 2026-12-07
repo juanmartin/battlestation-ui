@@ -48,6 +48,19 @@ static const char *TAG = "ha_client";
 #define HA_HTTP_TIMEOUT_MS 4000
 #define HA_WS_TIMEOUT_MS 5000
 #define HA_WS_BUFFER_SIZE 4096
+/* Dead-link detection: ping every 10 s, drop the link after 30 s without a
+ * pong (the client default is 120 s). */
+#define HA_WS_PING_INTERVAL_SEC 10
+#define HA_WS_PINGPONG_TIMEOUT_SEC 30
+/* Reconnect delay used once by ha_client_retry_now() to cut a pending wait. */
+#define HA_WS_KICK_MS 50
+/* A rejected token pauses HA traffic, then retries: 60 s, doubling to 10 min.
+ * Any accepted request resets the backoff. */
+#define HA_AUTH_BACKOFF_MIN_US (60LL * 1000 * 1000)
+#define HA_AUTH_BACKOFF_MAX_US (10LL * 60 * 1000 * 1000)
+/* An "off" reported within this window after the panel sent an off is the
+ * echo of our own command, not an external off (H11). */
+#define HA_OFF_ECHO_WINDOW_US (5LL * 1000 * 1000)
 
 static char s_light_entities[HA_LIGHT_COUNT][SETTINGS_ENTITY_MAX] = {
     CONFIG_APP_LIGHT_ENTITY_0,
@@ -119,7 +132,26 @@ static ha_weather_t s_weather;
 
 static bool s_started;
 static volatile bool s_transport_ready;
+/* Token rejected: commands and syncs pause until s_auth_retry_us. Written
+ * under s_lock; s_auth_backoff_us is the delay for the next failure. */
 static volatile bool s_auth_failed;
+static int64_t s_auth_retry_us;
+static int64_t s_auth_backoff_us = HA_AUTH_BACKOFF_MIN_US;
+/* ha_client_retry_now() request for the worker; guarded by s_lock. */
+static bool s_retry_requested;
+/* auth_required arrived while the token was paused, so auth was not sent;
+ * the worker sends it when the pause ends. Guarded by s_lock. */
+static bool s_ws_auth_pending;
+
+/* External-off latch (H11): the on/off state HA last reported (not the
+ * optimistic value set after a POST) and when the panel last sent an off.
+ * Guarded by s_lock. */
+typedef struct {
+    bool reported_on;
+    int64_t off_sent_us; /* 0 = never */
+} light_off_track_t;
+static light_off_track_t s_light_off[HA_LIGHT_COUNT];
+static light_off_track_t s_sublight_off[HA_SUBLIGHT_COUNT];
 static char s_rest_base[192];
 static char s_ws_uri[224];
 static char s_auth_header[256];
@@ -244,11 +276,86 @@ static void set_state(ha_state_t state)
     portEXIT_CRITICAL(&s_lock);
 }
 
+/* One failure episode per pause: a REST 401 and a WebSocket auth_invalid
+ * for the same attempt bump the backoff only once. */
 static void auth_mark_failed(void)
 {
-    s_auth_failed = true;
-    s_transport_ready = false;
-    set_state(HA_OFFLINE);
+    const int64_t now = esp_timer_get_time();
+    bool first = false;
+    int64_t delay_us = 0;
+
+    portENTER_CRITICAL(&s_lock);
+    if (!s_auth_failed) {
+        first = true;
+        s_auth_failed = true;
+        delay_us = s_auth_backoff_us;
+        s_auth_retry_us = now + delay_us;
+        s_auth_backoff_us = delay_us * 2 > HA_AUTH_BACKOFF_MAX_US
+                                ? HA_AUTH_BACKOFF_MAX_US
+                                : delay_us * 2;
+    }
+    s_state = HA_OFFLINE;
+    portEXIT_CRITICAL(&s_lock);
+
+    if (first) {
+        ESP_LOGE(TAG, "Home Assistant rejected the token; retrying in %d s",
+                 (int)(delay_us / 1000000));
+    }
+}
+
+static void auth_mark_ok(void)
+{
+    portENTER_CRITICAL(&s_lock);
+    s_auth_backoff_us = HA_AUTH_BACKOFF_MIN_US;
+    portEXIT_CRITICAL(&s_lock);
+}
+
+/* Worker: end the pause when its time has come. */
+static bool auth_retry_due(int64_t now)
+{
+    bool due = false;
+    portENTER_CRITICAL(&s_lock);
+    if (s_auth_failed && now >= s_auth_retry_us) {
+        s_auth_failed = false;
+        due = true;
+    }
+    portEXIT_CRITICAL(&s_lock);
+    return due;
+}
+
+/* Worker: ha_client_retry_now() ends the pause and resets the backoff. */
+static bool take_retry_request(void)
+{
+    portENTER_CRITICAL(&s_lock);
+    const bool requested = s_retry_requested;
+    s_retry_requested = false;
+    if (requested) {
+        s_auth_failed = false;
+        s_auth_backoff_us = HA_AUTH_BACKOFF_MIN_US;
+    }
+    portEXIT_CRITICAL(&s_lock);
+    return requested;
+}
+
+/* Panel sent (or is about to send) an off for this light. A group reports
+ * off when its members go off and the reverse, so stamp both. */
+static void stamp_off_sent(bool is_sublight, int index)
+{
+    const int64_t now = esp_timer_get_time();
+
+    portENTER_CRITICAL(&s_lock);
+    if (is_sublight) {
+        s_sublight_off[index].off_sent_us = now;
+        s_light_off[index < HA_SUBLIGHT_LIVING_FIRST ? 0 : 1].off_sent_us = now;
+    } else {
+        s_light_off[index].off_sent_us = now;
+        for (int i = 0; i < HA_SUBLIGHT_COUNT; i++) {
+            if ((i < HA_SUBLIGHT_LIVING_FIRST ? 0 : 1) == index) {
+                s_sublight_off[i].off_sent_us = now;
+            }
+        }
+    }
+    portEXIT_CRITICAL(&s_lock);
 }
 
 static void mark_light_unavailable(int index)
@@ -614,10 +721,11 @@ bool ha_client_script_entity(int index, char *out, size_t out_size)
     return true;
 }
 
-static void apply_light_json_to(ha_light_state_t *dst, int index,
-                                bool is_sublight, const cJSON *state_obj)
+static void apply_light_json_to(ha_light_state_t *dst, light_off_track_t *track,
+                                int index, bool is_sublight,
+                                const cJSON *state_obj)
 {
-    if (dst == NULL) {
+    if (dst == NULL || track == NULL) {
         return;
     }
 
@@ -680,7 +788,21 @@ static void apply_light_json_to(ha_light_state_t *dst, int index,
         }
     }
 
+    const int64_t now = esp_timer_get_time();
+    bool external_off = false;
+
     portENTER_CRITICAL(&s_lock);
+    if (available) {
+        /* Count an on -> off edge in what HA reports, unless it is the echo
+         * of an off the panel sent recently. */
+        if (track->reported_on && !on &&
+            (track->off_sent_us == 0 ||
+             now - track->off_sent_us > HA_OFF_ECHO_WINDOW_US)) {
+            dst->external_off_seq++;
+            external_off = true;
+        }
+        track->reported_on = on;
+    }
     if (available && !have_brightness) {
         brightness = dst->brightness;
         if (brightness <= 0) {
@@ -745,6 +867,10 @@ static void apply_light_json_to(ha_light_state_t *dst, int index,
         ESP_LOGI(TAG, "%s %d: %s %d/255", is_sublight ? "sublight" : "light",
                  index, on ? "on" : "off", brightness);
     }
+    if (external_off) {
+        ESP_LOGI(TAG, "%s %d turned off outside the panel",
+                 is_sublight ? "sublight" : "light", index);
+    }
 }
 
 static void apply_light_json(int index, const cJSON *state_obj)
@@ -752,7 +878,8 @@ static void apply_light_json(int index, const cJSON *state_obj)
     if (index < 0 || index >= HA_LIGHT_COUNT) {
         return;
     }
-    apply_light_json_to(&s_lights[index], index, false, state_obj);
+    apply_light_json_to(&s_lights[index], &s_light_off[index], index, false,
+                        state_obj);
 }
 
 static void apply_sublight_json(int sub_index, const cJSON *state_obj)
@@ -760,7 +887,8 @@ static void apply_sublight_json(int sub_index, const cJSON *state_obj)
     if (sub_index < 0 || sub_index >= HA_SUBLIGHT_COUNT) {
         return;
     }
-    apply_light_json_to(&s_sublights[sub_index], sub_index, true, state_obj);
+    apply_light_json_to(&s_sublights[sub_index], &s_sublight_off[sub_index],
+                        sub_index, true, state_obj);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -1217,6 +1345,7 @@ static rest_result_t rest_request(const char *method, const char *path,
         ESP_LOGW(TAG, "REST authentication rejected (status %d)", status);
         return REST_AUTH;
     }
+    auth_mark_ok(); /* the token was accepted, whatever the status */
     if (status == 404) {
         return REST_NOT_FOUND;
     }
@@ -1659,8 +1788,15 @@ static void rest_post_command(const ha_cmd_t *cmd)
         return;
     }
 
+    if (turning_off) {
+        stamp_off_sent(cmd->is_sublight, cmd->index);
+    }
     const rest_result_t result = rest_request("POST", path, body, NULL, 0);
     cJSON_free(body);
+    if (turning_off) {
+        /* HA may report the off only once the (slow) POST returns. */
+        stamp_off_sent(cmd->is_sublight, cmd->index);
+    }
 
     if (result == REST_OK) {
         portENTER_CRITICAL(&s_lock);
@@ -1799,6 +1935,8 @@ static bool take_sync_request(void)
     return requested;
 }
 
+static void ws_kick(void);
+
 static void ha_worker_task(void *arg)
 {
     (void)arg;
@@ -1819,6 +1957,19 @@ static void ha_worker_task(void *arg)
     for (;;) {
         int64_t now = esp_timer_get_time();
         unsigned parts = take_sync_request() ? HA_SYNC_ALL : 0;
+
+        const bool retry = take_retry_request();
+        const bool auth_due = auth_retry_due(now);
+        if (retry || auth_due) {
+            if (auth_due) {
+                ESP_LOGI(TAG, "retrying Home Assistant authentication");
+            }
+            if (ha_client_state() == HA_OFFLINE) {
+                set_state(HA_CONNECTING);
+            }
+            ws_kick();
+            parts = HA_SYNC_ALL;
+        }
         for (int p = 0; p < HA_SYNC_PARTS; p++) {
             if (now >= next_due_us[p]) {
                 parts |= k_part_bit[p];
@@ -1843,7 +1994,9 @@ static void ha_worker_task(void *arg)
          * a due sync. */
         ha_cmd_t cmd;
         if (cmd_slots_pop(&cmd)) {
-            rest_post_command(&cmd);
+            if (!s_auth_failed) { /* the token is paused: drop, do not POST */
+                rest_post_command(&cmd);
+            }
             continue;
         }
 
@@ -1891,9 +2044,6 @@ static void ws_send_json(cJSON *root)
 
 static void ws_send_auth(void)
 {
-    if (s_auth_failed) {
-        return;
-    }
     cJSON *root = cJSON_CreateObject();
     if (root == NULL) {
         return;
@@ -2041,21 +2191,24 @@ static void ws_handle_text(const char *text)
     if (cJSON_IsString(type)) {
         const char *value = type->valuestring;
         if (strcmp(value, "auth_required") == 0) {
-            ws_send_auth();
+            bool paused;
+            portENTER_CRITICAL(&s_lock);
+            paused = s_auth_failed;
+            s_ws_auth_pending = paused;
+            portEXIT_CRITICAL(&s_lock);
+            if (!paused) {
+                ws_send_auth();
+            }
         } else if (strcmp(value, "auth_ok") == 0) {
             if (!s_auth_failed) {
+                auth_mark_ok();
                 set_state(HA_CONNECTED);
                 ws_send_subscribe();
                 request_rest_sync();
                 ESP_LOGI(TAG, "WebSocket authenticated");
             }
         } else if (strcmp(value, "auth_invalid") == 0) {
-            if (!s_auth_failed) {
-                ESP_LOGE(TAG, "Home Assistant authentication failed; check token");
-            }
-            s_auth_failed = true;
-            s_transport_ready = false;
-            set_state(HA_OFFLINE);
+            auth_mark_failed();
         } else if (strcmp(value, "event") == 0) {
             ws_handle_event(root);
         }
@@ -2082,6 +2235,39 @@ static void ws_handle_frame(const esp_websocket_event_data_t *data)
     }
 }
 
+/* Worker only (it may block up to 1 s on a send). Reconnect now if the
+ * WebSocket is down, or send the auth that was held back while paused. */
+static void ws_kick(void)
+{
+    if (s_ws == NULL) {
+        return;
+    }
+    if (!esp_websocket_client_is_connected(s_ws)) {
+        /* Cuts the client's pending reconnect wait (the call wakes it). The
+         * event handler restores the normal delay on the next connection
+         * event, so a dead host is not retried every 50 ms. */
+        (void)esp_websocket_client_set_reconnect_timeout(s_ws, HA_WS_KICK_MS);
+        return;
+    }
+    portENTER_CRITICAL(&s_lock);
+    const bool pending = s_ws_auth_pending;
+    s_ws_auth_pending = false;
+    portEXIT_CRITICAL(&s_lock);
+    if (pending) {
+        ws_send_auth();
+    }
+}
+
+static void ws_connection_event(void)
+{
+    ws_reasm_reset(&s_ws_reasm);
+    portENTER_CRITICAL(&s_lock);
+    s_ws_auth_pending = false;
+    portEXIT_CRITICAL(&s_lock);
+    /* Undo a ws_kick(); harmless when there was none. */
+    (void)esp_websocket_client_set_reconnect_timeout(s_ws, HA_WS_TIMEOUT_MS);
+}
+
 static void ws_event_handler(void *arg, esp_event_base_t base, int32_t event_id,
                              void *event_data)
 {
@@ -2090,7 +2276,7 @@ static void ws_event_handler(void *arg, esp_event_base_t base, int32_t event_id,
 
     switch (event_id) {
     case WEBSOCKET_EVENT_CONNECTED:
-        ws_reasm_reset(&s_ws_reasm);
+        ws_connection_event();
         if (!s_auth_failed) {
             set_state(HA_CONNECTING);
         }
@@ -2098,14 +2284,14 @@ static void ws_event_handler(void *arg, esp_event_base_t base, int32_t event_id,
         break;
     case WEBSOCKET_EVENT_DISCONNECTED:
     case WEBSOCKET_EVENT_CLOSED:
-        ws_reasm_reset(&s_ws_reasm);
+        ws_connection_event();
         if (!s_auth_failed) {
             set_state(HA_CONNECTING);
             ESP_LOGW(TAG, "WebSocket disconnected");
         }
         break;
     case WEBSOCKET_EVENT_ERROR:
-        ws_reasm_reset(&s_ws_reasm);
+        ws_connection_event();
         if (!s_auth_failed) {
             set_state(HA_CONNECTING);
             ESP_LOGW(TAG, "WebSocket error");
@@ -2154,6 +2340,8 @@ static bool start_transport(void)
         .task_prio = 3,
         .task_stack = 6144,
         .task_name = "ha_ws",
+        .ping_interval_sec = HA_WS_PING_INTERVAL_SEC,
+        .pingpong_timeout_sec = HA_WS_PINGPONG_TIMEOUT_SEC,
     };
 
     /* PSRAM only: falling back to 16 KB of internal RAM would recreate the
@@ -2311,7 +2499,8 @@ static esp_err_t queue_light_cmd(const ha_cmd_t *cmd)
     } else if (cmd->index < 0 || cmd->index >= HA_LIGHT_COUNT) {
         return ESP_ERR_INVALID_ARG;
     }
-    if (!configured() || !s_transport_ready || s_worker_task == NULL) {
+    if (!configured() || !s_transport_ready || s_auth_failed ||
+        s_worker_task == NULL) {
         return ESP_ERR_INVALID_STATE;
     }
     if (cmd->kind == HA_CMD_LIGHT && !cmd->is_sublight &&
@@ -2323,6 +2512,10 @@ static esp_err_t queue_light_cmd(const ha_cmd_t *cmd)
         if (!ha_client_script_entity(cmd->index, entity, sizeof(entity))) {
             return ESP_ERR_INVALID_STATE;
         }
+    }
+    if (cmd->kind == HA_CMD_LIGHT && cmd->light_cmd == HA_LIGHT_CMD_ONOFF &&
+        !cmd->on) {
+        stamp_off_sent(cmd->is_sublight, cmd->index);
     }
     cmd_slots_put(cmd);
     wake_worker();
@@ -2551,4 +2744,14 @@ const char *ha_client_light_entity(int index)
 const char *ha_client_weather_entity(void)
 {
     return s_weather_entity;
+}
+
+void ha_client_retry_now(void)
+{
+    /* Runs on the LVGL task: only set a flag and wake the worker, which does
+     * the network work. */
+    portENTER_CRITICAL(&s_lock);
+    s_retry_requested = true;
+    portEXIT_CRITICAL(&s_lock);
+    wake_worker();
 }

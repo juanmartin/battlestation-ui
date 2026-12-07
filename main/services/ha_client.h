@@ -62,6 +62,12 @@ typedef struct {
     bool script_available;
     bool script_running;
     ha_script_mode_t script_mode;
+
+    /* Incremented each time HA reports this light going from on to off when
+     * the panel has not sent it an off in the last 5 s, i.e. it was turned
+     * off elsewhere (wall switch, HA, another app). The UI stops local FX
+     * when it changes. */
+    uint16_t external_off_seq;
 } ha_light_state_t;
 
 /* One forecast slot: an hour ("15:00") for hourly data or a weekday
@@ -93,6 +99,10 @@ typedef struct {
  * TLS is intentionally not enabled; https:// URLs stay offline. */
 esp_err_t ha_client_start(void);
 ha_state_t ha_client_state(void);
+/* Ask for a reconnect now (offline card): ends a rejected-token pause and
+ * resets its backoff, makes the WebSocket reconnect if it is down, and
+ * requests a full REST sync. Never blocks; safe from the LVGL task. */
+void ha_client_retry_now(void);
 bool ha_client_configured(void);
 bool ha_client_get_light(int index, ha_light_state_t *out);
 bool ha_client_get_weather(ha_weather_t *out);
