@@ -13,7 +13,7 @@
 #define SETTINGS_LIGHT_COUNT 4
 
 #define SETTINGS_MAGIC 0x42535431u /* "BST1" */
-#define SETTINGS_VERSION 4u
+#define SETTINGS_VERSION 3u
 
 typedef struct {
     int brightness;     /* 10..100 % */
@@ -33,7 +33,6 @@ typedef struct {
     int organism_trail;  /* 0..95 % */
     int screen_saver_minutes; /* 0 = off, otherwise 1..120 */
     int screen_off_minutes;   /* 0 = off, otherwise 1..120 */
-    int animations;           /* 0/1: UI v3 motion (spec 14, R6) */
 } app_settings_t;
 
 /*

@@ -38,7 +38,6 @@ static void test_defaults(void)
     CHECK(s.organism_trail == 60);
     CHECK(s.screen_saver_minutes == 10);
     CHECK(s.screen_off_minutes == 20);
-    CHECK(s.animations == 1);
 }
 
 static void test_validation(void)
@@ -56,7 +55,6 @@ static void test_validation(void)
     s.organism_trail = -1;
     s.screen_saver_minutes = -1;
     s.screen_off_minutes = -2;
-    s.animations = -1;
     settings_codec_validate(&s);
     CHECK(s.brightness == 10);
     CHECK(s.mic_gain_db == 0);
@@ -68,7 +66,6 @@ static void test_validation(void)
     CHECK(s.organism_trail == 0);
     CHECK(s.screen_saver_minutes == 0);
     CHECK(s.screen_off_minutes == 0);
-    CHECK(s.animations == 0);
 
     s.brightness = 500;
     s.mic_gain_db = 100;
@@ -80,7 +77,6 @@ static void test_validation(void)
     s.organism_trail = 96;
     s.screen_saver_minutes = 121;
     s.screen_off_minutes = 200;
-    s.animations = 7;
     settings_codec_validate(&s);
     CHECK(s.brightness == 100);
     CHECK(s.mic_gain_db == 37);
@@ -92,7 +88,6 @@ static void test_validation(void)
     CHECK(s.organism_trail == 95);
     CHECK(s.screen_saver_minutes == 120);
     CHECK(s.screen_off_minutes == 120);
-    CHECK(s.animations == 1);
 
     s.a4_hz = 400.0f;
     settings_codec_validate(&s);
@@ -127,7 +122,6 @@ static void test_roundtrip(void)
     in.organism_trail = 42;
     in.screen_saver_minutes = 7;
     in.screen_off_minutes = 33;
-    in.animations = 0;
     strcpy(in.wifi_ssid, "Battlestation");
     strcpy(in.wifi_password, "secret");
     strcpy(in.ha_url, "http://192.168.1.10:8123");
@@ -153,7 +147,6 @@ static void test_roundtrip(void)
     CHECK(out.organism_trail == 42);
     CHECK(out.screen_saver_minutes == 7);
     CHECK(out.screen_off_minutes == 33);
-    CHECK(out.animations == 0);
     CHECK(strcmp(out.wifi_ssid, "Battlestation") == 0);
     CHECK(strcmp(out.wifi_password, "secret") == 0);
     CHECK(strcmp(out.ha_url, "http://192.168.1.10:8123") == 0);
@@ -209,7 +202,6 @@ static void test_v1_migration(void)
     CHECK(out.organism_trail == 60);
     CHECK(out.screen_saver_minutes == 10);
     CHECK(out.screen_off_minutes == 20);
-    CHECK(out.animations == 1);
 }
 
 static void test_v2_migration(void)
@@ -249,51 +241,54 @@ static void test_v2_migration(void)
     CHECK(out.organism_visual == 6);
     CHECK(out.screen_saver_minutes == 10);
     CHECK(out.screen_off_minutes == 20);
-    CHECK(out.animations == 1);
 }
 
-static void test_v3_migration(void)
+/* A blob from a build with a newer codec (here: a v4 that appends one int)
+ * must be rejected without touching the output, so the NVS service keeps
+ * the stored blob and runs on defaults in RAM. */
+static void test_newer_version_rejected(void)
 {
-    const size_t v3_size = offsetof(app_settings_t, animations);
-    uint8_t blob[sizeof(settings_codec_header_t) + sizeof(app_settings_t) + 4u];
-    app_settings_t legacy;
+    const size_t newer_size = sizeof(app_settings_t) + sizeof(int32_t);
+    uint8_t blob[sizeof(settings_codec_header_t) + sizeof(app_settings_t) +
+                 sizeof(int32_t) + 4u];
+    app_settings_t newer;
     app_settings_t out;
+    app_settings_t before;
 
-    settings_codec_defaults(&legacy);
-    legacy.brightness = 64;
-    legacy.organism_trail = 20;
-    legacy.screen_saver_minutes = 5;
-    legacy.screen_off_minutes = 45;
-    strcpy(legacy.weather_entity, "weather.v3");
+    settings_codec_defaults(&newer);
+    strcpy(newer.wifi_ssid, "NewerWifi");
+    strcpy(newer.ha_token, "newer-token");
 
     settings_codec_header_t header = {
         .magic = SETTINGS_MAGIC,
-        .version = 3u,
-        .size = (uint16_t)v3_size,
+        .version = (uint16_t)(SETTINGS_VERSION + 1u),
+        .size = (uint16_t)newer_size,
     };
+    const int32_t extra = 1;
     memset(blob, 0, sizeof(blob));
     size_t offset = 0;
     memcpy(blob + offset, &header, sizeof(header));
     offset += sizeof(header);
-    memcpy(blob + offset, &legacy, v3_size);
-    offset += v3_size;
+    memcpy(blob + offset, &newer, sizeof(newer));
+    offset += sizeof(newer);
+    memcpy(blob + offset, &extra, sizeof(extra));
+    offset += sizeof(extra);
     uint32_t crc = test_crc32(blob, offset);
     memcpy(blob + offset, &crc, sizeof(crc));
     offset += sizeof(crc);
 
-    memset(&out, 0xA5, sizeof(out));
-    CHECK(settings_codec_deserialize(&out, blob, offset));
-    CHECK(memcmp(&out, &legacy, v3_size) == 0);
-    CHECK(out.screen_saver_minutes == 5);
-    CHECK(out.screen_off_minutes == 45);
-    CHECK(strcmp(out.weather_entity, "weather.v3") == 0);
-    /* Settings saved before the toggle existed keep motion on. */
-    CHECK(out.animations == 1);
-
-    /* A v3 header with the v4 payload size is rejected. */
-    header.size = (uint16_t)sizeof(app_settings_t);
-    memcpy(blob, &header, sizeof(header));
+    memset(&out, 0x5A, sizeof(out));
+    memcpy(&before, &out, sizeof(out));
     CHECK(!settings_codec_deserialize(&out, blob, offset));
+    CHECK(memcmp(&out, &before, sizeof(out)) == 0);
+
+    /* The current version with the newer payload size is rejected too. */
+    header.version = SETTINGS_VERSION;
+    memcpy(blob, &header, sizeof(header));
+    crc = test_crc32(blob, offset - sizeof(crc));
+    memcpy(blob + offset - sizeof(crc), &crc, sizeof(crc));
+    CHECK(!settings_codec_deserialize(&out, blob, offset));
+    CHECK(memcmp(&out, &before, sizeof(out)) == 0);
 }
 
 static void test_corruption(void)
@@ -339,7 +334,7 @@ int main(void)
     test_roundtrip();
     test_v1_migration();
     test_v2_migration();
-    test_v3_migration();
+    test_newer_version_rejected();
     test_corruption();
     return test_report("test_settings");
 }

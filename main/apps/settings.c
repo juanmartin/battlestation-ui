@@ -423,7 +423,7 @@ static void refresh_screen_power_buttons(void)
     snprintf(text, sizeof(text), "DISPLAY OFF  %s", delay);
     label_set(s_ui.screen_off_button.label, text);
     label_set(s_ui.motion_button.label,
-              s_edit.animations ? "ANIMATIONS  ON" : "ANIMATIONS  OFF");
+              settings_animations() ? "ANIMATIONS  ON" : "ANIMATIONS  OFF");
 }
 
 static void screen_saver_clicked_cb(lv_event_t *e)
@@ -437,15 +437,23 @@ static void screen_saver_clicked_cb(lv_event_t *e)
     persist_screen_with_message("Screensaver delay saved.");
 }
 
-/* UI v3 spec 14.1 R6: dashboard motion (weather loops, light tweens). The
- * dashboard reads the saved value when it mounts and on every tick. */
+/* UI v3 spec 14.1 R6: dashboard motion (weather loops, light tweens). It is
+ * its own NVS key, not part of the settings blob (s_edit), and the
+ * dashboard reads it on every tick. */
 static void motion_clicked_cb(lv_event_t *e)
 {
     (void)e;
-    s_edit.animations = s_edit.animations ? 0 : 1;
+    const bool on = !settings_animations();
+    const esp_err_t err = settings_set_animations(on);
     refresh_screen_power_buttons();
-    persist_screen_with_message(s_edit.animations ? "Animations on."
-                                                  : "Animations off.");
+    if (err == ESP_OK) {
+        status_set(s_ui.screen_status, COLOR_GREEN,
+                   on ? "Animations on." : "Animations off.");
+    } else {
+        char buf[96];
+        snprintf(buf, sizeof(buf), "Save failed: %s", esp_err_to_name(err));
+        status_set(s_ui.screen_status, COLOR_RED, buf);
+    }
 }
 
 static void screen_off_clicked_cb(lv_event_t *e)

@@ -2852,9 +2852,7 @@ void sublight_set_hue(sublight_t *sub, int hue, bool commit)
  * loops through the screens' own refresh paths. */
 static bool motion_wanted(void)
 {
-    const app_settings_t *settings = settings_get();
-    const bool enabled = settings == NULL || settings->animations != 0;
-    return enabled && !app_manager_idle_display_off();
+    return settings_animations() && !app_manager_idle_display_off();
 }
 
 static void motion_refresh_all(void)
