@@ -617,29 +617,6 @@ static void bench_task(void *arg)
     organism_bench_set_synthetic(true, false);
     log_memory("scenes");
 
-    /* 1b. 60 fps probe: the lightest sound scenes with a 16 ms cap (the
-     * content runs fast; only whether frames make each refresh counts). */
-    static const int probe[] = {
-        ORGANISM_VISUAL_SPECTROGRAM, ORGANISM_VISUAL_SPECTRA,
-        ORGANISM_VISUAL_CYMATICS,
-    };
-    s_window_parallel = true;
-    organism_bench_set_parallel(true);
-    for (size_t i = 0; i < sizeof(probe) / sizeof(probe[0]); i++) {
-        char name[32];
-        snprintf(name, sizeof(name), "%s@16ms",
-                 organism_bench_scene_name(probe[i]));
-        organism_bench_set_synthetic(true, false);
-        organism_bench_select(probe[i]);
-        organism_bench_set_frame_ms(16);
-        bench_sleep(300);
-        organism_window(name, false, BENCH_SCENE_HALF_MS);
-        organism_bench_set_synthetic(true, true);
-        organism_window(name, true, BENCH_SCENE_HALF_MS);
-    }
-    organism_bench_set_frame_ms(0);
-    organism_bench_set_synthetic(true, false);
-
     /* 2. Mount/unmount loop on heavy scenes (exercises the stop path). */
     static const int heavy[] = {
         ORGANISM_VISUAL_CYMATICS, ORGANISM_VISUAL_SPECTROGRAM_3D,

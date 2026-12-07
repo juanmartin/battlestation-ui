@@ -85,6 +85,7 @@ struct organism_engine {
     bool rotate_180;
     organism_audio_t audio;
     organism_audio_t smooth;
+    int half_ticks; /* frame time in 1/60 s (see organism_engine_set_half_ticks) */
     organism_touch_t touch;
     int32_t touch_radius_sq;
     int glow_radius;
@@ -132,6 +133,21 @@ static float sanitize_unit(float value)
 static float smooth_toward(float current, float target, float factor)
 {
     return sanitize_unit(current + (target - current) * factor);
+}
+
+/* smooth_toward() per 1/30 s step (factor) over half_ticks 1/60 s ticks:
+ * whole steps first, then one half step whose factor h satisfies
+ * (1 - h)^2 = 1 - factor. Two half-ticks are exactly one classic step. */
+static float smooth_ticks(float current, float target, float factor,
+                          float half_factor, int half_ticks)
+{
+    for (int i = 0; i < half_ticks / 2; i++) {
+        current = smooth_toward(current, target, factor);
+    }
+    if (half_ticks % 2 != 0) {
+        current = smooth_toward(current, target, half_factor);
+    }
+    return current;
 }
 
 static float field_lerp(float a, float b, float t)
@@ -587,6 +603,7 @@ organism_engine_t *organism_engine_create(const organism_engine_config_t *cfg)
     organism_fx_set_parallel(engine->fx, &engine->parallel);
     organism_audio_fx_set_parallel(engine->audio_fx, &engine->parallel);
     engine->visual = ORGANISM_VISUAL_DRIFT;
+    engine->half_ticks = 2;
     engine->params.gain = 100;
     engine->params.speed = 100;
     engine->params.trail = 60;
@@ -675,6 +692,20 @@ void organism_engine_set_visual(organism_engine_t *engine,
 organism_visual_t organism_engine_get_visual(const organism_engine_t *engine)
 {
     return engine != NULL ? engine->visual : ORGANISM_VISUAL_DRIFT;
+}
+
+bool organism_visual_time_based(organism_visual_t visual)
+{
+    return visual == ORGANISM_VISUAL_SPECTROGRAM;
+}
+
+void organism_engine_set_half_ticks(organism_engine_t *engine, int half_ticks)
+{
+    if (engine == NULL) {
+        return;
+    }
+    engine->half_ticks = half_ticks < 1 ? 1 : (half_ticks > 8 ? 8 : half_ticks);
+    organism_audio_fx_set_half_ticks(engine->audio_fx, engine->half_ticks);
 }
 
 void organism_engine_set_params(organism_engine_t *engine,
@@ -827,11 +858,19 @@ static void render_frame(organism_engine_t *engine, uint16_t *dst, const uint16_
         engine->clear_history = false;
     }
 
-    engine->smooth.bass = smooth_toward(engine->smooth.bass, engine->audio.bass, 0.35f);
-    engine->smooth.mid = smooth_toward(engine->smooth.mid, engine->audio.mid, 0.25f);
-    engine->smooth.treble =
-        smooth_toward(engine->smooth.treble, engine->audio.treble, 0.25f);
-    engine->smooth.level = smooth_toward(engine->smooth.level, engine->audio.level, 0.25f);
+    /* 1 - sqrt(1 - factor): the same smoothing per 1/60 s. */
+    const float bass_half = 0.19377422f;   /* factor 0.35 */
+    const float other_half = 0.13397460f;  /* factor 0.25 */
+    const int ticks = engine->half_ticks;
+    engine->smooth.bass = smooth_ticks(engine->smooth.bass, engine->audio.bass,
+                                       0.35f, bass_half, ticks);
+    engine->smooth.mid = smooth_ticks(engine->smooth.mid, engine->audio.mid,
+                                      0.25f, other_half, ticks);
+    engine->smooth.treble = smooth_ticks(engine->smooth.treble,
+                                         engine->audio.treble, 0.25f,
+                                         other_half, ticks);
+    engine->smooth.level = smooth_ticks(engine->smooth.level, engine->audio.level,
+                                        0.25f, other_half, ticks);
 
     const float gain = (float)engine->params.gain / 100.0f;
     const float bass = sanitize_unit(engine->smooth.bass * gain);

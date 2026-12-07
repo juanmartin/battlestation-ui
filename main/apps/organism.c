@@ -36,6 +36,10 @@ static const char *TAG = "organism";
 #define ORGANISM_TASK_PRIORITY 4
 #define ORGANISM_TASK_STACK 12288
 #define ORGANISM_FRAME_MS 33
+/* Time-based scenes (organism_visual_time_based) follow the 60.4 Hz panel;
+ * a frame that misses a refresh advances them by two ticks instead. */
+#define ORGANISM_FAST_FRAME_MS 16
+#define ORGANISM_HALF_TICK_US 16667
 #define ORGANISM_CAPTURE_FRAMES (AUDIO_FRAME_SAMPLES * 4u)
 #define ORGANISM_INPUT_PERIOD_MS 16
 #define ORGANISM_LOG_INTERVAL_US 5000000
@@ -186,7 +190,6 @@ static portMUX_TYPE s_bench_lock = portMUX_INITIALIZER_UNLOCKED;
 static organism_bench_stats_t s_bench_stats;
 static volatile bool s_bench_audio;
 static volatile bool s_bench_touch;
-static volatile uint32_t s_bench_frame_ms; /* 0: ORGANISM_FRAME_MS */
 static int64_t s_prof_us[ORGANISM_PROF_PHASES];
 
 int64_t organism_prof_now_us(void)
@@ -305,11 +308,6 @@ void organism_bench_set_synthetic(bool audio, bool touch)
 void organism_bench_set_parallel(bool enabled)
 {
     s_helper.enabled = enabled;
-}
-
-void organism_bench_set_frame_ms(uint32_t frame_ms)
-{
-    s_bench_frame_ms = frame_ms;
 }
 #endif
 
@@ -835,11 +833,8 @@ static void engine_task(void *arg)
     uint16_t *last = NULL;
 
     TickType_t last_wake = xTaskGetTickCount();
-#ifdef ORGANISM_BENCH
     TickType_t period = pdMS_TO_TICKS(ORGANISM_FRAME_MS);
-#else
-    const TickType_t period = pdMS_TO_TICKS(ORGANISM_FRAME_MS);
-#endif
+    int64_t prev_frame_us = 0;
     uint32_t frames = 0;
     uint32_t interval_frames = 0;
     uint32_t interval_errors = 0;
@@ -849,10 +844,6 @@ static void engine_task(void *arg)
     float last_level = 0.0f;
     organism_visual_t visual = ORGANISM_VISUAL_DRIFT;
     int64_t logged_us = esp_timer_get_time();
-#ifdef ORGANISM_BENCH
-    int64_t bench_prev_start_us = 0;
-#endif
-
     for (;;) {
         if (ulTaskNotifyTake(pdTRUE, 0) > 0) {
             break;
@@ -863,13 +854,12 @@ static void engine_task(void *arg)
             vTaskDelay(pdMS_TO_TICKS(100));
             continue;
         }
+        const int64_t frame_us = esp_timer_get_time();
+        const int64_t frame_dt_us = prev_frame_us != 0 ? frame_us - prev_frame_us : 0;
+        prev_frame_us = frame_us;
 #ifdef ORGANISM_BENCH
-        const int64_t bench_start_us = esp_timer_get_time();
-        const int64_t bench_period_us =
-            bench_prev_start_us != 0 ? bench_start_us - bench_prev_start_us : 0;
-        bench_prev_start_us = bench_start_us;
-        period = pdMS_TO_TICKS(s_bench_frame_ms != 0 ? s_bench_frame_ms
-                                                     : ORGANISM_FRAME_MS);
+        const int64_t bench_start_us = frame_us;
+        const int64_t bench_period_us = frame_dt_us;
 #endif
 
         organism_audio_t audio = { 0 };
@@ -949,6 +939,18 @@ static void engine_task(void *arg)
                                        (organism_visual_t)requested_visual);
             visual = (organism_visual_t)requested_visual;
         }
+        /* Time-based scenes advance by the real frame time (rounded to
+         * 1/60 s); the rest step once per 30 fps frame. */
+        const bool time_based = organism_visual_time_based(visual);
+        int half_ticks = 2;
+        if (time_based && frame_dt_us > 0) {
+            half_ticks = (int)((frame_dt_us + ORGANISM_HALF_TICK_US / 2) /
+                               ORGANISM_HALF_TICK_US);
+        }
+        organism_engine_set_half_ticks(ctx.engine, half_ticks);
+        period = pdMS_TO_TICKS(time_based ? ORGANISM_FAST_FRAME_MS
+                                          : ORGANISM_FRAME_MS);
+
         organism_engine_set_params(ctx.engine, &params);
         organism_engine_set_touch(ctx.engine, &touch);
 

@@ -677,6 +677,56 @@ static void test_live_params(void)
     fixture_free(max_gain);
 }
 
+/* SPECTRO is time-based: two 1/60 s frames render exactly what one classic
+ * 1/30 s frame does (same input), for any speed; 2 is the default. */
+static void test_time_based(void)
+{
+    for (int visual = 0; visual < ORGANISM_VISUAL_COUNT; visual++) {
+        CHECK(organism_visual_time_based((organism_visual_t)visual) ==
+              (visual == ORGANISM_VISUAL_SPECTROGRAM));
+    }
+    static const int speeds[] = { 100, 37, 10, 200 };
+    for (size_t s = 0; s < sizeof(speeds) / sizeof(speeds[0]); s++) {
+        fixture_t *fast = &(fixture_t){ 0 };
+        fixture_t *classic = &(fixture_t){ 0 };
+        fixture_t *preset = &(fixture_t){ 0 };
+        CHECK(fixture_init(fast, 0x6000u));
+        CHECK(fixture_init(classic, 0x6000u));
+        CHECK(fixture_init(preset, 0x6000u));
+        organism_params_t params = { 100, speeds[s], 60 };
+        fixture_t *all[] = { fast, classic, preset };
+        for (int i = 0; i < 3; i++) {
+            organism_engine_set_visual(all[i]->engine,
+                                       ORGANISM_VISUAL_SPECTROGRAM);
+            organism_engine_set_params(all[i]->engine, &params);
+        }
+        organism_engine_set_half_ticks(fast->engine, 1);
+        organism_engine_set_half_ticks(preset->engine, 2);
+        organism_touch_t none = { 0, 0, false };
+        for (int frame = 0; frame < 40; frame++) {
+            /* Input changes per classic frame, as both see it. */
+            organism_audio_t audio = audio_for_frame(frame);
+            for (int i = 0; i < 3; i++) {
+                organism_engine_set_audio(all[i]->engine, &audio);
+                organism_engine_set_touch(all[i]->engine, &none);
+            }
+            (void)organism_engine_step(fast->engine);
+            int f = organism_engine_step(fast->engine);
+            int c = organism_engine_step(classic->engine);
+            int p = organism_engine_step(preset->engine);
+            const uint64_t classic_hash =
+                hash_pixels(organism_engine_buffer(classic->engine, c), TEST_PIXELS);
+            CHECK(hash_pixels(organism_engine_buffer(fast->engine, f),
+                              TEST_PIXELS) == classic_hash);
+            CHECK(hash_pixels(organism_engine_buffer(preset->engine, p),
+                              TEST_PIXELS) == classic_hash);
+        }
+        fixture_free(fast);
+        fixture_free(classic);
+        fixture_free(preset);
+    }
+}
+
 int main(void)
 {
     test_create_validation();
@@ -687,5 +737,6 @@ int main(void)
     test_visual_inputs();
     test_physical_rotation_and_direct_path();
     test_live_params();
+    test_time_based();
     return test_report("test_organism");
 }

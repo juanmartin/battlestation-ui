@@ -42,8 +42,6 @@ void organism_bench_select(int visual);
 const char *organism_bench_scene_name(int visual);
 void organism_bench_set_synthetic(bool audio, bool touch);
 void organism_bench_set_parallel(bool enabled); /* core-0 helper on/off */
-/* Frame period cap for the next frames; 0 restores ORGANISM_FRAME_MS. */
-void organism_bench_set_frame_ms(uint32_t frame_ms);
 void organism_bench_take_stats(organism_bench_stats_t *out);
 
 /* Tuner hooks (main/apps/tuner.c); call with the display lock held. */

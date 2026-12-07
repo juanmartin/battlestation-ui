@@ -114,6 +114,18 @@ void organism_engine_set_visual(organism_engine_t *engine,
                                 organism_visual_t visual);
 organism_visual_t organism_engine_get_visual(const organism_engine_t *engine);
 
+/*
+ * Time-based scenes run at the panel's 60 Hz: scroll and smoothing advance
+ * by the real frame time, counted in half-ticks (1/60 s; the classic 30 fps
+ * frame is 2). Other scenes step once per frame at 30 fps.
+ */
+bool organism_visual_time_based(organism_visual_t visual);
+
+/* Half-ticks since the previous frame, clamped to 1..8; 2 (the default)
+ * renders exactly the classic 30 fps frame. Pass 2 for scenes that are not
+ * time-based. */
+void organism_engine_set_half_ticks(organism_engine_t *engine, int half_ticks);
+
 /* Live visual tuning; NULL restores the defaults (100/100/60). */
 void organism_engine_set_params(organism_engine_t *engine,
                                 const organism_params_t *params);

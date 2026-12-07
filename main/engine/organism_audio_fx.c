@@ -69,6 +69,7 @@ struct organism_audio_fx {
     organism_visual_t visual;
     uint32_t tick;
     uint32_t row_accum;
+    int half_ticks; /* this frame's time in 1/60 s (time-based scenes) */
     uint16_t palette[5][256];
     int16_t sin_table[256];
     uint8_t *spectrogram;
@@ -444,7 +445,8 @@ static void render_spectrogram(organism_audio_fx_t *fx,
                                uint16_t *dst, const uint16_t *src)
 {
     (void)src;
-    fx->row_accum += (uint32_t)params->speed * 2u;
+    /* Time-based: speed/100 rows per 1/60 s (2 per classic frame). */
+    fx->row_accum += (uint32_t)params->speed * (uint32_t)fx->half_ticks;
     uint32_t advance = fx->row_accum / 100u;
     fx->row_accum -= advance * 100u;
     scroll_rows(fx, fx->spectrogram, AFX_HISTORY_COLS, AFX_HISTORY_ROWS,
@@ -1080,6 +1082,7 @@ organism_audio_fx_t *organism_audio_fx_create(int width, int height,
     organism_trail_lut_init(&fx->trail_cur);
     fx->mode_n_q8 = 2 * 256;
     fx->mode_m_q8 = 3 * 256;
+    fx->half_ticks = 2;
     return fx;
 }
 
@@ -1104,6 +1107,13 @@ void organism_audio_fx_destroy(organism_audio_fx_t *fx)
     free_fn(fx->cym_rows);
     free_fn(fx->cym_rows_next);
     free_fn(fx);
+}
+
+void organism_audio_fx_set_half_ticks(organism_audio_fx_t *fx, int half_ticks)
+{
+    if (fx != NULL) {
+        fx->half_ticks = half_ticks < 1 ? 1 : (half_ticks > 8 ? 8 : half_ticks);
+    }
 }
 
 void organism_audio_fx_set_parallel(organism_audio_fx_t *fx,
