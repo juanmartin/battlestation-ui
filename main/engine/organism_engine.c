@@ -2,6 +2,7 @@
 
 #include "organism_fx.h"
 #include "organism_audio_fx.h"
+#include "organism_prof.h"
 
 #include <math.h>
 #include <string.h>
@@ -18,6 +19,11 @@
 #define ORGANISM_BURST_RADIUS_SQ \
     (ORGANISM_BURST_RADIUS * ORGANISM_BURST_RADIUS)
 #define ORGANISM_TWO_PI 6.283185307179586476925286766559
+/* Logical rows per band in the DRIFT pass: the faded rows of one band
+ * (2 x 64 KB with the source on the panel) stay cached while the particles
+ * that land in them are drawn. */
+#define ORGANISM_BAND_ROWS 16 /* two workers x (dst + src) bands stay in the 256 KB L2 */
+#define ORGANISM_DRAW_TAIL 0x8000u /* bin entry flag: the particle's tail */
 
 /*
  * One field cell. The vector is normalized to roughly 127 units so it can be
@@ -44,6 +50,17 @@ typedef struct {
 _Static_assert(sizeof(organism_particle_t) == 16,
                "organism particle must stay compact");
 
+/* What one active particle draws this frame (logical pixel coordinates). */
+typedef struct {
+    int16_t x;
+    int16_t y;
+    int16_t tail_x; /* tail pixel, when has_tail */
+    int16_t tail_y;
+    uint16_t color;
+    uint16_t halo; /* also the tail color */
+    uint8_t has_tail;
+} organism_draw_t;
+
 struct organism_engine {
     organism_free_fn free_fn;
     int width;
@@ -53,9 +70,14 @@ struct organism_engine {
     int front;
     int particle_count;
     organism_particle_t *particles;
+    organism_draw_t *draws;   /* per active particle, this frame */
+    uint16_t *bin_entries;    /* particle index (| ORGANISM_DRAW_TAIL) by band */
+    uint16_t *bin_start;      /* bands + 1 offsets into bin_entries */
+    int bands;
     organism_field_vec_t *field;
     organism_audio_fx_t *audio_fx;
     organism_fx_t *fx;
+    organism_parallel_t parallel;
     organism_visual_t visual;
     organism_params_t params;
     bool clear_history;
@@ -63,6 +85,7 @@ struct organism_engine {
     bool rotate_180;
     organism_audio_t audio;
     organism_audio_t smooth;
+    int half_ticks; /* frame time in 1/60 s (see organism_engine_set_half_ticks) */
     organism_touch_t touch;
     int32_t touch_radius_sq;
     int glow_radius;
@@ -110,6 +133,21 @@ static float sanitize_unit(float value)
 static float smooth_toward(float current, float target, float factor)
 {
     return sanitize_unit(current + (target - current) * factor);
+}
+
+/* smooth_toward() per 1/30 s step (factor) over half_ticks 1/60 s ticks:
+ * whole steps first, then one half step whose factor h satisfies
+ * (1 - h)^2 = 1 - factor. Two half-ticks are exactly one classic step. */
+static float smooth_ticks(float current, float target, float factor,
+                          float half_factor, int half_ticks)
+{
+    for (int i = 0; i < half_ticks / 2; i++) {
+        current = smooth_toward(current, target, factor);
+    }
+    if (half_ticks % 2 != 0) {
+        current = smooth_toward(current, target, half_factor);
+    }
+    return current;
 }
 
 static float field_lerp(float a, float b, float t)
@@ -345,7 +383,7 @@ static void draw_ring(organism_engine_t *engine, uint16_t *buffer,
  * glow instead of a hard HUD element.
  */
 static void draw_touch_glow(organism_engine_t *engine, uint16_t *buffer,
-                            int cx, int cy)
+                            int cx, int cy, int row_begin, int row_end)
 {
     const int radius = engine->glow_radius;
     const int radius_sq = radius * radius;
@@ -353,7 +391,8 @@ static void draw_touch_glow(organism_engine_t *engine, uint16_t *buffer,
 
     for (int dy = -radius; dy <= radius; dy++) {
         int y = cy + dy;
-        if ((unsigned)y >= (unsigned)engine->height) {
+        if ((unsigned)y >= (unsigned)engine->height || y < row_begin ||
+            y >= row_end) {
             continue;
         }
         for (int dx = -radius; dx <= radius; dx++) {
@@ -393,6 +432,51 @@ static void draw_burst(organism_engine_t *engine, uint16_t *buffer)
         draw_ring(engine, buffer, (int)engine->burst_x, (int)engine->burst_y,
                   radius - 14,
                   dim565(base, fade / 2, ORGANISM_BURST_FRAMES));
+    }
+}
+
+/* plot_pixel() limited to logical rows row_begin..row_end-1. */
+static inline void plot_band(organism_engine_t *engine, uint16_t *buffer, int x,
+                             int y, uint16_t color, int row_begin, int row_end)
+{
+    if (y >= row_begin && y < row_end) {
+        plot_pixel(engine, buffer, x, y, color);
+    }
+}
+
+/* One particle's body and halo, clipped to the band. The same pixels in the
+ * same order as drawing it unclipped (the fingertip core of a small dot was
+ * always painted over by its halo, so only the halo is drawn there). */
+static void draw_particle(organism_engine_t *engine, uint16_t *dst,
+                          const organism_draw_t *d, bool dense, int row_begin,
+                          int row_end)
+{
+    const int x = d->x;
+    const int y = d->y;
+    const uint16_t color = d->color;
+    const uint16_t halo = d->halo;
+    if (dense) {
+        /* A 3x3 core plus a wider cross makes loud passages read as a
+         * noticeably fuller field, not just a brighter one. */
+        for (int row = y - 1; row <= y + 1; row++) {
+            plot_band(engine, dst, x - 1, row, color, row_begin, row_end);
+            plot_band(engine, dst, x, row, color, row_begin, row_end);
+            plot_band(engine, dst, x + 1, row, color, row_begin, row_end);
+        }
+        plot_band(engine, dst, x - 2, y, halo, row_begin, row_end);
+        plot_band(engine, dst, x + 2, y, halo, row_begin, row_end);
+        plot_band(engine, dst, x, y - 2, halo, row_begin, row_end);
+        plot_band(engine, dst, x, y + 2, halo, row_begin, row_end);
+    } else {
+        plot_band(engine, dst, x, y, color, row_begin, row_end);
+        plot_band(engine, dst, x + 1, y, color, row_begin, row_end);
+        plot_band(engine, dst, x, y + 1, color, row_begin, row_end);
+        plot_band(engine, dst, x + 1, y + 1, color, row_begin, row_end);
+
+        plot_band(engine, dst, x - 1, y, halo, row_begin, row_end);
+        plot_band(engine, dst, x + 2, y, halo, row_begin, row_end);
+        plot_band(engine, dst, x, y - 1, halo, row_begin, row_end);
+        plot_band(engine, dst, x, y + 2, halo, row_begin, row_end);
     }
 }
 
@@ -473,9 +557,21 @@ organism_engine_t *organism_engine_create(const organism_engine_config_t *cfg)
         cfg->free(engine);
         return NULL;
     }
+    engine->bands = (cfg->height + ORGANISM_BAND_ROWS - 1) / ORGANISM_BAND_ROWS;
+    engine->draws = cfg->alloc((size_t)cfg->particle_count * sizeof(*engine->draws));
+    /* Up to three entries per particle: body over two bands, and the tail. */
+    engine->bin_entries = cfg->alloc((size_t)cfg->particle_count * 3u *
+                                     sizeof(*engine->bin_entries));
+    engine->bin_start = cfg->alloc(((size_t)engine->bands + 1u) *
+                                   sizeof(*engine->bin_start));
     engine->field = cfg->alloc((size_t)ORGANISM_FIELD_CELLS *
                                sizeof(*engine->field));
-    if (engine->field == NULL) {
+    if (engine->field == NULL || engine->draws == NULL ||
+        engine->bin_entries == NULL || engine->bin_start == NULL) {
+        cfg->free(engine->field);
+        cfg->free(engine->draws);
+        cfg->free(engine->bin_entries);
+        cfg->free(engine->bin_start);
         cfg->free(engine->particles);
         cfg->free(engine);
         return NULL;
@@ -484,6 +580,9 @@ organism_engine_t *organism_engine_create(const organism_engine_config_t *cfg)
                                     engine->rng, cfg->alloc, cfg->free);
     if (engine->fx == NULL) {
         cfg->free(engine->field);
+        cfg->free(engine->draws);
+        cfg->free(engine->bin_entries);
+        cfg->free(engine->bin_start);
         cfg->free(engine->particles);
         cfg->free(engine);
         return NULL;
@@ -493,11 +592,18 @@ organism_engine_t *organism_engine_create(const organism_engine_config_t *cfg)
     if (engine->audio_fx == NULL) {
         organism_fx_destroy(engine->fx);
         cfg->free(engine->field);
+        cfg->free(engine->draws);
+        cfg->free(engine->bin_entries);
+        cfg->free(engine->bin_start);
         cfg->free(engine->particles);
         cfg->free(engine);
         return NULL;
     }
+    engine->parallel = cfg->parallel;
+    organism_fx_set_parallel(engine->fx, &engine->parallel);
+    organism_audio_fx_set_parallel(engine->audio_fx, &engine->parallel);
     engine->visual = ORGANISM_VISUAL_DRIFT;
+    engine->half_ticks = 2;
     engine->params.gain = 100;
     engine->params.speed = 100;
     engine->params.trail = 60;
@@ -545,6 +651,9 @@ void organism_engine_destroy(organism_engine_t *engine)
     organism_audio_fx_destroy(engine->audio_fx);
     organism_fx_destroy(engine->fx);
     free_fn(engine->particles);
+    free_fn(engine->draws);
+    free_fn(engine->bin_entries);
+    free_fn(engine->bin_start);
     free_fn(engine->field);
     free_fn(engine);
 }
@@ -583,6 +692,20 @@ void organism_engine_set_visual(organism_engine_t *engine,
 organism_visual_t organism_engine_get_visual(const organism_engine_t *engine)
 {
     return engine != NULL ? engine->visual : ORGANISM_VISUAL_DRIFT;
+}
+
+bool organism_visual_time_based(organism_visual_t visual)
+{
+    return visual == ORGANISM_VISUAL_SPECTROGRAM;
+}
+
+void organism_engine_set_half_ticks(organism_engine_t *engine, int half_ticks)
+{
+    if (engine == NULL) {
+        return;
+    }
+    engine->half_ticks = half_ticks < 1 ? 1 : (half_ticks > 8 ? 8 : half_ticks);
+    organism_audio_fx_set_half_ticks(engine->audio_fx, engine->half_ticks);
 }
 
 void organism_engine_set_params(organism_engine_t *engine,
@@ -667,6 +790,64 @@ void organism_engine_set_touch(organism_engine_t *engine, const organism_touch_t
     }
 }
 
+typedef struct {
+    organism_engine_t *engine;
+    uint16_t *dst;
+    const uint16_t *src;
+    bool touch_active;
+    int touch_x;
+    int touch_y;
+    bool dense;
+} organism_drift_job_t;
+
+/* One band: fade copy, then the glow and the band's binned draws in particle
+ * order while the band is cache resident. Bands write disjoint rows. */
+static void drift_band_job(void *ctx, int b, int worker)
+{
+    (void)worker;
+    const organism_drift_job_t *job = ctx;
+    organism_engine_t *engine = job->engine;
+    uint16_t *dst = job->dst;
+    const uint16_t *start = engine->bin_start;
+    const size_t row_pixels = (size_t)engine->width;
+    const int row_begin = b * ORGANISM_BAND_ROWS;
+    const int row_end = row_begin + ORGANISM_BAND_ROWS < engine->height
+                            ? row_begin + ORGANISM_BAND_ROWS
+                            : engine->height;
+    /* The band's logical rows are one contiguous physical range. */
+    const int phys_first = engine->rotate_180 ? engine->height - row_end
+                                              : row_begin;
+    const size_t offset = (size_t)phys_first * row_pixels;
+    const size_t count = (size_t)(row_end - row_begin) * row_pixels;
+    /* Bench: fade time of worker 0 (the whole frame on one core). */
+    ORGANISM_PROF_BEGIN(prof_fade);
+    if (job->src != NULL) {
+        fade_copy(job->src + offset, dst + offset, count);
+    } else {
+        memset(dst + offset, 0, count * sizeof(uint16_t));
+    }
+    if (worker == 0) {
+        ORGANISM_PROF_END(prof_fade, ORGANISM_PROF_TRAIL);
+    }
+
+    if (job->touch_active) {
+        draw_touch_glow(engine, dst, job->touch_x, job->touch_y, row_begin,
+                        row_end);
+    }
+    const uint16_t first_entry = b == 0 ? 0 : start[b - 1];
+    for (uint16_t e = first_entry; e < start[b]; e++) {
+        const uint16_t entry = engine->bin_entries[e];
+        const organism_draw_t *d =
+            &engine->draws[entry & (uint16_t)~ORGANISM_DRAW_TAIL];
+        if ((entry & ORGANISM_DRAW_TAIL) != 0u) {
+            plot_band(engine, dst, d->tail_x, d->tail_y, d->halo, row_begin,
+                      row_end);
+        } else {
+            draw_particle(engine, dst, d, job->dense, row_begin, row_end);
+        }
+    }
+}
+
 static void render_frame(organism_engine_t *engine, uint16_t *dst, const uint16_t *src)
 {
     if (engine == NULL || dst == NULL) {
@@ -677,11 +858,19 @@ static void render_frame(organism_engine_t *engine, uint16_t *dst, const uint16_
         engine->clear_history = false;
     }
 
-    engine->smooth.bass = smooth_toward(engine->smooth.bass, engine->audio.bass, 0.35f);
-    engine->smooth.mid = smooth_toward(engine->smooth.mid, engine->audio.mid, 0.25f);
-    engine->smooth.treble =
-        smooth_toward(engine->smooth.treble, engine->audio.treble, 0.25f);
-    engine->smooth.level = smooth_toward(engine->smooth.level, engine->audio.level, 0.25f);
+    /* 1 - sqrt(1 - factor): the same smoothing per 1/60 s. */
+    const float bass_half = 0.19377422f;   /* factor 0.35 */
+    const float other_half = 0.13397460f;  /* factor 0.25 */
+    const int ticks = engine->half_ticks;
+    engine->smooth.bass = smooth_ticks(engine->smooth.bass, engine->audio.bass,
+                                       0.35f, bass_half, ticks);
+    engine->smooth.mid = smooth_ticks(engine->smooth.mid, engine->audio.mid,
+                                      0.25f, other_half, ticks);
+    engine->smooth.treble = smooth_ticks(engine->smooth.treble,
+                                         engine->audio.treble, 0.25f,
+                                         other_half, ticks);
+    engine->smooth.level = smooth_ticks(engine->smooth.level, engine->audio.level,
+                                        0.25f, other_half, ticks);
 
     const float gain = (float)engine->params.gain / 100.0f;
     const float bass = sanitize_unit(engine->smooth.bass * gain);
@@ -758,21 +947,19 @@ static void render_frame(organism_engine_t *engine, uint16_t *dst, const uint16_
         }
     }
 
-    if (src != NULL) {
-        fade_copy(src, dst, engine->pixel_count);
-    } else {
-        memset(dst, 0, engine->pixel_count * sizeof(uint16_t));
-    }
-
-    if (touch_active) {
-        draw_touch_glow(engine, dst, touch_x, touch_y);
-    }
-
     const int32_t max_x = (int32_t)engine->width << 4;
     const int32_t max_y = (int32_t)engine->height << 4;
     const bool burst_active = engine->burst_age > 0;
     const int32_t burst_left = ORGANISM_BURST_FRAMES - engine->burst_age;
 
+    /*
+     * Move every active particle first and note what it draws. Drawing
+     * straight into the faded frame missed the cache on almost every
+     * particle; instead the particles are binned by band and each band is
+     * faded and drawn while it is cached. A pixel's writes all happen in its
+     * band, in the original order (fade, glow, particles by index, tail
+     * after body), so the frame is identical.
+     */
     for (int i = 0; i < active_count; i++) {
         organism_particle_t *p = &engine->particles[i];
 
@@ -866,71 +1053,78 @@ static void render_frame(organism_engine_t *engine, uint16_t *dst, const uint16_
         p->x = wrap_position(p->x + p->vx, max_x);
         p->y = wrap_position(p->y + p->vy, max_y);
 
-        /* draw the active particle */
-        {
-            int hue = (p->hue + hue_shift) & 63;
-            int particle_row = row;
-            if (p_touch_dist_sq < engine->touch_radius_sq) {
-                particle_row += 2;
-                if (particle_row > ORGANISM_PALETTE_ROWS - 1) {
-                    particle_row = ORGANISM_PALETTE_ROWS - 1;
-                }
-            }
-            uint16_t color =
-                engine->palette[particle_row * ORGANISM_PALETTE_HUES + hue];
-            int x = (int)(p->x >> 4);
-            int y = (int)(p->y >> 4);
-            int halo_row = particle_row > 2 ? particle_row - 2 : 1;
-            uint16_t halo =
-                engine->palette[halo_row * ORGANISM_PALETTE_HUES + hue];
-
-            if (dense) {
-                /* A 3x3 core plus a wider cross makes loud passages read as a
-                 * noticeably fuller field, not just a brighter one. */
-                plot_pixel(engine, dst, x - 1, y - 1, color);
-                plot_pixel(engine, dst, x, y - 1, color);
-                plot_pixel(engine, dst, x + 1, y - 1, color);
-                plot_pixel(engine, dst, x - 1, y, color);
-                plot_pixel(engine, dst, x, y, color);
-                plot_pixel(engine, dst, x + 1, y, color);
-                plot_pixel(engine, dst, x - 1, y + 1, color);
-                plot_pixel(engine, dst, x, y + 1, color);
-                plot_pixel(engine, dst, x + 1, y + 1, color);
-
-                plot_pixel(engine, dst, x - 2, y, halo);
-                plot_pixel(engine, dst, x + 2, y, halo);
-                plot_pixel(engine, dst, x, y - 2, halo);
-                plot_pixel(engine, dst, x, y + 2, halo);
-            } else {
-                plot_pixel(engine, dst, x, y, color);
-                plot_pixel(engine, dst, x + 1, y, color);
-                plot_pixel(engine, dst, x, y + 1, color);
-                plot_pixel(engine, dst, x + 1, y + 1, color);
-
-                /* The fingertip core glows with a wider 3x3 dot. */
-                if (p_touch_dist_sq < 56 * 56) {
-                    plot_pixel(engine, dst, x - 1, y, color);
-                    plot_pixel(engine, dst, x + 2, y, color);
-                    plot_pixel(engine, dst, x, y - 1, color);
-                    plot_pixel(engine, dst, x, y + 2, color);
-                }
-
-                plot_pixel(engine, dst, x - 1, y, halo);
-                plot_pixel(engine, dst, x + 2, y, halo);
-                plot_pixel(engine, dst, x, y - 1, halo);
-                plot_pixel(engine, dst, x, y + 2, halo);
-            }
-
-            /* A dim tail pixel helps fast particles read as short segments. */
-            if (p->vx > 16 || p->vx < -16 || p->vy > 16 || p->vy < -16) {
-                int32_t tx = wrap_position(p->x - (int32_t)p->vx * 2, max_x);
-                int32_t ty = wrap_position(p->y - (int32_t)p->vy * 2, max_y);
-                uint16_t tail =
-                    engine->palette[halo_row * ORGANISM_PALETTE_HUES + hue];
-                plot_pixel(engine, dst, (int)(tx >> 4), (int)(ty >> 4), tail);
+        int hue = (p->hue + hue_shift) & 63;
+        int particle_row = row;
+        if (p_touch_dist_sq < engine->touch_radius_sq) {
+            particle_row += 2;
+            if (particle_row > ORGANISM_PALETTE_ROWS - 1) {
+                particle_row = ORGANISM_PALETTE_ROWS - 1;
             }
         }
+        int halo_row = particle_row > 2 ? particle_row - 2 : 1;
+        organism_draw_t *d = &engine->draws[i];
+        d->x = (int16_t)(p->x >> 4);
+        d->y = (int16_t)(p->y >> 4);
+        d->color = engine->palette[particle_row * ORGANISM_PALETTE_HUES + hue];
+        d->halo = engine->palette[halo_row * ORGANISM_PALETTE_HUES + hue];
+        /* A dim tail pixel helps fast particles read as short segments. */
+        d->has_tail = p->vx > 16 || p->vx < -16 || p->vy > 16 || p->vy < -16;
+        if (d->has_tail) {
+            int32_t tx = wrap_position(p->x - (int32_t)p->vx * 2, max_x);
+            int32_t ty = wrap_position(p->y - (int32_t)p->vy * 2, max_y);
+            d->tail_x = (int16_t)(tx >> 4);
+            d->tail_y = (int16_t)(ty >> 4);
+        }
     }
+
+    /* Bin by band (stable: entries stay in particle order). */
+    const int bands = engine->bands;
+    const int reach_up = dense ? 2 : 1; /* body rows y - reach_up .. y + 2 */
+    uint16_t *start = engine->bin_start;
+    memset(start, 0, ((size_t)bands + 1u) * sizeof(*start));
+    for (int i = 0; i < active_count; i++) {
+        const organism_draw_t *d = &engine->draws[i];
+        int first = (d->y - reach_up) / ORGANISM_BAND_ROWS;
+        int last = (d->y + 2) / ORGANISM_BAND_ROWS;
+        first = first < 0 ? 0 : first;
+        last = last >= bands ? bands - 1 : last;
+        for (int b = first; b <= last; b++) {
+            start[b + 1]++;
+        }
+        if (d->has_tail) {
+            start[d->tail_y / ORGANISM_BAND_ROWS + 1]++;
+        }
+    }
+    for (int b = 0; b < bands; b++) {
+        start[b + 1] = (uint16_t)(start[b + 1] + start[b]);
+    }
+    for (int i = 0; i < active_count; i++) {
+        const organism_draw_t *d = &engine->draws[i];
+        int first = (d->y - reach_up) / ORGANISM_BAND_ROWS;
+        int last = (d->y + 2) / ORGANISM_BAND_ROWS;
+        first = first < 0 ? 0 : first;
+        last = last >= bands ? bands - 1 : last;
+        int tail_band = d->has_tail ? d->tail_y / ORGANISM_BAND_ROWS : -1;
+        for (int b = first; b <= last; b++) {
+            engine->bin_entries[start[b]++] = (uint16_t)i;
+        }
+        if (tail_band >= 0) {
+            engine->bin_entries[start[tail_band]++] =
+                (uint16_t)((unsigned)i | ORGANISM_DRAW_TAIL);
+        }
+    }
+    /* start[b] now ends band b; band b begins where band b - 1 ended. */
+
+    organism_drift_job_t job = {
+        .engine = engine,
+        .dst = dst,
+        .src = src,
+        .touch_active = touch_active,
+        .touch_x = touch_x,
+        .touch_y = touch_y,
+        .dense = dense,
+    };
+    organism_parallel_for(&engine->parallel, drift_band_job, &job, bands);
 
     if (burst_active) {
         draw_burst(engine, dst);
@@ -956,6 +1150,15 @@ void organism_engine_step_into(organism_engine_t *engine, uint16_t *dst,
                                const uint16_t *src)
 {
     render_frame(engine, dst, src);
+}
+
+void organism_engine_mark_overlay(organism_engine_t *engine,
+                                  const uint16_t *frame, int y0, int y1)
+{
+    if (engine == NULL || y1 <= y0) {
+        return;
+    }
+    organism_audio_fx_mark_overlay(engine->audio_fx, frame, y0, y1);
 }
 
 const uint16_t *organism_engine_buffer(const organism_engine_t *engine, int index)

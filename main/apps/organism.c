@@ -22,6 +22,11 @@
 #include "settings.h"
 #include "ui_theme.h"
 
+#ifdef ORGANISM_BENCH
+#include "bench.h"
+#include "organism_prof.h"
+#endif
+
 static const char *TAG = "organism";
 
 #define ORGANISM_WIDTH 1024
@@ -31,10 +36,21 @@ static const char *TAG = "organism";
 #define ORGANISM_TASK_PRIORITY 4
 #define ORGANISM_TASK_STACK 12288
 #define ORGANISM_FRAME_MS 33
+/* Time-based scenes (organism_visual_time_based) follow the 60.4 Hz panel;
+ * a frame that misses a refresh advances them by two ticks instead. */
+#define ORGANISM_FAST_FRAME_MS 16
+#define ORGANISM_HALF_TICK_US 16667
 #define ORGANISM_CAPTURE_FRAMES (AUDIO_FRAME_SAMPLES * 4u)
 #define ORGANISM_INPUT_PERIOD_MS 16
 #define ORGANISM_LOG_INTERVAL_US 5000000
 #define ORGANISM_TASK_STOP_TIMEOUT_MS 2000
+/* Second core for the row passes. Priority 1: below esp_hosted/SDIO,
+ * Wi-Fi, Home Assistant and every other app task on core 0, so it only
+ * soaks up idle time there. The engine task never waits on it for work
+ * it has not started (see helper_run). */
+#define ORGANISM_HELPER_CORE 0
+#define ORGANISM_HELPER_PRIORITY 1
+#define ORGANISM_HELPER_STACK 4096
 
 #define ORGANISM_BUFFER_BYTES \
     ((size_t)ORGANISM_WIDTH * (size_t)ORGANISM_HEIGHT * sizeof(uint16_t))
@@ -127,6 +143,27 @@ static SemaphoreHandle_t s_task_exit;
 static audio_capture_reader_t s_capture;
 static organism_task_ctx_t s_task_ctx;
 
+/* One job at a time, published by the engine task under lock. */
+typedef struct {
+    portMUX_TYPE lock;
+    TaskHandle_t task;
+    SemaphoreHandle_t done;   /* the helper finished a job's last item */
+    SemaphoreHandle_t exited; /* the helper task is leaving */
+    volatile bool stop;
+    volatile bool enabled;    /* bench toggle; true in normal builds */
+    uint32_t generation;
+    organism_job_fn job;
+    void *ctx;
+    int count;
+    int next;
+    int finished;
+} organism_helper_t;
+
+static organism_helper_t s_helper = {
+    .lock = portMUX_INITIALIZER_UNLOCKED,
+    .enabled = true,
+};
+
 static portMUX_TYPE s_touch_lock = portMUX_INITIALIZER_UNLOCKED;
 static organism_touch_state_t s_touch;
 static bool s_touch_pressed;
@@ -145,6 +182,134 @@ static const char *const s_visual_names[ORGANISM_VISUAL_COUNT] = {
     "DRIFT", "INK", "RIPPLE", "AURORA", "BLOOM", "SPECTRA",
     "OSCILLO", "SPECTRO", "3D SPEC", "VECTOR", "CYMATIC",
 };
+
+#ifdef ORGANISM_BENCH
+/* Bench build only: synthetic audio/touch input and per-phase timing. The
+ * stats are written by the engine task and taken by the bench task. */
+static portMUX_TYPE s_bench_lock = portMUX_INITIALIZER_UNLOCKED;
+static organism_bench_stats_t s_bench_stats;
+static volatile bool s_bench_audio;
+static volatile bool s_bench_touch;
+static int64_t s_prof_us[ORGANISM_PROF_PHASES];
+
+int64_t organism_prof_now_us(void)
+{
+    return esp_timer_get_time();
+}
+
+void organism_prof_add(int phase, int64_t elapsed_us)
+{
+    if (phase >= 0 && phase < ORGANISM_PROF_PHASES) {
+        s_prof_us[phase] += elapsed_us;
+    }
+}
+
+/* sin(t * rate + offset) with the phase wrapped in double precision, so the
+ * cost and the values do not drift as the bench runs for minutes. */
+static float bench_osc(double t, double rate, float offset)
+{
+    return sinf((float)fmod(t * rate, 6.283185307179586) + offset);
+}
+
+/* Deterministic loud stimulus driven by elapsed time (in 33.3 ms units), so
+ * every frame rate sees the same signal per second. */
+static void bench_synthetic_audio(organism_audio_t *audio)
+{
+    const double t = (double)esp_timer_get_time() / 33333.333;
+    audio->bass = 0.55f + 0.35f * bench_osc(t, 0.13, 0.0f);
+    audio->mid = 0.50f + 0.30f * bench_osc(t, 0.071, 1.3f);
+    audio->treble = 0.45f + 0.30f * bench_osc(t, 0.17, 2.1f);
+    audio->level = 0.65f + 0.30f * bench_osc(t, 0.043, 0.0f);
+    for (int i = 0; i < ORGANISM_AUDIO_BANDS; i++) {
+        float wave = 0.55f + 0.40f * bench_osc(t, 0.031 + (double)i * 0.002, (float)i);
+        audio->bands[i] = (uint8_t)(wave * 255.0f);
+    }
+    const float peak = 20.0f + 50.0f * (0.5f + 0.5f * bench_osc(t, 0.02, 0.0f));
+    const float ripple = (float)fmod(t * 0.11, 6.283185307179586);
+    for (int i = 0; i < ORGANISM_SPECTRUM_BINS; i++) {
+        float d = ((float)i - peak) / 18.0f;
+        float shape = 0.35f + 0.6f * expf(-d * d) +
+                      0.15f * sinf(ripple + (float)i * 0.7f);
+        if (shape < 0.0f) {
+            shape = 0.0f;
+        } else if (shape > 1.0f) {
+            shape = 1.0f;
+        }
+        audio->spectrum[i] = (uint8_t)(shape * 255.0f);
+    }
+    audio->wave_count = ORGANISM_WAVE_SAMPLES;
+    const float sweep = (float)fmod(t * 0.09, 6.283185307179586);
+    for (int i = 0; i < ORGANISM_WAVE_SAMPLES; i++) {
+        float x = (float)i / (float)ORGANISM_WAVE_SAMPLES;
+        audio->wave_l[i] = (int16_t)(18000.0f * sinf(sweep + x * 12.0f));
+        audio->wave_r[i] = (int16_t)(15000.0f * sinf(sweep + x * 12.0f + 0.65f));
+    }
+    audio->dominant_hz = 110.0f * exp2f(3.0f * (0.5f + 0.5f * bench_osc(t, 0.01, 0.0f)));
+}
+
+static void bench_synthetic_touch(organism_touch_t *touch)
+{
+    const float angle = (float)(esp_timer_get_time() % 4000000) *
+                        (6.2831853f / 4000000.0f);
+    touch->active = true;
+    touch->x = (int16_t)(ORGANISM_WIDTH / 2 + (int)(300.0f * cosf(angle)));
+    touch->y = (int16_t)(ORGANISM_HEIGHT / 2 + 40 + (int)(180.0f * sinf(angle)));
+}
+
+static void bench_record(int64_t period_us, int64_t audio_us, int64_t step_us,
+                         int64_t controls_us, int64_t flush_us, bool error)
+{
+    int64_t trail_us = s_prof_us[ORGANISM_PROF_TRAIL];
+    int64_t lines_us = s_prof_us[ORGANISM_PROF_LINES];
+    int64_t jobs = s_prof_us[ORGANISM_PROF_JOBS];
+    memset(s_prof_us, 0, sizeof(s_prof_us));
+    portENTER_CRITICAL(&s_bench_lock);
+    organism_bench_stats_t *st = &s_bench_stats;
+    st->frames++;
+    st->errors += error ? 1u : 0u;
+    if (period_us > 0) {
+        st->period_us += (uint64_t)period_us;
+        st->periods++;
+        st->periods_missed += period_us > 20000 ? 1u : 0u;
+        if ((uint32_t)period_us > st->period_max_us) {
+            st->period_max_us = (uint32_t)period_us;
+        }
+    }
+    st->audio_us += (uint64_t)audio_us;
+    st->step_us += (uint64_t)step_us;
+    if ((uint32_t)step_us > st->step_max_us) {
+        st->step_max_us = (uint32_t)step_us;
+    }
+    st->trail_us += (uint64_t)trail_us;
+    st->lines_us += (uint64_t)lines_us;
+    st->jobs += (uint32_t)jobs;
+    st->controls_us += (uint64_t)controls_us;
+    st->flush_us += (uint64_t)flush_us;
+    if ((uint32_t)flush_us > st->flush_max_us) {
+        st->flush_max_us = (uint32_t)flush_us;
+    }
+    portEXIT_CRITICAL(&s_bench_lock);
+}
+
+void organism_bench_take_stats(organism_bench_stats_t *out)
+{
+    portENTER_CRITICAL(&s_bench_lock);
+    *out = s_bench_stats;
+    memset(&s_bench_stats, 0, sizeof(s_bench_stats));
+    portEXIT_CRITICAL(&s_bench_lock);
+}
+
+void organism_bench_set_synthetic(bool audio, bool touch)
+{
+    s_bench_audio = audio;
+    s_bench_touch = touch;
+}
+
+void organism_bench_set_parallel(bool enabled)
+{
+    s_helper.enabled = enabled;
+}
+#endif
 
 static const uint8_t s_font[26][HINT_GLYPH_H] = {
     { 0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11 }, /* A */
@@ -315,6 +480,20 @@ static void cycle_visual(int delta)
     portEXIT_CRITICAL(&s_touch_lock);
     select_visual(visual);
 }
+
+#ifdef ORGANISM_BENCH
+void organism_bench_select(int visual)
+{
+    if (visual >= 0 && visual < ORGANISM_VISUAL_COUNT) {
+        select_visual(visual);
+    }
+}
+
+const char *organism_bench_scene_name(int visual)
+{
+    return visual >= 0 && visual < ORGANISM_VISUAL_COUNT ? s_visual_names[visual] : "?";
+}
+#endif
 
 static int panel_slider_at(const lv_point_t *point)
 {
@@ -637,13 +816,25 @@ static void draw_controls(uint16_t *dst, organism_visual_t visual,
                ORGANISM_HOME_W, false, false);
 }
 
+_Static_assert(ORGANISM_HOME_Y == MODE_Y && ORGANISM_HOME_H == MODE_H,
+               "the HOME badge shares the compact bar's rows");
+
+/* Logical rows draw_controls() writes: the whole panel, or the one bar of
+ * badges (HOME included) in compact mode. */
+static void controls_rows(bool panel, int *first_row, int *end_row)
+{
+    *first_row = panel ? 0 : MODE_Y;
+    *end_row = panel ? PANEL_HEIGHT : MODE_Y + MODE_H;
+}
+
 static void engine_task(void *arg)
 {
     const organism_task_ctx_t ctx = *(const organism_task_ctx_t *)arg;
     uint16_t *last = NULL;
 
     TickType_t last_wake = xTaskGetTickCount();
-    const TickType_t period = pdMS_TO_TICKS(ORGANISM_FRAME_MS);
+    TickType_t period = pdMS_TO_TICKS(ORGANISM_FRAME_MS);
+    int64_t prev_frame_us = 0;
     uint32_t frames = 0;
     uint32_t interval_frames = 0;
     uint32_t interval_errors = 0;
@@ -653,7 +844,6 @@ static void engine_task(void *arg)
     float last_level = 0.0f;
     organism_visual_t visual = ORGANISM_VISUAL_DRIFT;
     int64_t logged_us = esp_timer_get_time();
-
     for (;;) {
         if (ulTaskNotifyTake(pdTRUE, 0) > 0) {
             break;
@@ -664,6 +854,13 @@ static void engine_task(void *arg)
             vTaskDelay(pdMS_TO_TICKS(100));
             continue;
         }
+        const int64_t frame_us = esp_timer_get_time();
+        const int64_t frame_dt_us = prev_frame_us != 0 ? frame_us - prev_frame_us : 0;
+        prev_frame_us = frame_us;
+#ifdef ORGANISM_BENCH
+        const int64_t bench_start_us = frame_us;
+        const int64_t bench_period_us = frame_dt_us;
+#endif
 
         organism_audio_t audio = { 0 };
         audio_features_t features;
@@ -707,6 +904,11 @@ static void engine_task(void *arg)
             }
         }
         append_capture_audio(ctx.capture, &audio);
+#ifdef ORGANISM_BENCH
+        if (s_bench_audio) {
+            bench_synthetic_audio(&audio);
+        }
+#endif
         organism_engine_set_audio(ctx.engine, &audio);
         last_level = audio.level;
 
@@ -727,11 +929,28 @@ static void engine_task(void *arg)
         s_clear_history = false;
         saved_until = s_saved_until_ms;
         portEXIT_CRITICAL(&s_touch_lock);
+#ifdef ORGANISM_BENCH
+        if (s_bench_touch) {
+            bench_synthetic_touch(&touch);
+        }
+#endif
         if (requested_visual < ORGANISM_VISUAL_COUNT) {
             organism_engine_set_visual(ctx.engine,
                                        (organism_visual_t)requested_visual);
             visual = (organism_visual_t)requested_visual;
         }
+        /* Time-based scenes advance by the real frame time (rounded to
+         * 1/60 s); the rest step once per 30 fps frame. */
+        const bool time_based = organism_visual_time_based(visual);
+        int half_ticks = 2;
+        if (time_based && frame_dt_us > 0) {
+            half_ticks = (int)((frame_dt_us + ORGANISM_HALF_TICK_US / 2) /
+                               ORGANISM_HALF_TICK_US);
+        }
+        organism_engine_set_half_ticks(ctx.engine, half_ticks);
+        period = pdMS_TO_TICKS(time_based ? ORGANISM_FAST_FRAME_MS
+                                          : ORGANISM_FRAME_MS);
+
         organism_engine_set_params(ctx.engine, &params);
         organism_engine_set_touch(ctx.engine, &touch);
 
@@ -740,14 +959,26 @@ static void engine_task(void *arg)
         int64_t step_done_us = step_start_us;
         int64_t copy_done_us = step_start_us;
         int64_t flush_done_us = step_start_us;
+#ifdef ORGANISM_BENCH
+        int64_t bench_engine_done_us = step_start_us;
+        bool bench_error = false;
+#endif
 
         if (dst != NULL && dst != last) {
             organism_engine_step_into(ctx.engine, (uint16_t *)dst,
                                       clear_history ? NULL : last);
+#ifdef ORGANISM_BENCH
+            bench_engine_done_us = esp_timer_get_time();
+#endif
             if (!ctx.screensaver) {
                 bool saved =
                     saved_until > (uint32_t)(esp_timer_get_time() / 1000);
                 draw_controls((uint16_t *)dst, visual, panel, &params, saved);
+                int first_row;
+                int end_row;
+                controls_rows(panel, &first_row, &end_row);
+                organism_engine_mark_overlay(ctx.engine, (uint16_t *)dst,
+                                             first_row, end_row);
             }
             step_done_us = esp_timer_get_time();
             copy_done_us = step_done_us;
@@ -758,10 +989,22 @@ static void engine_task(void *arg)
                 last = (uint16_t *)dst;
             } else {
                 interval_errors++;
+#ifdef ORGANISM_BENCH
+                bench_error = true;
+#endif
             }
         } else {
             interval_errors++;
+#ifdef ORGANISM_BENCH
+            bench_error = true;
+#endif
         }
+#ifdef ORGANISM_BENCH
+        bench_record(bench_period_us, step_start_us - bench_start_us,
+                     bench_engine_done_us - step_start_us,
+                     step_done_us - bench_engine_done_us,
+                     flush_done_us - copy_done_us, bench_error);
+#endif
 
         step_sum += (uint64_t)(step_done_us - step_start_us);
         copy_sum += (uint64_t)(copy_done_us - step_done_us);
@@ -813,8 +1056,140 @@ static void engine_task(void *arg)
     vTaskDelete(NULL);
 }
 
+/* Claim the next item of job generation `generation`, if any is left. */
+static bool helper_claim(uint32_t generation, int *index)
+{
+    bool claimed = false;
+    portENTER_CRITICAL(&s_helper.lock);
+    if (s_helper.generation == generation && s_helper.job != NULL &&
+        s_helper.next < s_helper.count) {
+        *index = s_helper.next++;
+        claimed = true;
+    }
+    portEXIT_CRITICAL(&s_helper.lock);
+    return claimed;
+}
+
+/* Count one finished item; true for whoever finished the job's last one. */
+static bool helper_finish(void)
+{
+    portENTER_CRITICAL(&s_helper.lock);
+    const bool last = ++s_helper.finished == s_helper.count;
+    portEXIT_CRITICAL(&s_helper.lock);
+    return last;
+}
+
+static void helper_task(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        if (s_helper.stop) {
+            break;
+        }
+        portENTER_CRITICAL(&s_helper.lock);
+        const uint32_t generation = s_helper.generation;
+        const organism_job_fn job = s_helper.job;
+        void *ctx = s_helper.ctx;
+        portEXIT_CRITICAL(&s_helper.lock);
+        /* A late wake-up finds the job fully claimed (or a newer
+         * generation) and goes back to sleep. */
+        int index;
+        while (job != NULL && helper_claim(generation, &index)) {
+            job(ctx, index, 1);
+            if (helper_finish()) {
+                xSemaphoreGive(s_helper.done);
+            }
+        }
+    }
+    xSemaphoreGive(s_helper.exited);
+    vTaskDelete(NULL);
+}
+
+/*
+ * organism_parallel_t runner. The engine task claims items too, so if core
+ * 0 is busy it simply does the whole job itself; it only blocks for items
+ * the helper has already started.
+ */
+static void helper_run(void *user, organism_job_fn job, void *ctx, int count)
+{
+    (void)user;
+    if (!s_helper.enabled || s_helper.task == NULL || count < 2) {
+        for (int i = 0; i < count; i++) {
+            job(ctx, i, 0);
+        }
+        return;
+    }
+    portENTER_CRITICAL(&s_helper.lock);
+    const uint32_t generation = ++s_helper.generation;
+    s_helper.job = job;
+    s_helper.ctx = ctx;
+    s_helper.count = count;
+    s_helper.next = 0;
+    s_helper.finished = 0;
+    portEXIT_CRITICAL(&s_helper.lock);
+    xTaskNotifyGive(s_helper.task);
+
+    bool finished_last = false;
+    int index;
+    while (helper_claim(generation, &index)) {
+        job(ctx, index, 0);
+        finished_last = helper_finish();
+    }
+    if (!finished_last) {
+        xSemaphoreTake(s_helper.done, portMAX_DELAY);
+    }
+    portENTER_CRITICAL(&s_helper.lock);
+    s_helper.job = NULL;
+    portEXIT_CRITICAL(&s_helper.lock);
+}
+
+static void start_helper(void)
+{
+    s_helper.stop = false;
+    s_helper.job = NULL;
+    s_helper.done = xSemaphoreCreateBinary();
+    s_helper.exited = xSemaphoreCreateBinary();
+    if (s_helper.done == NULL || s_helper.exited == NULL ||
+        xTaskCreatePinnedToCore(helper_task, "organism_hlp",
+                                ORGANISM_HELPER_STACK, NULL,
+                                ORGANISM_HELPER_PRIORITY, &s_helper.task,
+                                ORGANISM_HELPER_CORE) != pdPASS) {
+        s_helper.task = NULL;
+        ESP_LOGW(TAG, "helper task unavailable; rendering on one core");
+    }
+}
+
+/* Only called with the engine task stopped (or never started), so the
+ * helper is idle; join it before anything it could touch is freed. */
+static void stop_helper(void)
+{
+    if (s_helper.task != NULL) {
+        s_helper.stop = true;
+        xTaskNotifyGive(s_helper.task);
+        const bool exited =
+            xSemaphoreTake(s_helper.exited,
+                           pdMS_TO_TICKS(ORGANISM_TASK_STOP_TIMEOUT_MS)) == pdTRUE;
+        s_helper.task = NULL;
+        if (!exited) {
+            ESP_LOGE(TAG, "helper task did not stop within %d ms; aborting",
+                     ORGANISM_TASK_STOP_TIMEOUT_MS);
+            abort();
+        }
+    }
+    if (s_helper.done != NULL) {
+        vSemaphoreDelete(s_helper.done);
+        s_helper.done = NULL;
+    }
+    if (s_helper.exited != NULL) {
+        vSemaphoreDelete(s_helper.exited);
+        s_helper.exited = NULL;
+    }
+}
+
 static void free_canvas(void)
 {
+    stop_helper();
     if (s_capture != NULL) {
         audio_service_capture_close(s_capture);
         s_capture = NULL;
@@ -908,7 +1283,9 @@ static esp_err_t organism_mount_common(lv_obj_t *parent, bool screensaver)
         .free = organism_free,
         .seed = (uint32_t)esp_timer_get_time(),
         .rotate_180 = ORGANISM_ROTATE_180,
+        .parallel = { helper_run, NULL },
     };
+    start_helper();
     s_engine = organism_engine_create(&cfg);
     if (s_engine == NULL) {
         return mount_failed(parent, "Organism engine could not start",

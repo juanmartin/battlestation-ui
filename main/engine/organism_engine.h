@@ -27,6 +27,35 @@ typedef enum {
 typedef void *(*organism_alloc_fn)(size_t size);
 typedef void (*organism_free_fn)(void *ptr);
 
+/*
+ * Optional second core. A renderer splits a frame into independent jobs
+ * (disjoint rows of dst; shared state read-only) and hands them to run(),
+ * which calls job(ctx, index, worker) once for every index in [0, count),
+ * possibly on two cores at once, and returns when all calls have finished.
+ * worker (0 or 1) selects per-worker scratch. The output does not depend
+ * on how jobs are distributed. A zeroed organism_parallel_t runs them in
+ * order on the calling task.
+ */
+#define ORGANISM_MAX_WORKERS 2
+typedef void (*organism_job_fn)(void *ctx, int index, int worker);
+typedef struct {
+    void (*run)(void *user, organism_job_fn job, void *ctx, int count);
+    void *user;
+} organism_parallel_t;
+
+static inline void organism_parallel_for(const organism_parallel_t *parallel,
+                                         organism_job_fn job, void *ctx,
+                                         int count)
+{
+    if (parallel != NULL && parallel->run != NULL && count > 1) {
+        parallel->run(parallel->user, job, ctx, count);
+        return;
+    }
+    for (int i = 0; i < count; i++) {
+        job(ctx, i, 0);
+    }
+}
+
 typedef struct {
     int width;
     int height;
@@ -36,6 +65,7 @@ typedef struct {
     organism_free_fn free;
     uint32_t seed;
     bool rotate_180; /* render the panel's physical orientation (180°) */
+    organism_parallel_t parallel; /* optional; zeroed = single task */
 } organism_engine_config_t;
 
 typedef struct {
@@ -84,6 +114,18 @@ void organism_engine_set_visual(organism_engine_t *engine,
                                 organism_visual_t visual);
 organism_visual_t organism_engine_get_visual(const organism_engine_t *engine);
 
+/*
+ * Time-based scenes run at the panel's 60 Hz: scroll and smoothing advance
+ * by the real frame time, counted in half-ticks (1/60 s; the classic 30 fps
+ * frame is 2). Other scenes step once per frame at 30 fps.
+ */
+bool organism_visual_time_based(organism_visual_t visual);
+
+/* Half-ticks since the previous frame, clamped to 1..8; 2 (the default)
+ * renders exactly the classic 30 fps frame. Pass 2 for scenes that are not
+ * time-based. */
+void organism_engine_set_half_ticks(organism_engine_t *engine, int half_ticks);
+
 /* Live visual tuning; NULL restores the defaults (100/100/60). */
 void organism_engine_set_params(organism_engine_t *engine,
                                 const organism_params_t *params);
@@ -98,7 +140,17 @@ void organism_engine_set_touch(organism_engine_t *engine, const organism_touch_t
 int organism_engine_step(organism_engine_t *engine);
 
 /* Render into a caller-provided physical buffer. src is the previous frame
- * (NULL clears to black). No engine-owned buffers are required. */
+ * (NULL clears to black). No engine-owned buffers are required.
+ *
+ * A renderer may rely on src holding exactly what the engine wrote into it
+ * (CYMATIC reads one pixel per 4x4 block there), so any change the caller
+ * makes to a frame after this returns must be reported with
+ * organism_engine_mark_overlay() before the frame is passed back as src. */
 void organism_engine_step_into(organism_engine_t *engine, uint16_t *dst,
                                const uint16_t *src);
+
+/* The caller drew over logical rows y0..y1-1 of frame (for example the
+ * control badges) after the engine rendered it. */
+void organism_engine_mark_overlay(organism_engine_t *engine,
+                                  const uint16_t *frame, int y0, int y1);
 const uint16_t *organism_engine_buffer(const organism_engine_t *engine, int index);
