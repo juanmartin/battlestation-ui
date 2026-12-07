@@ -872,3 +872,237 @@ void ui3_set_selected(lv_obj_t *obj, bool selected)
         lv_obj_add_style(obj, &ui3_st_sel_ring, 0);
     }
 }
+
+/* ------------------------------------------------------------------------- */
+/* v3 shared widgets and change-only setters                                 */
+/* ------------------------------------------------------------------------- */
+
+lv_obj_t *ui3_plain(lv_obj_t *parent, int x, int y, int w, int h)
+{
+    lv_obj_t *obj = lv_obj_create(parent);
+    lv_obj_remove_style_all(obj);
+    lv_obj_remove_flag(obj, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_pos(obj, x, y);
+    lv_obj_set_size(obj, w, h);
+    return obj;
+}
+
+lv_obj_t *ui3_dot(lv_obj_t *parent, int x, int y, int size, uint32_t hex)
+{
+    lv_obj_t *obj = ui3_plain(parent, x, y, size, size);
+    lv_obj_set_style_radius(obj, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_bg_opa(obj, LV_OPA_COVER, 0);
+    lv_obj_set_style_bg_color(obj, lv_color_hex(hex), 0);
+    return obj;
+}
+
+lv_obj_t *ui3_chip(lv_obj_t *parent, lv_event_cb_t cb, void *user_data)
+{
+    ui_theme_v3_init();
+    lv_obj_t *chip = lv_obj_create(parent);
+    lv_obj_remove_style_all(chip);
+    lv_obj_remove_flag(chip, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(chip, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_style(chip, &ui3_st_chip, 0);
+    lv_obj_add_style(chip, &ui3_st_pressed, LV_STATE_PRESSED);
+    lv_obj_set_size(chip, LV_SIZE_CONTENT, UI3_CHIP_H);
+    lv_obj_set_flex_flow(chip, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(chip, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER,
+                          LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_column(chip, 8, 0);
+    if (cb != NULL) {
+        lv_obj_add_event_cb(chip, cb, LV_EVENT_CLICKED, user_data);
+    }
+    return chip;
+}
+
+uint32_t ui3_hex(lv_color_t c)
+{
+    return ((uint32_t)c.red << 16) | ((uint32_t)c.green << 8) | c.blue;
+}
+
+uint32_t ui3_mix(uint32_t a, uint32_t b, int pct_a)
+{
+    uint32_t out = 0;
+    for (int shift = 16; shift >= 0; shift -= 8) {
+        const int ca = (int)((a >> shift) & 0xffu);
+        const int cb = (int)((b >> shift) & 0xffu);
+        const int c = (ca * pct_a + cb * (100 - pct_a) + 50) / 100;
+        out |= (uint32_t)c << shift;
+    }
+    return out;
+}
+
+void ui3_show(lv_obj_t *obj, bool visible)
+{
+    if (obj == NULL || lv_obj_has_flag(obj, LV_OBJ_FLAG_HIDDEN) == !visible) {
+        return;
+    }
+    if (visible) {
+        lv_obj_remove_flag(obj, LV_OBJ_FLAG_HIDDEN);
+    } else {
+        lv_obj_add_flag(obj, LV_OBJ_FLAG_HIDDEN);
+    }
+}
+
+void ui3_set_clickable(lv_obj_t *obj, bool clickable)
+{
+    if (obj == NULL ||
+        lv_obj_has_flag(obj, LV_OBJ_FLAG_CLICKABLE) == clickable) {
+        return;
+    }
+    if (clickable) {
+        lv_obj_add_flag(obj, LV_OBJ_FLAG_CLICKABLE);
+    } else {
+        lv_obj_remove_flag(obj, LV_OBJ_FLAG_CLICKABLE);
+    }
+}
+
+void ui3_set_bg(lv_obj_t *obj, uint32_t hex)
+{
+    if (obj != NULL &&
+        ui3_hex(lv_obj_get_style_bg_color(obj, LV_PART_MAIN)) != hex) {
+        lv_obj_set_style_bg_color(obj, lv_color_hex(hex), 0);
+    }
+}
+
+void ui3_set_bg_opa(lv_obj_t *obj, lv_opa_t opa)
+{
+    if (obj != NULL && lv_obj_get_style_bg_opa(obj, LV_PART_MAIN) != opa) {
+        lv_obj_set_style_bg_opa(obj, opa, 0);
+    }
+}
+
+void ui3_set_border_color(lv_obj_t *obj, uint32_t hex)
+{
+    if (obj != NULL &&
+        ui3_hex(lv_obj_get_style_border_color(obj, LV_PART_MAIN)) != hex) {
+        lv_obj_set_style_border_color(obj, lv_color_hex(hex), 0);
+    }
+}
+
+void ui3_set_border_width(lv_obj_t *obj, int width)
+{
+    if (obj != NULL &&
+        lv_obj_get_style_border_width(obj, LV_PART_MAIN) != width) {
+        lv_obj_set_style_border_width(obj, width, 0);
+    }
+}
+
+void ui3_set_text_color(lv_obj_t *obj, uint32_t hex)
+{
+    if (obj != NULL &&
+        ui3_hex(lv_obj_get_style_text_color(obj, LV_PART_MAIN)) != hex) {
+        lv_obj_set_style_text_color(obj, lv_color_hex(hex), 0);
+    }
+}
+
+void ui3_set_opa(lv_obj_t *obj, lv_opa_t opa)
+{
+    if (obj != NULL && lv_obj_get_style_opa(obj, LV_PART_MAIN) != opa) {
+        lv_obj_set_style_opa(obj, opa, 0);
+    }
+}
+
+#define UI3_FILL_ACCENT_W 3
+#define UI3_FILL_ACCENT_MIN_H 8
+
+static lv_obj_t *fill_part(lv_obj_t *parent, int w, int h_max, int radius)
+{
+    lv_obj_t *obj = ui3_plain(parent, 0, h_max, w, 1);
+    lv_obj_set_style_radius(obj, radius, 0);
+    lv_obj_set_style_bg_opa(obj, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_side(obj, LV_BORDER_SIDE_TOP, 0);
+    lv_obj_set_style_border_opa(obj, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(obj, 0, 0);
+    lv_obj_add_flag(obj, LV_OBJ_FLAG_HIDDEN);
+    return obj;
+}
+
+void ui3_fill_create(ui3_fill_t *f, lv_obj_t *parent, int w, int h_max, int r)
+{
+    memset(f, 0, sizeof(*f));
+    f->w = w;
+    f->h_max = h_max;
+    f->r = r;
+    f->h = -1;
+    /* Later parts draw on top of earlier ones. */
+    f->cap_bottom = fill_part(parent, w, h_max, r);
+    f->body = fill_part(parent, w, h_max, 0);
+    f->cap_top = fill_part(parent, w, h_max, r);
+}
+
+void ui3_fill_set(ui3_fill_t *f, int h, uint32_t rgb, uint32_t accent)
+{
+    if (f == NULL || f->cap_bottom == NULL) {
+        return;
+    }
+    const int H = f->h_max;
+    const int R = f->r;
+    if (h < 0) {
+        h = 0;
+    } else if (h > H) {
+        h = H;
+    }
+    if (h == f->h && rgb == f->rgb && accent == f->accent) {
+        return;
+    }
+    f->h = h;
+    f->rgb = rgb;
+    f->accent = accent;
+
+    const int top = H - h;
+    const bool body_on = h > 2 * R;
+    const bool cap_top_on = h > H - R;
+    const bool tiny = h < UI3_FILL_ACCENT_MIN_H;
+
+    ui3_show(f->cap_bottom, h > 0);
+    if (h > 0) {
+        const int hc = h < 2 * R ? h : 2 * R;
+        const int inset = R - hc / 2;
+        lv_obj_set_pos(f->cap_bottom, inset, H - hc);
+        lv_obj_set_size(f->cap_bottom, f->w - 2 * inset, hc);
+        ui3_set_bg(f->cap_bottom, tiny ? accent : rgb);
+        ui3_set_border_width(f->cap_bottom,
+                             (body_on || tiny) ? 0 : UI3_FILL_ACCENT_W);
+        if (!body_on && !tiny) {
+            ui3_set_border_color(f->cap_bottom, accent);
+        }
+    }
+
+    ui3_show(f->body, body_on);
+    if (body_on) {
+        const int y = cap_top_on ? top + R : top;
+        lv_obj_set_pos(f->body, 0, y);
+        lv_obj_set_size(f->body, f->w, (H - R) - y);
+        ui3_set_bg(f->body, rgb);
+        ui3_set_border_width(f->body, cap_top_on ? 0 : UI3_FILL_ACCENT_W);
+        if (!cap_top_on) {
+            ui3_set_border_color(f->body, accent);
+        }
+    }
+
+    ui3_show(f->cap_top, cap_top_on);
+    if (cap_top_on) {
+        lv_obj_set_pos(f->cap_top, 0, top);
+        lv_obj_set_size(f->cap_top, f->w, 2 * R);
+        ui3_set_bg(f->cap_top, rgb);
+        ui3_set_border_width(f->cap_top, UI3_FILL_ACCENT_W);
+        ui3_set_border_color(f->cap_top, accent);
+    }
+}
+
+lv_obj_t *ui3_level_slider(lv_obj_t *parent, int w, int h)
+{
+    lv_obj_t *slider = lv_slider_create(parent);
+    lv_obj_remove_style_all(slider);
+    lv_obj_set_pos(slider, 0, 0);
+    lv_obj_set_size(slider, w, h);
+    lv_slider_set_orientation(slider, LV_SLIDER_ORIENTATION_VERTICAL);
+    lv_slider_set_range(slider, 0, 100);
+    lv_slider_set_value(slider, 0, LV_ANIM_OFF);
+    lv_obj_set_ext_click_area(slider, 0);
+    lv_obj_remove_flag(slider,
+                       LV_OBJ_FLAG_SCROLL_CHAIN | LV_OBJ_FLAG_SCROLL_ON_FOCUS);
+    return slider;
+}

@@ -4,8 +4,9 @@
  * Private interface between the dashboard sources. Not for other apps.
  *
  *   dashboard.c       state, HA command plumbing, FX engine, kitchen timer,
- *                     scenes, kept detail screens, lifecycle and timer
+ *                     scenes, kept detail screens, navigation, lifecycle
  *   dashboard_home.c  the UI v3 home screen (docs/UI_V3_SPEC.md section 5)
+ *   dashboard_room.c  the UI v3 room screen, group view (section 6)
  *
  * Everything here runs on the LVGL task unless stated otherwise.
  */
@@ -18,9 +19,14 @@
 #include "ha_client.h"
 #include "lvgl.h"
 
-/* Quick palette slots (FX cycle colors) and the v2.3 detail palette. */
+/* Quick palette slots: the FX cycle colors and the v2.3 bulb swatches. */
 #define CARD_QUICK_COLORS 8
-#define LIGHT_PALETTE_COUNT 16
+
+/* Local FX settings ranges (effects panel sliders). */
+#define CYCLE_FADE_MS_MIN 500
+#define CYCLE_FADE_MS_MAX 5000
+#define MIC_SENSITIVITY_MIN 10
+#define MIC_SENSITIVITY_MAX 100
 
 typedef enum {
     LOCAL_FX_NONE = 0,
@@ -28,19 +34,21 @@ typedef enum {
     LOCAL_FX_RAINBOW,    /* COLOR CYCLE: smooth multi-color crossfade */
 } local_fx_mode_t;
 
-/* Detail screens opened over the home screen. */
-enum {
-    CARD_CLOCK = 0,
-    CARD_WEATHER,
-    CARD_STATUS,
-    CARD_LIGHT_0,
-    CARD_LIGHT_1,
-    CARD_LIGHT_2,
-    CARD_LIGHT_3,
-    /* Individual bulb screens for the two grouped panels. */
-    CARD_LIGHT_SUBGROUP_0,
-    CARD_LIGHT_SUBGROUP_1,
-};
+/* Screens (section 8.1). SCREEN_HOME means no screen is open over home. */
+typedef enum {
+    SCREEN_HOME = 0,
+    SCREEN_CLOCK,
+    SCREEN_WEATHER,
+    SCREEN_STATUS,
+    SCREEN_ROOM_0,
+    SCREEN_ROOM_1,
+    SCREEN_ROOM_2,
+    SCREEN_ROOM_3,
+    /* Until M3: the v2.3 individual-bulb screens behind the room's Bulbs
+     * segment (Quincho, Living). M3 turns them into the room's Bulbs view. */
+    SCREEN_BULBS_0,
+    SCREEN_BULBS_1,
+} screen_id_t;
 
 typedef struct {
     bool running;
@@ -49,52 +57,12 @@ typedef struct {
     int remaining_sec;
 } kitchen_timer_view_t;
 
+/* Logic state of one room light. Widget handles live in the home tile and
+ * room screen handle groups (section 8.2), never here. */
 typedef struct {
     int index;
 
-    /* v2.3 light detail handles (replaced by the room screen in M2). */
-    lv_obj_t *detail_state;
-    lv_obj_t *detail_state_pill;
-    lv_obj_t *detail_power_label;
-    lv_obj_t *detail_power_btn;
-    lv_obj_t *detail_orb;
-    lv_obj_t *detail_pct;
-    lv_obj_t *detail_slider;
-    lv_obj_t *detail_brightness_label;
-    lv_obj_t *detail_hint;
-
-    lv_obj_t *detail_color_temp;
-    lv_obj_t *detail_temp_value;
-    lv_obj_t *detail_temp_slider;
-    lv_obj_t *detail_color_section;
-    lv_obj_t *detail_effect_section;
-    lv_obj_t *detail_effect_status;
-    lv_obj_t *detail_effect_labels[HA_EFFECT_COUNT];
-    lv_obj_t *detail_script_section;
-    lv_obj_t *detail_scene_label;
-    lv_obj_t *detail_scene_btn;
-    lv_obj_t *detail_script_status;
-    lv_obj_t *detail_mic_btn;
-    lv_obj_t *detail_mic_label;
-    lv_obj_t *detail_cycle_btn;
-    lv_obj_t *detail_cycle_label;
-    lv_obj_t *detail_cycle_chips[CARD_QUICK_COLORS];
-    lv_obj_t *detail_fx_title;      /* "MIC SENSITIVITY" or "FADE TIME" */
-    lv_obj_t *detail_fx_slider;     /* mic sensitivity (MIC) or fade ms (CYCLE) */
-    lv_obj_t *detail_fx_value_label;
-
-    /* Free-choice color picker in the detail view. */
-    lv_obj_t *detail_rgb_hex;
-    lv_obj_t *detail_hue_slider;
-    lv_obj_t *detail_sat_slider;
-    lv_obj_t *detail_color_preview;
-    lv_obj_t *detail_palette_tiles[LIGHT_PALETTE_COUNT];
-
-    lv_obj_t *detail_title;
-    uint32_t applied_color;
-    bool applied_valid;
-    bool applied_on;
-    int hue;
+    int hue; /* 0..359, derived from rgb when HA state is adopted */
     int sat;
 
     bool on;
@@ -117,8 +85,9 @@ typedef struct {
     uint32_t pending_until_ms;
     uint32_t last_realtime_send_ms;
     bool applying;
-    /* A finger is on a v3 brightness slider for this light (set on PRESSED,
-     * cleared on RELEASED/PRESS_LOST); light_pull() then ignores HA echoes. */
+    /* A finger is on a v3 slider of this light (brightness, Kelvin or hue;
+     * set on PRESSED, cleared on RELEASED/PRESS_LOST); light_pull() then
+     * ignores HA echoes. */
     bool dragging;
 
     /* Firmware-driven animations (independent of the HA scripts). */
@@ -166,7 +135,11 @@ const char *dash_room_name(int index);
 const char *dash_room_members(int index);
 
 void light_active_rgb(const light_ui_t *light, uint8_t out_rgb[3]);
-/* Re-render every view of this light (v2.3 detail if open, home tile). */
+bool light_supports_rgb(const light_ui_t *light);
+bool light_supports_temp(const light_ui_t *light);
+/* The bulb runs one of its built-in effects (not none/off/solid). */
+bool light_bulb_effect_active(const light_ui_t *light);
+/* Re-render every view of this light (home tile, room screen if open). */
 void light_refresh(light_ui_t *light);
 /* Power toggle; turning off stops local FX, turning on from below 5 %
  * restores 60 %. Queues the HA command and opens the pending window. */
@@ -175,6 +148,38 @@ void light_toggle_power(light_ui_t *light);
  * commit = false sends at most every REALTIME_SLIDER_INTERVAL_MS; commit =
  * true (release) always sends and opens the pending window. */
 void light_set_brightness_pct(light_ui_t *light, int pct, bool commit);
+/* White at this Kelvin / color at this hue (saturation 100). Same realtime
+ * rule as brightness; both stop a local FX. */
+void light_set_kelvin(light_ui_t *light, int kelvin, bool commit);
+void light_set_hue(light_ui_t *light, int hue, bool commit);
+
+/* Effects panel rows (section 6.5). */
+typedef enum {
+    FX_ROW_OFF = 0,
+    FX_ROW_CYCLE,
+    FX_ROW_MIC,
+    FX_ROW_HA,
+    FX_ROW_BULB,
+    FX_ROW_COUNT,
+} fx_row_t;
+
+/* The row that matches what runs now. */
+fx_row_t light_fx_row(const light_ui_t *light);
+/* Start that effect (OFF stops local FX, the HA script and a bulb effect).
+ * white: the room shows the White tab (how a bulb effect is ended). */
+void light_fx_select(light_ui_t *light, fx_row_t row, bool white);
+void light_script_start(light_ui_t *light, ha_script_mode_t mode);
+void light_script_stop(light_ui_t *light);
+/* Start a built-in bulb effect, or end it with effect == NULL by sending the
+ * steady White (Kelvin) or Color (RGB) state. */
+void light_bulb_effect(light_ui_t *light, const char *effect, bool white);
+/* Toggle one cycle color; false (nothing changed) when two would not stay. */
+bool light_cycle_toggle(light_ui_t *light, int chip);
+void light_set_cycle_fade(light_ui_t *light, int ms);
+void light_set_mic_sensitivity(light_ui_t *light, int pct);
+int cycle_mask_count(uint8_t mask);
+/* RGB of quick palette slot i (the eight cycle colors). */
+const uint8_t *dash_cycle_rgb(int i);
 /* Top-bar All off (same behaviour as the v2.3 ALL OFF button). */
 void dash_all_off(void);
 
@@ -183,8 +188,10 @@ void kitchen_timer_stop_alarm(void);
 void format_countdown(int seconds, char *out, size_t size);
 void label_set_if_changed(lv_obj_t *label, const char *text);
 
-/* Deferred detail open (refused while another transition is pending). */
+/* Deferred screen transitions (refused while another one is pending). */
 void detail_request_open(int kind);
+void detail_request_close(void);
+void detail_request_replace(int kind);
 
 /* ---- dashboard_home.c: the v3 home screen -------------------------------- */
 
@@ -194,6 +201,8 @@ void home_build(lv_obj_t *dash_root);
 /* Forget every home handle (the LVGL tree is deleted by the app manager). */
 void home_reset(void);
 lv_obj_t *home_root(void);
+/* Keep the Apps sheet and the toast above a screen opened over home. */
+void home_overlays_front(void);
 
 void home_tick(void);           /* every 100 ms: toast deadline */
 void home_update_header(void);  /* every 1 s: time and date */
@@ -207,3 +216,13 @@ void home_update_timer(const kitchen_timer_view_t *view);
 void home_tile_render(int index);
 
 void toast_show(const char *msg);
+
+/* ---- dashboard_room.c: the v3 room screen -------------------------------- */
+
+/* Build the group view of room `index` inside `root` (a full-screen screen
+ * container created by the navigation code). */
+void room_build(lv_obj_t *root, int index);
+/* Forget every room handle (memset); call when the screen is deleted. */
+void room_reset(void);
+/* Redraw the open room screen when its view of light `index` changed. */
+void room_render(int index);

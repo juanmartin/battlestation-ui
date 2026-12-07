@@ -106,3 +106,58 @@ lv_obj_t *ui3_label(lv_obj_t *parent, const char *text, const lv_font_t *font,
 lv_obj_t *ui3_caps(lv_obj_t *parent, const char *text, int x, int y);
 /* Selection ring on/off. Call it only when the selection changes. */
 void ui3_set_selected(lv_obj_t *obj, bool selected);
+
+/* Bare object: no theme styles, not clickable, not scrollable. */
+lv_obj_t *ui3_plain(lv_obj_t *parent, int x, int y, int w, int h);
+/* Filled circle (radius circle, opaque bg). */
+lv_obj_t *ui3_dot(lv_obj_t *parent, int x, int y, int size, uint32_t hex);
+/* Clickable pill chip (ui3_st_chip + pressed), h 52, content width, laying
+ * out its children in a centered row with an 8 px gap. */
+#define UI3_CHIP_H 52
+lv_obj_t *ui3_chip(lv_obj_t *parent, lv_event_cb_t cb, void *user_data);
+
+/* Change-only setters: each compares with the current value first, so a
+ * repeated call never invalidates or allocates. */
+void ui3_show(lv_obj_t *obj, bool visible);
+void ui3_set_clickable(lv_obj_t *obj, bool clickable);
+void ui3_set_bg(lv_obj_t *obj, uint32_t hex);
+void ui3_set_bg_opa(lv_obj_t *obj, lv_opa_t opa);
+void ui3_set_border_color(lv_obj_t *obj, uint32_t hex);
+void ui3_set_border_width(lv_obj_t *obj, int width);
+void ui3_set_text_color(lv_obj_t *obj, uint32_t hex);
+void ui3_set_opa(lv_obj_t *obj, lv_opa_t opa);
+
+uint32_t ui3_hex(lv_color_t c);
+/* Channel-wise a * pct_a % + b * (100 - pct_a) %. */
+uint32_t ui3_mix(uint32_t a, uint32_t b, int pct_a);
+
+/*
+ * Level fill for a rounded panel (spec 5.2), three opaque parts that never
+ * need clipping. w x h_max is the panel's inner area, r its inner radius:
+ *   cap_bottom  pill of height min(h, 2r); below 2r it is inset by
+ *               r - hc / 2 per side so its corners stay inside the panel's
+ *               rounded bottom corners
+ *   body        square, from the fill top (top + r while cap_top shows) down
+ *               to h_max - r; shown when h > 2r
+ *   cap_top     pill of height 2r at the fill top; shown when h > h_max - r
+ * The 3 px accent line (border side top) sits on the topmost part; below
+ * 8 px the cap takes the accent color instead.
+ */
+typedef struct {
+    lv_obj_t *cap_bottom;
+    lv_obj_t *body;
+    lv_obj_t *cap_top;
+    int w;
+    int h_max;
+    int r;
+    int h; /* -1 until the first ui3_fill_set() */
+    uint32_t rgb;
+    uint32_t accent;
+} ui3_fill_t;
+
+void ui3_fill_create(ui3_fill_t *f, lv_obj_t *parent, int w, int h_max, int r);
+void ui3_fill_set(ui3_fill_t *f, int h, uint32_t rgb, uint32_t accent);
+
+/* Invisible vertical 0..100 slider covering a fill (all parts transparent,
+ * no extra click area, no scroll chaining). */
+lv_obj_t *ui3_level_slider(lv_obj_t *parent, int w, int h);
