@@ -28,12 +28,17 @@ static uint16_t reference_mix(uint16_t cur, uint16_t prev, int keep)
 }
 
 static uint32_t rng_state = 0x12345678u;
+static int s_sparse;
 
 static uint16_t rng16(void)
 {
     rng_state ^= rng_state << 13;
     rng_state ^= rng_state >> 17;
     rng_state ^= rng_state << 5;
+    if (s_sparse) {
+        /* Mostly black, so whole groups of pairs take the black path. */
+        return (rng_state & 31u) == 0u ? (uint16_t)((rng_state >> 8) | 1u) : 0u;
+    }
     /* A quarter black: the kernels special-case black pairs. */
     return (rng_state & 3u) == 0u ? 0u : (uint16_t)(rng_state >> 8);
 }
@@ -80,7 +85,9 @@ static void test_runs(void)
     static uint16_t dst[N + 1];
     organism_trail_lut_init(&s_prev);
     organism_trail_lut_init(&s_cur);
-    for (int keep = 0; keep <= 100; keep += 7) {
+    for (int run = 0; run < 2 * 15; run++) {
+        const int keep = (run % 15) * 7;
+        s_sparse = run >= 15;
         organism_trail_lut_set(&s_prev, keep);
         organism_trail_lut_set(&s_cur, 100 - keep);
         for (int offset = 0; offset < 2; offset++) { /* aligned and not */

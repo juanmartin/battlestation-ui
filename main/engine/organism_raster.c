@@ -42,11 +42,25 @@ void organism_trail_mix_run(uint16_t *dst, const uint16_t *src, size_t n,
         uint32_t *d32 = (uint32_t *)dst;
         const uint32_t *s32 = (const uint32_t *)src;
         const size_t words = n / 2u;
-        for (size_t w = 0; w < words; w++) {
-            const uint32_t now = d32[w];
-            const uint32_t before = s32[w];
-            const uint32_t a = now == 0u ? 0u : scale_pair(cur, now);
-            d32[w] = before == 0u ? a : a + scale_pair(prev, before);
+        size_t w = 0;
+        /* Groups of four pairs: an all-black group (the common case) costs
+         * two loads per pair and no table lookups. scale_pair(0) is 0, so
+         * a mixed group needs no per-pair test. */
+        for (; w + 4u <= words; w += 4u) {
+            const uint32_t n0 = d32[w], n1 = d32[w + 1u];
+            const uint32_t n2 = d32[w + 2u], n3 = d32[w + 3u];
+            const uint32_t b0 = s32[w], b1 = s32[w + 1u];
+            const uint32_t b2 = s32[w + 2u], b3 = s32[w + 3u];
+            if ((n0 | n1 | n2 | n3 | b0 | b1 | b2 | b3) == 0u) {
+                continue;
+            }
+            d32[w] = scale_pair(cur, n0) + scale_pair(prev, b0);
+            d32[w + 1u] = scale_pair(cur, n1) + scale_pair(prev, b1);
+            d32[w + 2u] = scale_pair(cur, n2) + scale_pair(prev, b2);
+            d32[w + 3u] = scale_pair(cur, n3) + scale_pair(prev, b3);
+        }
+        for (; w < words; w++) {
+            d32[w] = scale_pair(cur, d32[w]) + scale_pair(prev, s32[w]);
         }
         i = words * 2u;
     }
@@ -64,10 +78,27 @@ void organism_trail_scale_run(uint16_t *dst, const uint16_t *src, size_t n,
         uint32_t *d32 = (uint32_t *)dst;
         const uint32_t *s32 = (const uint32_t *)src;
         const size_t words = n / 2u;
-        for (size_t w = 0; w < words; w++) {
-            const uint32_t pair = s32[w];
-            /* Black is the common case and stays black. */
-            d32[w] = pair == 0u ? 0u : scale_pair(lut, pair);
+        size_t w = 0;
+        /* Black stays black: test four pairs at once so the common case
+         * does no table work (the compiler otherwise computes the lookup
+         * addresses before a per-pair test). */
+        for (; w + 4u <= words; w += 4u) {
+            const uint32_t p0 = s32[w], p1 = s32[w + 1u];
+            const uint32_t p2 = s32[w + 2u], p3 = s32[w + 3u];
+            if ((p0 | p1 | p2 | p3) == 0u) {
+                d32[w] = 0u;
+                d32[w + 1u] = 0u;
+                d32[w + 2u] = 0u;
+                d32[w + 3u] = 0u;
+                continue;
+            }
+            d32[w] = scale_pair(lut, p0);
+            d32[w + 1u] = scale_pair(lut, p1);
+            d32[w + 2u] = scale_pair(lut, p2);
+            d32[w + 3u] = scale_pair(lut, p3);
+        }
+        for (; w < words; w++) {
+            d32[w] = scale_pair(lut, s32[w]);
         }
         i = words * 2u;
     }
@@ -86,10 +117,25 @@ void organism_trail_blend_run(uint16_t *dst, const uint16_t *src,
         const uint32_t *s32 = (const uint32_t *)src;
         const uint32_t *a32 = (const uint32_t *)add;
         const size_t words = n / 2u;
-        for (size_t w = 0; w < words; w++) {
-            const uint32_t pair = s32[w];
-            /* Channel sums never carry (see organism_trail_lut_t). */
-            d32[w] = pair == 0u ? a32[w] : a32[w] + scale_pair(lut, pair);
+        size_t w = 0;
+        /* Channel sums never carry (see organism_trail_lut_t). */
+        for (; w + 4u <= words; w += 4u) {
+            const uint32_t p0 = s32[w], p1 = s32[w + 1u];
+            const uint32_t p2 = s32[w + 2u], p3 = s32[w + 3u];
+            if ((p0 | p1 | p2 | p3) == 0u) {
+                d32[w] = a32[w];
+                d32[w + 1u] = a32[w + 1u];
+                d32[w + 2u] = a32[w + 2u];
+                d32[w + 3u] = a32[w + 3u];
+                continue;
+            }
+            d32[w] = a32[w] + scale_pair(lut, p0);
+            d32[w + 1u] = a32[w + 1u] + scale_pair(lut, p1);
+            d32[w + 2u] = a32[w + 2u] + scale_pair(lut, p2);
+            d32[w + 3u] = a32[w + 3u] + scale_pair(lut, p3);
+        }
+        for (; w < words; w++) {
+            d32[w] = a32[w] + scale_pair(lut, s32[w]);
         }
         i = words * 2u;
     }
@@ -108,9 +154,24 @@ void organism_trail_blend_const_run(uint16_t *dst, const uint16_t *src,
         const uint32_t *s32 = (const uint32_t *)src;
         const uint32_t add2 = (uint32_t)add | ((uint32_t)add << 16);
         const size_t words = n / 2u;
-        for (size_t w = 0; w < words; w++) {
-            const uint32_t pair = s32[w];
-            d32[w] = pair == 0u ? add2 : add2 + scale_pair(lut, pair);
+        size_t w = 0;
+        for (; w + 4u <= words; w += 4u) {
+            const uint32_t p0 = s32[w], p1 = s32[w + 1u];
+            const uint32_t p2 = s32[w + 2u], p3 = s32[w + 3u];
+            if ((p0 | p1 | p2 | p3) == 0u) {
+                d32[w] = add2;
+                d32[w + 1u] = add2;
+                d32[w + 2u] = add2;
+                d32[w + 3u] = add2;
+                continue;
+            }
+            d32[w] = add2 + scale_pair(lut, p0);
+            d32[w + 1u] = add2 + scale_pair(lut, p1);
+            d32[w + 2u] = add2 + scale_pair(lut, p2);
+            d32[w + 3u] = add2 + scale_pair(lut, p3);
+        }
+        for (; w < words; w++) {
+            d32[w] = add2 + scale_pair(lut, s32[w]);
         }
         i = words * 2u;
     }
