@@ -2,7 +2,7 @@
 
 **As of:** 2026-12-08
 
-**UI v3 (this branch, `ui-v3`; not on `main`, not pushed):**
+**UI v3 (this branch, `ui-v3`, pushed 2026-12-08; not merged to `main`):**
 - What it adds:
   - a lights-first home screen, room screens, the bulbs view and scenes;
   - a stability pass (coredump to flash, reset history, task watchdog panic,
