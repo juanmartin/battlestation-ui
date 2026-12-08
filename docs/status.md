@@ -11,8 +11,9 @@
   - motion (weather loops, light animations, an Animations toggle);
   - faster sound visuals (organism scenes at 30 fps, SPECTRO at 60, tuner
     waveform at 30).
-- Flashed on the panel at `54572ea`, with 60 minutes idle and no reset.
-- The owner's hands-on test and the cause of the v2.3 reboot are still open.
+- Flashed on the panel at `54572ea`. It ran 25 hours with no reset or error
+  line, including a short hands-on session.
+- A full on-panel test pass and the cause of the v2.3 reboot are still open.
 - Design, open items and handoff: section 16 of `docs/UI_V3_SPEC.md` in the
   workspace repo (`../../docs/UI_V3_SPEC.md` from this file).
 - The sections below describe the state up to v2.3 (`main`).
