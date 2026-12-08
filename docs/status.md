@@ -1,6 +1,21 @@
 # Status
 
-**As of:** 2026-11-28
+**As of:** 2026-12-08
+
+**UI v3 (this branch, `ui-v3`; not on `main`, not pushed):**
+- What it adds:
+  - a lights-first home screen, room screens, the bulbs view and scenes;
+  - a stability pass (coredump to flash, reset history, task watchdog panic,
+    LVGL and cJSON heaps in PSRAM);
+  - HA client fixes;
+  - motion (weather loops, light animations, an Animations toggle);
+  - faster sound visuals (organism scenes at 30 fps, SPECTRO at 60, tuner
+    waveform at 30).
+- Flashed on the panel at `54572ea`, with 60 minutes idle and no reset.
+- The owner's hands-on test and the cause of the v2.3 reboot are still open.
+- Design, open items and handoff: section 16 of `docs/UI_V3_SPEC.md` in the
+  workspace repo (`../../docs/UI_V3_SPEC.md` from this file).
+- The sections below describe the state up to v2.3 (`main`).
 
 **Milestone:** M10 merged/tagged; M7b real Home Assistant four-panel dashboard
 verified; Organism 11-scene visual refinement and screen-power idle stages
@@ -438,6 +453,9 @@ on the board.
   reflashed and re-checked (all six sublights synced from HA).
 
 ## Next
+
+For UI v3 (branch `ui-v3`), the ordered list is §16.4 of
+`../../docs/UI_V3_SPEC.md` in the workspace repo. The items below are from v2.3.
 
 1. Final 10/20 boot plus physical wake-touch and wake-consumption check.
 2. Board-side Organism panel/all-scene frame-rate check, SAVE/reload and
